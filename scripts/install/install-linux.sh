@@ -167,8 +167,8 @@ else
     if [ "$mode" = server ]; then
         tar -xzf "$stage/$name" -C "$stage" --strip-components=1 --no-same-owner inbox/usr/bin/inboxctl inbox/usr/share/crypt/web
     else
-        tar -xzf "$stage/$name" -C "$stage" --strip-components=1 --no-same-owner \
-            inbox/usr/bin/inbox inbox/usr/bin/inboxctl "inbox/$desktop" "inbox/$png" inbox/usr/share/crypt/web
+        # Install the complete desktop payload, including private libraries when present.
+        tar -xzf "$stage/$name" -C "$stage" --strip-components=1 --no-same-owner inbox/usr
     fi
     rm "$stage/$name" "$stage/SHA256SUMS"
 fi

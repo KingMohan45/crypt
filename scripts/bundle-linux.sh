@@ -239,6 +239,18 @@ install -m 644 "$desktop" "$appdir/ly.anoma.inbox.desktop"
 install -m 644 "$desktop" "$appdir/usr/share/applications/ly.anoma.inbox.desktop"
 mkdir -p "$appdir/usr/share/crypt"
 cp -al "$pkg/usr/share/crypt/web" "$appdir/usr/share/crypt/web"
+# AppImages and per-user installs have no package manager to pull these in.
+# Use the native build's libraries and their matching Debian copyright notices.
+keyboard_lib() {
+    local file doc
+    file=$(cc -print-file-name="$1")
+    [ -f "$file" ] || die "Missing $1; install $2 before packaging"
+    doc="$(dirname "$file")/../../share/doc/$2/copyright"
+    install -Dm644 "$file" "$appdir/usr/lib/crypt/$1"
+    install -m644 "$doc" "$appdir/usr/lib/crypt/$1.copyright"
+}
+keyboard_lib libxkbcommon-x11.so.0 libxkbcommon-x11-0
+keyboard_lib libxcb-xkb.so.1 libxcb-xkb1
 cat > "$appdir/AppRun" <<'EOF'
 #!/bin/sh
 if [ -z "${APPDIR:-}" ]; then
@@ -533,7 +545,7 @@ sha256sum "$deb" "$appimage"
 
 archive="$target/dist/Inbox-${version}-${arch}.tar.gz"
 tar -czf "$archive" -C "$appdir" --transform='s,^,inbox/,' \
-    usr/bin/{inbox,inboxctl} usr/share/applications/ly.anoma.inbox.desktop \
+    usr/bin/{inbox,inboxctl} usr/lib/crypt usr/share/applications/ly.anoma.inbox.desktop \
     usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png usr/share/crypt/web
 sha256sum "$archive"
 
