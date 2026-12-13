@@ -104,7 +104,9 @@ impl Mail {
     fn pins(&self) -> Vec<&inbox_api::BoxInfo> {
         let home = if self.splits_here() { &self.route.scope } else { &self.home };
         let account = self.dir.account_of(home).map(|a| a.info.id.as_str());
-        self.labels.pinned.iter().filter_map(|id| self.dir.boxes.iter().find(|b| b.id == *id)).filter(|b| account.is_none_or(|a| a == b.account)).collect()
+        let space = self.space_for(home);
+        self.labels.pinned.iter().filter_map(|id| self.dir.boxes.iter().find(|b| b.id == *id))
+            .filter(|b| account.is_none_or(|a| a == b.account) && space.is_none_or(|g| g.accounts.contains(&b.account))).collect()
     }
 
     /// A label or folder of the person's own that can be pinned.

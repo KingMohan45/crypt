@@ -214,6 +214,38 @@ pub fn classify(e: &Evidence) -> (&'static str, Vec<&'static str>) {
     }
     ("People", vec!["no clear sign which bundle"])
 }
+/// GitHub puts the recipient first and the delivery reason second in Cc.
+/// Match the parsed addresses and the receiving server's authentication
+/// verdict on this exact message, never the subject or display name.
+fn github_notice(tx: &Transaction<'_>, a: &str, entry: &str, mine: &BTreeSet<String>) -> Result<Option<(&'static str, &'static str)>> {
+    let mut cc = tx.prepare_cached(
+        "SELECT lower(trim(r.endpoint)) FROM recipients r JOIN mail_auth m ON (m.a,m.entry)=(r.a,r.entry)
+         WHERE r.a=?1 AND r.entry=?2 AND r.role='cc' AND m.domain='github.com' ORDER BY r.ordinal LIMIT 3",
+    )?;
+    let mut cc = cc.query_map([a, entry], |r| r.get::<_, Option<String>>(0))?;
+    let Some(Some(owner)) = cc.next().transpose()? else { return Ok(None) };
+    let Some(Some(reason)) = cc.next().transpose()? else { return Ok(None) };
+    if !mine.contains(&owner) || cc.next().transpose()?.is_some() {
+        return Ok(None);
+    }
+    Ok(match reason.strip_suffix("@noreply.github.com") {
+        Some("review_requested") => Some(("People", "GitHub: Review requested")),
+        Some("assign") => Some(("People", "GitHub: Assigned to you")),
+        Some("mention") => Some(("People", "GitHub: Mention")),
+        Some("team_mention") => Some(("People", "GitHub: Team mention")),
+        Some("security_alert") => Some(("People", "GitHub: Security alert")),
+        Some("author") => Some(("People", "GitHub: Your issue or PR")),
+        Some("manual") => Some(("People", "GitHub: Subscribed thread")),
+        Some("subscribed") => Some(("Notifications", "GitHub: Watching")),
+        Some("ci_activity") => Some(("Notifications", "GitHub: Workflow finished")),
+        Some("state_change") => Some(("Notifications", "GitHub: Status changed")),
+        Some("push") => Some(("Notifications", "GitHub: New commits")),
+        Some("comment") => Some(("Notifications", "GitHub: Participating")),
+        Some("your_activity") => Some(("Notifications", "GitHub: Your activity")),
+        _ => None,
+    })
+}
+
 /// Owner addresses per account, lowercased.
 fn owners(tx: &Transaction<'_>) -> Result<HashMap<String, BTreeSet<String>>> {
     let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -236,14 +268,23 @@ fn owners(tx: &Transaction<'_>) -> Result<HashMap<String, BTreeSet<String>>> {
 /// newest first, inside the publishing transaction.
 pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
     let has_choice = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='sender_choice')", [], |r| r.get::<_, bool>(0))?;
-    let query = if has_choice {
-        "SELECT k.a,k.id,c.category,c.title,ac.kind FROM projection_dirty k CROSS JOIN conversations c ON (c.a,c.id)=(k.a,k.id) JOIN accounts ac ON ac.id=k.a WHERE (ac.kind IN ('google','imap') AND (c.last_ms>=?1 OR EXISTS(SELECT 1 FROM sender_choice sc WHERE sc.a=k.a AND sc.choice IN ('important','feed','other')))) OR (ac.kind NOT IN ('google','imap') AND (EXISTS(SELECT 1 FROM sender_choice sc WHERE sc.a=k.a AND sc.choice IN ('important','feed','other')) OR EXISTS(SELECT 1 FROM filing f WHERE (f.a,f.id)=(k.a,k.id)))) ORDER BY c.last_ms DESC,k.a,k.id"
-    } else {
-        "SELECT k.a,k.id,c.category,c.title,ac.kind FROM projection_dirty k CROSS JOIN conversations c ON (c.a,c.id)=(k.a,k.id) JOIN accounts ac ON ac.id=k.a WHERE ac.kind IN ('google','imap') AND c.last_ms>=?1 ORDER BY c.last_ms DESC,k.a,k.id"
-    };
+    // Re-evaluate rule explanations after Undo, even outside the inbox
+    // window. The Sales heuristic also yields to replies and sender choices.
+    let manual = if has_choice {
+        "EXISTS(SELECT 1 FROM sender_choice sc WHERE sc.a=k.a AND sc.choice IN ('important','feed','other'))"
+    } else { "0" };
+    let query = format!(
+        "SELECT k.a,k.id,c.category,c.title,ac.kind,o.bundle
+         FROM projection_dirty k CROSS JOIN conversations c ON (c.a,c.id)=(k.a,k.id)
+         JOIN accounts ac ON ac.id=k.a LEFT JOIN filing_override o ON (o.a,o.conversation)=(k.a,k.id)
+         WHERE (ac.kind IN ('google','imap') AND c.last_ms>=?1) OR {manual}
+            OR o.bundle IN ('Sales','People')
+            OR EXISTS(SELECT 1 FROM filing f WHERE (f.a,f.id)=(k.a,k.id) AND (f.bundle='Sales' OR f.basis='Moved to Important by a rule' OR ac.kind NOT IN ('google','imap')))
+         ORDER BY c.last_ms DESC,k.a,k.id"
+    );
     let keys = tx
-        .prepare(query)?
-        .query_map([crate::projection::inbox_cutoff(inbox_api::LocalClock::now().now_ms)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?
+        .prepare(&query)?
+        .query_map([crate::projection::inbox_cutoff(inbox_api::LocalClock::now().now_ms)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if keys.is_empty() {
         return Ok(());
@@ -255,7 +296,11 @@ pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
     let mut labels = tx.prepare("SELECT box FROM memberships WHERE a=?1 AND entry=?2 AND box LIKE '%:g:l:CATEGORY_%'")?;
     let mut write = tx.prepare("INSERT INTO filing VALUES(?1,?2,?3,?4) ON CONFLICT(a,id) DO UPDATE SET bundle=excluded.bundle,basis=excluded.basis WHERE bundle!=excluded.bundle OR basis!=excluded.basis")?;
     let mut clear = tx.prepare("DELETE FROM filing WHERE a=?1 AND id=?2")?;
-    for (a, id, hint, subject, kind) in keys {
+    for (a, id, hint, subject, kind, filing) in keys {
+        if filing.as_deref() == Some("People") {
+            write.execute(params![a, id, "People", "Moved to Important by a rule"])?;
+            continue;
+        }
         let mine = own.get(&a);
         let is_mine = |e: &Option<String>| e.as_deref().is_some_and(|x| mine.is_some_and(|m| m.contains(&x.trim().to_lowercase())));
         let rows = entries
@@ -266,6 +311,7 @@ pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
         ev.yours = rows.iter().any(|(_, n, e)| is_mine(n, e));
         let others: BTreeSet<String> = rows.iter().filter(|(_, n, e)| !is_mine(n, e)).filter_map(|(_, _, e)| e.as_ref().map(|v| v.to_lowercase())).collect();
         ev.others = others.len();
+        let mut github = None;
         if let Some((entry, name, endpoint)) = rows.iter().find(|(_, n, e)| !is_mine(n, e)) {
             ev.sender = endpoint.clone();
             ev.sender_name = name.clone();
@@ -293,6 +339,12 @@ pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
                     .optional()?
                     .unwrap_or(false);
             }
+            if !ev.yours && !ev.known
+                && endpoint.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("notifications@github.com"))
+                && let Some(mine) = mine
+            {
+                github = github_notice(tx, &a, entry, mine)?;
+            }
         }
         let choice: Option<String> = if has_choice
             && let Some(addr) = ev.sender.as_deref()
@@ -306,6 +358,10 @@ pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
         } else {
             None
         };
+        if filing.as_deref() == Some("Sales") && !ev.yours && !ev.known && choice.is_none() {
+            write.execute(params![a, id, "Sales", "Cold sales outreach rule"])?;
+            continue;
+        }
         let provider = matches!(kind.as_str(), "google" | "imap");
         if !provider {
             match choice.as_deref() {
@@ -324,7 +380,7 @@ pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
             }
             continue;
         }
-        let (bundle, why) = classify(&ev);
+        let (bundle, why) = github.map_or_else(|| classify(&ev), |(bundle, reason)| (bundle, vec![reason]));
         // OpenCode's reading of a message is one more evidence, and may only move a conversation
         // between Important (People) and Other. Mail the person wrote in, or from someone they
         // have written to, keeps its place whatever the model said.

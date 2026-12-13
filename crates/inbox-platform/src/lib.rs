@@ -1,8 +1,5 @@
-//! Windows and Linux platform integration for Inbox.
-//!
-//! macOS continues to use `inbox-mac` and existing Unix paths untouched; every function in this
-//! crate is either a portable helper or a clean no-op/fallback on macOS so macOS binaries and
-//! behaviour remain identical.
+//! Windows and Linux platform integration for Inbox, and Unix process status.
+//! AppKit integration lives in `inbox-mac`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,7 +11,7 @@ pub use win_desktop::extend_caption;
 #[cfg(target_os = "windows")]
 mod win_fs;
 #[cfg(windows)]
-pub use win_fs::roaming_app_data;
+pub use win_fs::{local_files, roaming_app_data};
 #[cfg(target_os = "windows")]
 mod win_proc;
 #[cfg(target_os = "windows")]
@@ -247,6 +244,34 @@ pub fn process_alive(pid: u32) -> bool {
     #[cfg(target_os = "windows")]
     return win_proc::process_alive(pid);
     #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// A positive observation of an exited, unreaped process. An unavailable status
+/// is not evidence of exit.
+#[cfg(unix)]
+pub fn process_zombie(pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(pid) = i32::try_from(pid) else { return false };
+        let mut status = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: the buffer has the size and alignment required by PROC_PIDTBSDINFO.
+        // Argument 1 includes zombies. Only read after the whole structure was filled.
+        unsafe {
+            let n = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, status.as_mut_ptr().cast(), size);
+            n == size && status.assume_init().pbi_status == libc::SZOMB
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // comm may itself contain spaces and parentheses, so take its last ')'.
+        std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|s| s.rsplit(|c| *c == b')').next().is_some_and(|rest| rest.starts_with(b" Z ")))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = pid;
         false

@@ -225,6 +225,7 @@ impl Store {
                 PRIMARY KEY(a, sender)\
             ) WITHOUT ROWID;\
             CREATE INDEX IF NOT EXISTS sender_signal_domain ON sender_signal(a, domain);\
+            CREATE INDEX IF NOT EXISTS sender_latest ON entries(a,lower(trim(endpoint)),date_ms DESC,row_id DESC);\
             CREATE TABLE IF NOT EXISTS conversation_viewed(\
                 a TEXT NOT NULL,\
                 conversation TEXT NOT NULL,\
@@ -614,7 +615,7 @@ impl Store {
         self.record_sender_signal(a, sender, BehaviorSignal::MovedSplit, pos, neg, now_ms)
     }
 
-    /// Newest unsubscribable message from `(a, sender)` that has not already been unsubscribed.
+    /// Only offer a visible message, never a stale link from Spam or Trash.
     pub fn sender_unsubscribe(
         &self,
         a: &str,
@@ -624,14 +625,22 @@ impl Store {
         let entries: Vec<(String, String)> = self
             .db
             .prepare_cached(
-                "SELECT id, conversation FROM entries WHERE a=?1 AND lower(trim(endpoint))=?2 ORDER BY date_ms DESC, row_id DESC LIMIT 10",
+                "SELECT e.id, e.conversation FROM entries e
+                 WHERE e.a=?1 AND lower(trim(e.endpoint))=?2
+                   AND EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=('@live',e.a,e.conversation))
+                   AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box)
+                                  WHERE (m.a,m.entry)=(e.a,e.id) AND b.role IN ('junk','trash','sent','drafts'))
+                 ORDER BY e.date_ms DESC, e.row_id DESC LIMIT 10",
             )?
             .query_map(params![a, &sender], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (entry, conv) in entries {
-            if let Some(u) = self.unsubscribe(a, &entry)?
-                && u.done_ms.is_none()
-            {
+            if let Some(u) = self.unsubscribe(a, &entry)? {
+                // A sender may run several lists. Don't fall back to an older
+                // list after leaving the current one.
+                if u.done_ms.is_some() || self.unsubscribe_pending(a, &sender, &crate::unsubscribe::list_key(&u))? {
+                    return Ok(None);
+                }
                 return Ok(Some((entry, conv, u)));
             }
         }
@@ -874,7 +883,13 @@ impl Store {
         limit: usize,
         now_ms: i64,
     ) -> Result<Vec<Recommendation>> {
-        let rows = self.load_signal_rows(account)?;
+        let rows = if let Some(group) = crate::projection::space(account.unwrap_or_default())? {
+            let mut rows = self.load_signal_rows(None)?;
+            rows.retain(|r| group.accounts.contains(&r.account));
+            rows
+        } else {
+            self.load_signal_rows(account)?
+        };
         if rows.is_empty() {
             return Ok(vec![]);
         }
@@ -892,170 +907,112 @@ impl Store {
             )?
             .query_row([], |r| r.get(0))?;
 
-        let mut scored: Vec<(f64, Recommendation)> = Vec::new();
+        // Rank the cheap local signals first. Resolve list headers and filing
+        // only until we fill the requested page of eligible senders.
+        let mut scored = Vec::new();
         for r in &rows {
-            if has_blocked {
-                let blocked: bool = self
-                    .db
-                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM blocked_sender WHERE address=?1)")?
-                    .query_row([&r.sender], |x| x.get(0))?;
-                if blocked {
-                    continue;
-                }
-            }
-            if has_choice {
-                let choice = self.sender_choice(&r.account, &r.sender)?;
-                if matches!(
-                    choice,
-                    Some(
-                        SenderChoiceKind::Important
-                            | SenderChoiceKind::Feed
-                            | SenderChoiceKind::Other
-                            | SenderChoiceKind::No
-                    )
-                ) {
-                    continue;
-                }
-            }
-            let ctx = self.sender_context(&r.account, &r.sender)?;
-            let Some(current_split) = ctx.current_split else {
-                continue;
-            };
-            let dom_prior = Self::domain_prior_for(&agg, r, now_ms);
-            let (p_engage, _n_eff, confidence, _dom_used) =
-                score_sender(r.pos_weight, r.neg_weight, r.last_event_ms, now_ms, dom_prior);
             let unopened = r.archived_unopened.saturating_add(r.deleted_unopened);
-            let total_events = r.total_events();
-
-            if current_split == "important" {
-                let denom = r.opened.saturating_add(unopened);
-                let open_rate = if denom > 0 {
-                    f64::from(r.opened) / f64::from(denom)
-                } else {
-                    0.0
-                };
-                if unopened >= DEMOTE_MIN_UNOPENED
-                    && p_engage <= DEMOTE_MAX_P_ENGAGE
-                    && r.replied == 0
-                    && r.starred_or_pinned == 0
-                    && open_rate <= DEMOTE_MAX_OPEN_RATE
-                {
-                    let has_unsub = ctx.unsubscribe.is_some();
-                    let kind = if r.deleted_unopened >= UNSUB_MIN_DELETED_UNOPENED && has_unsub {
-                        RecommendationKind::UnsubscribeCandidate
-                    } else if ctx.listish {
-                        RecommendationKind::DemoteToFeed
-                    } else {
-                        RecommendationKind::DemoteToOther
-                    };
-                    if self.is_dismissed(&r.account, &r.sender, kind, total_events, now_ms)? {
-                        continue;
-                    }
-                    let (suggested_split, mut actions) = match kind {
-                        RecommendationKind::DemoteToFeed => (
-                            "feed",
-                            vec![
-                                RecommendationAction::MoveToFeed,
-                                RecommendationAction::MoveToOther,
-                            ],
-                        ),
-                        RecommendationKind::DemoteToOther => (
-                            "other",
-                            vec![
-                                RecommendationAction::MoveToOther,
-                                RecommendationAction::MoveToFeed,
-                            ],
-                        ),
-                        RecommendationKind::UnsubscribeCandidate => (
-                            "other",
-                            vec![
-                                RecommendationAction::Unsubscribe,
-                                RecommendationAction::MoveToOther,
-                                RecommendationAction::MoveToFeed,
-                            ],
-                        ),
-                        RecommendationKind::PromoteToImportant => unreachable!(),
-                    };
-                    if has_unsub && !actions.contains(&RecommendationAction::Unsubscribe) {
-                        actions.push(RecommendationAction::Unsubscribe);
-                    }
-                    actions.push(RecommendationAction::Keep);
-                    let reason = demote_reason(&ctx.name, r, kind);
-                    let strength = confidence * (0.5 - p_engage).abs();
-                    scored.push((
-                        strength,
-                        Recommendation {
-                            id: recommendation_id(kind, &r.account, &r.sender),
-                            account: r.account.clone(),
-                            sender: r.sender.clone(),
-                            name: ctx.name,
-                            kind,
-                            current_split,
-                            suggested_split: suggested_split.to_owned(),
-                            reason,
-                            actions,
-                            p_engage,
-                            confidence,
-                            opened: r.opened,
-                            replied: r.replied,
-                            archived_unopened: r.archived_unopened,
-                            deleted_unopened: r.deleted_unopened,
-                            starred_or_pinned: r.starred_or_pinned,
-                            last_event_ms: r.last_event_ms,
-                            unsubscribe: ctx.unsubscribe,
-                        },
-                    ));
-                }
-            } else {
-                let positive_actions = r.opened.saturating_add(r.starred_or_pinned);
-                let mostly_positive = unopened == 0
-                    || r.opened.saturating_add(r.replied) >= unopened.saturating_mul(3);
-                if p_engage >= PROMOTE_MIN_P_ENGAGE
-                    && (r.replied >= 1 || positive_actions >= PROMOTE_MIN_OPENS)
-                    && mostly_positive
-                {
-                    let kind = RecommendationKind::PromoteToImportant;
-                    if self.is_dismissed(&r.account, &r.sender, kind, total_events, now_ms)? {
-                        continue;
-                    }
-                    let reason = promote_reason(&ctx.name, &current_split, r);
-                    let strength = confidence * (p_engage - 0.5).abs();
-                    scored.push((
-                        strength,
-                        Recommendation {
-                            id: recommendation_id(kind, &r.account, &r.sender),
-                            account: r.account.clone(),
-                            sender: r.sender.clone(),
-                            name: ctx.name,
-                            kind,
-                            current_split,
-                            suggested_split: "important".to_owned(),
-                            reason,
-                            actions: vec![RecommendationAction::MoveToImportant],
-                            p_engage,
-                            confidence,
-                            opened: r.opened,
-                            replied: r.replied,
-                            archived_unopened: r.archived_unopened,
-                            deleted_unopened: r.deleted_unopened,
-                            starred_or_pinned: r.starred_or_pinned,
-                            last_event_ms: r.last_event_ms,
-                            unsubscribe: ctx.unsubscribe,
-                        },
-                    ));
-                }
+            let positive = r.replied > 0 || r.opened.saturating_add(r.starred_or_pinned) >= PROMOTE_MIN_OPENS;
+            if unopened < DEMOTE_MIN_UNOPENED && !positive {
+                continue;
+            }
+            let prior = Self::domain_prior_for(&agg, r, now_ms);
+            let (p_engage, _, confidence, _) =
+                score_sender(r.pos_weight, r.neg_weight, r.last_event_ms, now_ms, prior);
+            let low = unopened >= DEMOTE_MIN_UNOPENED && p_engage <= DEMOTE_MAX_P_ENGAGE
+                && r.replied == 0 && r.starred_or_pinned == 0
+                && f64::from(r.opened) <= DEMOTE_MAX_OPEN_RATE * f64::from(r.opened.saturating_add(unopened));
+            let high = positive && p_engage >= PROMOTE_MIN_P_ENGAGE
+                && r.opened.saturating_add(r.replied) >= unopened.saturating_mul(3);
+            if low || high {
+                let rank = confidence * (0.5 - p_engage).abs();
+                scored.push((rank, r, p_engage, confidence, high));
             }
         }
-        scored.sort_by(|(sx, x), (sy, y)| {
+        scored.sort_by(|(sx, x, ..), (sy, y, ..)| {
             sy.total_cmp(sx)
                 .then(y.last_event_ms.cmp(&x.last_event_ms))
                 .then_with(|| x.sender.cmp(&y.sender))
+                .then_with(|| x.account.cmp(&y.account))
         });
-        Ok(scored
-            .into_iter()
-            .take(limit.clamp(1, 100))
-            .map(|(_, rec)| rec)
-            .collect())
+
+        let limit = limit.clamp(1, 100);
+        let mut items = Vec::with_capacity(limit);
+        for (_, r, p_engage, confidence, high) in scored {
+            let low = !high;
+            if has_blocked && self.db.prepare_cached("SELECT 1 FROM blocked_sender WHERE address=?1")?.exists([&r.sender])? {
+                continue;
+            }
+            if has_choice && let Some(choice) = self.sender_choice(&r.account, &r.sender)?
+                && (low || !matches!(choice, SenderChoiceKind::Keep | SenderChoiceKind::Yes))
+            {
+                continue;
+            }
+            let ctx = self.sender_context(&r.account, &r.sender)?;
+            let Some(current_split) = ctx.current_split else { continue };
+            let has_unsub = ctx.unsubscribe.is_some();
+            let kind = if high && current_split != "important" {
+                RecommendationKind::PromoteToImportant
+            } else if low && r.deleted_unopened >= UNSUB_MIN_DELETED_UNOPENED && has_unsub {
+                if self.has_written_to(&r.account, &r.sender)? || self.db.prepare_cached(
+                    "SELECT 1 FROM accounts WHERE lower(trim(endpoint))=?1
+                     UNION ALL SELECT 1 FROM send_as WHERE lower(trim(address))=?1")?.exists([&r.sender])? {
+                    continue;
+                }
+                RecommendationKind::UnsubscribeCandidate
+            } else if low && current_split == "important" {
+                if ctx.listish { RecommendationKind::DemoteToFeed } else { RecommendationKind::DemoteToOther }
+            } else {
+                continue;
+            };
+            if self.is_dismissed(&r.account, &r.sender, kind, r.total_events(), now_ms)? {
+                continue;
+            }
+            use RecommendationAction as Act;
+            let (suggested, mut actions) = match kind {
+                RecommendationKind::PromoteToImportant => ("important", vec![Act::MoveToImportant]),
+                RecommendationKind::DemoteToFeed => ("feed", vec![Act::MoveToFeed, Act::MoveToOther]),
+                RecommendationKind::DemoteToOther => ("other", vec![Act::MoveToOther, Act::MoveToFeed]),
+                RecommendationKind::UnsubscribeCandidate => (current_split.as_str(), vec![Act::Unsubscribe]),
+            };
+            if current_split == "important" {
+                if kind == RecommendationKind::UnsubscribeCandidate {
+                    actions.extend([Act::MoveToOther, Act::MoveToFeed]);
+                } else if has_unsub {
+                    actions.push(Act::Unsubscribe);
+                }
+                actions.push(Act::Keep);
+            }
+            let reason = if high {
+                promote_reason(&ctx.name, &current_split, r)
+            } else {
+                demote_reason(&ctx.name, r, kind)
+            };
+            items.push(Recommendation {
+                id: recommendation_id(kind, &r.account, &r.sender),
+                account: r.account.clone(),
+                sender: r.sender.clone(),
+                name: ctx.name,
+                kind,
+                suggested_split: suggested.to_owned(),
+                current_split,
+                reason,
+                actions,
+                p_engage,
+                confidence,
+                opened: r.opened,
+                replied: r.replied,
+                archived_unopened: r.archived_unopened,
+                deleted_unopened: r.deleted_unopened,
+                starred_or_pinned: r.starred_or_pinned,
+                last_event_ms: r.last_event_ms,
+                unsubscribe: ctx.unsubscribe,
+            });
+            if items.len() == limit {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     /// Record a dismissal cooldown for a recommendation so Crypt does not repeat it.
@@ -1108,7 +1065,7 @@ fn demote_reason(name: &str, r: &SignalRow, kind: RecommendationKind) -> String 
     let ask = match kind {
         RecommendationKind::DemoteToFeed => "Move future mail to Feed?",
         RecommendationKind::DemoteToOther => "Move future mail to Other?",
-        RecommendationKind::UnsubscribeCandidate => "Unsubscribe or move future mail to Other?",
+        RecommendationKind::UnsubscribeCandidate => "Unsubscribe?",
         RecommendationKind::PromoteToImportant => "Move future mail to Important?",
     };
     format!("{behavior} {ask}")
@@ -1527,13 +1484,20 @@ mod tests {
     }
 
     #[test]
-    fn shape_fingerprint_matches_schema_26_and_allows_schema_25_reader() {
+    fn shape_fingerprint_matches_current_schema_and_allows_schema_25_reader() {
         let (_dir, st) = test_store("shape");
         st.check_shape().expect("shape valid");
-        assert_eq!(crate::SCHEMA, 27);
+        assert_eq!(crate::SCHEMA, 34);
         assert_eq!(crate::MIN_READER, 24);
         assert!(crate::readable(26, Some(24)));
         assert!(crate::readable(27, Some(24)));
+        assert!(crate::readable(28, Some(24)));
+        assert!(crate::readable(29, Some(24)));
+        assert!(crate::readable(30, Some(24)));
+        assert!(crate::readable(31, Some(24)));
+        assert!(crate::readable(32, Some(24)));
+        assert!(crate::readable(33, Some(24)));
+        assert!(crate::readable(34, Some(24)));
         // A schema-25 binary runs `(1..=25).contains(&v) || v > 25 && min.is_some_and(|m| m <= 25)`.
         const { assert!(crate::SCHEMA >= 26 && crate::MIN_READER <= 25) };
     }

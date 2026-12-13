@@ -47,6 +47,7 @@ impl Store {
   CREATE TABLE IF NOT EXISTS submission(id INTEGER PRIMARY KEY AUTOINCREMENT,a TEXT REFERENCES accounts(id) ON DELETE CASCADE,state TEXT NOT NULL,due INTEGER NOT NULL,mid TEXT NOT NULL UNIQUE,draft TEXT NOT NULL,raw BLOB NOT NULL,envelope TEXT NOT NULL,sender TEXT NOT NULL,name TEXT NOT NULL,filing TEXT NOT NULL DEFAULT 'none',check_to TEXT,reply INTEGER NOT NULL,confirmed INTEGER NOT NULL DEFAULT 0,local_entry TEXT,remote_entry TEXT,thread TEXT);
   CREATE INDEX IF NOT EXISTS submission_due ON submission(a,state,due);
   CREATE TABLE IF NOT EXISTS mail_signals(a TEXT,entry TEXT,bits INTEGER NOT NULL,PRIMARY KEY(a,entry),FOREIGN KEY(a,entry) REFERENCES entries(a,id) ON DELETE CASCADE ON UPDATE CASCADE) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS calendar_headers ON mail_signals(a,entry) WHERE bits&256;
   CREATE TABLE IF NOT EXISTS draft_saved(id TEXT PRIMARY KEY,saved_ms INTEGER NOT NULL) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS draft_continues(id TEXT PRIMARY KEY,a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,entry TEXT NOT NULL);
   CREATE INDEX IF NOT EXISTS draft_continues_entry ON draft_continues(a,entry);
@@ -135,6 +136,14 @@ impl Store {
         if !self.db.prepare("SELECT 1 FROM pragma_table_info('compose_headers') WHERE name='delivered_to'")?.exists([])? {
             self.db.execute_batch("ALTER TABLE compose_headers ADD COLUMN delivered_to TEXT")?;
         }
+        if !self.db.prepare("SELECT 1 FROM pragma_table_info('compose_headers') WHERE name='read_receipt_requested'")?.exists([])? {
+            self.db.execute_batch("ALTER TABLE compose_headers ADD COLUMN read_receipt_requested INTEGER NOT NULL DEFAULT 0")?;
+        }
+        for column in ["unsubscribe_sender", "unsubscribe_list"] {
+            if !self.db.prepare("SELECT 1 FROM pragma_table_info('submission') WHERE name=?1")?.exists([column])? {
+                self.db.execute_batch(&format!("ALTER TABLE submission ADD COLUMN {column} TEXT"))?;
+            }
+        }
         self.init_watcher_events()?;
         self.init_schedule()?;
         Ok(())
@@ -161,7 +170,13 @@ impl Store {
     /// Every address that is the person's on this account: its address, an IMAP sign-in that is
     /// an address, and every send-as identity.
     pub fn own_addresses(&self, a: &str) -> Result<Vec<String>> {
-        let mut v: Vec<String> = self.identities(a)?.into_iter().map(|i| i.address).collect();
+        self.with_account_addresses(a, self.identities(a)?.into_iter().map(|i| i.address).collect())
+    }
+    /// A pending send-as invitation is not evidence that the person wrote mail from that address.
+    pub(crate) fn verified_addresses(&self, a: &str) -> Result<Vec<String>> {
+        self.with_account_addresses(a, self.identities(a)?.into_iter().filter(|i| i.verified).map(|i| i.address).collect())
+    }
+    fn with_account_addresses(&self, a: &str, mut v: Vec<String>) -> Result<Vec<String>> {
         if let Some(e) = self.db.prepare_cached("SELECT endpoint FROM accounts WHERE id=?1")?.query_row([a], |r| r.get::<_, Option<String>>(0)).optional()?.flatten() {
             v.push(e);
         }
@@ -282,9 +297,11 @@ impl Store {
             .optional()?
             .ok_or(Error::Invalid("account address required"))
     }
+    /// A message without a Message-ID still has usable recipients and a subject.
+    /// Only refetch when we have no headers for this message at all.
     pub fn has_compose_headers(&self, a: &str, e: &str) -> Result<bool> {
         Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM compose_headers WHERE a=?1 AND entry=?2 AND mid!='')",
+            "SELECT EXISTS(SELECT 1 FROM compose_headers WHERE a=?1 AND entry=?2)",
             params![a, e],
             |r| r.get(0),
         )?)
@@ -309,7 +326,7 @@ impl Store {
             to: addr("to")?,
             cc: addr("cc")?,
             subject,
-            text: text.ok_or(Error::Invalid("hydrate original first"))?,
+            text,
         }))
     }
     pub fn remember_headers(&self, a: &str, e: &str, h: &inbox_source::MailHeaders) -> Result<()> {
@@ -327,9 +344,11 @@ impl Store {
         now: i64,
         check: Option<(&str, bool)>,
         hold_ms: i64,
+        unsubscribe: Option<(&str, &str)>,
     ) -> Result<i64> {
         let tx = self.db.transaction()?;
-        if check.is_none()
+        // Like delivery checks, list requests aren't editable drafts.
+        if check.is_none() && unsubscribe.is_none()
             && tx.execute(
                 "DELETE FROM compose_draft WHERE id=?1 AND revision=?2",
                 params![d.id, d.revision],
@@ -339,6 +358,11 @@ impl Store {
         }
         tx.execute("INSERT INTO submission(a,state,due,mid,draft,raw,envelope,sender,name,check_to,reply) VALUES(?1,'held',?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![d.account,now+hold_ms,f.mid,json(d)?,f.raw,json(&f.envelope)?,from,name,check.map(|v|v.0),check.is_some_and(|v|v.1)])?;
         let id = tx.last_insert_rowid();
+        // Keep the list identity with this exact send, even if the source mail
+        // disappears during the hold. A canceled or rejected send leaves no receipt.
+        if let Some((sender, list)) = unsubscribe {
+            tx.execute("UPDATE submission SET unsubscribe_sender=?2,unsubscribe_list=?3 WHERE id=?1", params![id, sender, list])?;
+        }
         // A continued provider draft loses its server copy once the provider accepts this one.
         if check.is_none() {
             tx.execute("INSERT OR REPLACE INTO draft_cleanup SELECT a,entry,0,?2 FROM draft_continues WHERE id=?1", params![d.id, id])?;
@@ -369,7 +393,19 @@ impl Store {
         )?)
     }
     pub fn outgoing_list(&self, a: &str) -> Result<Vec<Outgoing>> {
-        Ok(self.db.prepare(&format!("SELECT {OUT_COLUMNS} FROM submission WHERE a=?1 AND (state IN ('held','submitting','uncertain','unconfirmed') OR id IN (SELECT id FROM submission WHERE a=?1 ORDER BY id DESC LIMIT 128)) ORDER BY id DESC"))?.query_map([a],out_row)?.collect::<rusqlite::Result<_>>()?)
+        let mut stmt = self.db.prepare(&format!("SELECT {OUT_COLUMNS} FROM submission WHERE a=?1 AND (state IN ('held','submitting','uncertain','unconfirmed') OR id IN (SELECT id FROM submission WHERE a=?1 ORDER BY id DESC LIMIT 128)) ORDER BY id DESC"))?;
+        let mut rows = stmt.query([a])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            match out_row(row) {
+                // One unreadable historical draft must not hide the outbox after restart.
+                // Keep errors on active submissions and when fetching the record itself.
+                Err(rusqlite::Error::FromSqlConversionFailure(10, ..) | rusqlite::Error::InvalidColumnType(10, ..))
+                    if row.get::<_, String>(2)? == "accepted" => continue,
+                result => out.push(result?),
+            }
+        }
+        Ok(out)
     }
     pub fn undo_send(&mut self, id: i64, _now: i64) -> Result<Draft> {
         let tx = self.db.transaction()?;
@@ -436,18 +472,20 @@ pub(super) fn headers(
     e: &str,
     h: &inbox_source::MailHeaders,
 ) -> Result<()> {
-    db.execute("INSERT INTO compose_headers(a,entry,mid,refs,reply_to,subject,delivery_addresses,bcc,unsub,unsub_post,delivered_to) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(a,entry) DO UPDATE SET mid=excluded.mid,refs=excluded.refs,reply_to=excluded.reply_to,subject=excluded.subject,delivery_addresses=excluded.delivery_addresses,bcc=excluded.bcc,unsub=excluded.unsub,unsub_post=excluded.unsub_post,delivered_to=excluded.delivered_to",params![a,e,h.mid,json(&h.refs)?,json(&h.reply_to)?,h.subject,json(&h.delivery_addresses.addresses)?,json(&h.bcc)?,h.unsubscribe,h.unsubscribe_post,json(&h.delivery_addresses.delivered_to)?])?;
+    db.execute("INSERT INTO compose_headers(a,entry,mid,refs,reply_to,subject,delivery_addresses,bcc,unsub,unsub_post,delivered_to,read_receipt_requested) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(a,entry) DO UPDATE SET mid=excluded.mid,refs=excluded.refs,reply_to=excluded.reply_to,subject=excluded.subject,delivery_addresses=excluded.delivery_addresses,bcc=excluded.bcc,unsub=excluded.unsub,unsub_post=excluded.unsub_post,delivered_to=excluded.delivered_to,read_receipt_requested=excluded.read_receipt_requested",params![a,e,h.mid,json(&h.refs)?,json(&h.reply_to)?,h.subject,json(&h.delivery_addresses.addresses)?,json(&h.bcc)?,h.unsubscribe,h.unsubscribe_post,json(&h.delivery_addresses.delivered_to)?,h.delivery_addresses.read_receipt_requested])?;
+    let mut refile = false;
     if let Some(d) = &h.authenticated {
-        db.execute("INSERT INTO mail_auth VALUES(?1,?2,?3) ON CONFLICT(a,entry) DO UPDATE SET domain=excluded.domain", params![a, e, d])?;
+        let changed = db.execute("INSERT INTO mail_auth VALUES(?1,?2,?3) ON CONFLICT(a,entry) DO UPDATE SET domain=excluded.domain WHERE domain!=excluded.domain", params![a, e, d])?;
+        // Authentication can arrive in a later metadata pass, without
+        // changing the mailing-list headers already on file.
+        refile = changed != 0 && d == "github.com";
     }
     if h.signals.known {
-        // New evidence files the conversation again.
         let bits = h.signals.bits();
-        if db.execute("INSERT INTO mail_signals VALUES(?1,?2,?3) ON CONFLICT(a,entry) DO UPDATE SET bits=excluded.bits WHERE bits!=excluded.bits", params![a, e, bits])? != 0
-            && db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='projection_dirty')", [], |r| r.get::<_, bool>(0))?
-        {
-            db.execute("INSERT INTO projection_dirty SELECT a,conversation FROM entries WHERE a=?1 AND id=?2 ON CONFLICT DO NOTHING", params![a, e])?;
-        }
+        refile |= db.execute("INSERT INTO mail_signals VALUES(?1,?2,?3) ON CONFLICT(a,entry) DO UPDATE SET bits=excluded.bits WHERE bits!=excluded.bits", params![a, e, bits])? != 0;
+    }
+    if refile && db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='projection_dirty')", [], |r| r.get::<_, bool>(0))? {
+        db.execute("INSERT INTO projection_dirty SELECT a,conversation FROM entries WHERE a=?1 AND id=?2 ON CONFLICT DO NOTHING", params![a, e])?;
     }
     Ok(())
 }
@@ -533,6 +571,9 @@ impl Store {
         let local = format!("{a}:out:{id}");
         let tx = self.db.transaction()?;
         if tx.execute("UPDATE submission SET state='accepted',filing=?2,local_entry=?3,remote_entry=?4,thread=?5 WHERE id=?1 AND state IN ('submitting','uncertain','unconfirmed')",params![id,filing,local,remote,thread])?!=1{return Err(Error::Invalid("stale submission"))}
+        tx.execute("INSERT OR REPLACE INTO unsubscribed(a,sender,list,at_ms,how)
+            SELECT a,unsubscribe_sender,unsubscribe_list,?2,'mail' FROM submission
+            WHERE id=?1 AND unsubscribe_sender IS NOT NULL AND unsubscribe_list IS NOT NULL", params![id, now])?;
         tx.execute("INSERT INTO conversations VALUES(?1,?2,?3,?4,'People',0) ON CONFLICT(a,id) DO UPDATE SET last_ms=max(last_ms,excluded.last_ms)",params![a,thread,f.subject,now])?;
         let addr = |v: &String| {
             inbox_mail::actor(v).map(|(name, email)| inbox_source::Actor {
@@ -599,7 +640,7 @@ impl Store {
                 unsubscribe: None,
                 unsubscribe_post: false,
                 bcc: p.draft.fields.bcc.clone(),
-                delivery_addresses: inbox_source::DeliveryHeaders { addresses: p.draft.fields.bcc.clone(), ..Default::default() },
+                delivery_addresses: inbox_source::DeliveryHeaders { addresses: p.draft.fields.bcc.clone(), read_receipt_requested: p.draft.fields.request_read_receipt, ..Default::default() },
                 mid: p.status.mid.clone(),
                 refs: p.draft.refs,
                 reply_to: vec![],
@@ -844,10 +885,10 @@ impl Store {
     }
     pub fn reject_submission(&mut self, id: i64, reason: &inbox_source::SendFailure) -> Result<()> {
         let tx = self.db.transaction()?;
-        let data: String = tx.query_row(
-            "SELECT draft FROM submission WHERE id=?1 AND state IN ('held','submitting')",
+        let (data, unsubscribe): (String, bool) = tx.query_row(
+            "SELECT draft,unsubscribe_sender IS NOT NULL FROM submission WHERE id=?1 AND state IN ('held','submitting')",
             [id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let d: Draft = parse(data.clone())?;
         // Another server's message, relayed here: its draft is that server's, where the reason goes
@@ -855,7 +896,7 @@ impl Store {
         let relayed = tx
             .prepare("SELECT 1 FROM relay_origin r JOIN submission s ON s.mid=r.mid AND s.a=r.a WHERE s.id=?1")?
             .exists([id])?;
-        if !relayed {
+        if !relayed && !unsubscribe {
             tx.execute(
                 "INSERT OR IGNORE INTO compose_draft VALUES(?1,?2,?3,?4)",
                 params![d.id, d.account, d.revision, data],
@@ -872,7 +913,7 @@ impl Store {
 }
 
 const OUT_COLUMNS: &str =
-    "id,a,state,due,mid,filing,check_to,reply,confirmed,thread,draft,sender,failure,scheduled_ms,released_ms,remote_entry";
+    "id,a,state,due,mid,filing,check_to,reply,confirmed,thread,draft,sender,failure,scheduled_ms,released_ms,remote_entry,unsubscribe_sender IS NOT NULL";
 fn out_row(r: &rusqlite::Row) -> rusqlite::Result<Outgoing> {
     let draft: Draft = serde_json::from_str(&r.get::<_, String>(10)?).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::new(e))
@@ -894,6 +935,7 @@ fn out_row(r: &rusqlite::Row) -> rusqlite::Result<Outgoing> {
         scheduled_ms: r.get(13)?,
         released_ms: r.get(14)?,
         remote_entry: r.get(15)?,
+        unsubscribe: r.get(16)?,
         id: r.get(0)?,
         account: r.get(1)?,
         state: r.get(2)?,
@@ -1112,7 +1154,8 @@ impl Store {
         Ok(out.into_iter().map(|(a, v)| (a, v.into_iter().collect())).collect())
     }
     pub fn check_sent(&self, accounts: &[String]) -> Result<Vec<CheckSent>> {
-        let rows: Vec<(i64, String, String, Option<String>, String)> = self.db.prepare("SELECT id,a,mid,remote_entry,coalesce(json_extract(draft,'$.fields.subject'),'') FROM submission WHERE state='accepted' ORDER BY id")?
+        // An unreadable historical draft cannot establish a check marker.
+        let rows: Vec<(i64, String, String, Option<String>, String)> = self.db.prepare("SELECT id,a,mid,remote_entry,coalesce(json_extract(draft,'$.fields.subject'),'') FROM submission WHERE state='accepted' AND CASE WHEN json_valid(draft) THEN json_type(draft,'$.fields.subject')='text' ELSE 0 END ORDER BY id")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows.into_iter()
             .filter(|r| accounts.is_empty() || accounts.contains(&r.1))

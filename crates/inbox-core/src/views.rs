@@ -265,13 +265,14 @@ impl View {
     }
 }
 
-const STACKS: [SectionSpec; 6] = [
+const STACKS: [SectionSpec; 7] = [
     stack("receipts", "Receipts", &[Category::Receipts]),
     stack("deliveries", "Deliveries", &[Category::Deliveries]),
     stack("newsletters", "Newsletters", &[Category::Newsletters]),
     stack("notifications", "Notifications", &[Category::Notifications]),
     stack("promotions", "Promotions", &[Category::Promotions]),
     stack("social", "Social", &[Category::Social]),
+    stack("sales", "Sales", &[Category::Sales]),
 ];
 
 const fn stack(id: &'static str, name: &'static str, categories: &'static [Category]) -> SectionSpec {
@@ -282,7 +283,7 @@ const fn rows(id: &'static str, name: &'static str, query: Query) -> SectionSpec
     SectionSpec { id, name, query, kind: SectionKind::Rows, heading: None }
 }
 
-const COLUMN_SECTIONS: [SectionSpec; 7] = [
+const COLUMN_SECTIONS: [SectionSpec; 8] = [
     SectionSpec {
         id: "attention",
         name: "Needs your attention",
@@ -296,6 +297,7 @@ const COLUMN_SECTIONS: [SectionSpec; 7] = [
     STACKS[3],
     STACKS[4],
     STACKS[5],
+    STACKS[6],
 ];
 
 const TRIAGE_SECTIONS: [SectionSpec; 7] = [
@@ -336,7 +338,7 @@ pub static RUNWAY: ViewSpec = ViewSpec {
     centred: true,
 };
 
-const EDITORIAL_SECTIONS: [SectionSpec; 8] = [
+const EDITORIAL_SECTIONS: [SectionSpec; 9] = [
     SectionSpec { id: "new", name: "New for you", query: Query::people(true), kind: SectionKind::Rows, heading: Some("New for you") },
     STACKS[0],
     STACKS[1],
@@ -344,6 +346,7 @@ const EDITORIAL_SECTIONS: [SectionSpec; 8] = [
     STACKS[3],
     STACKS[4],
     STACKS[5],
+    STACKS[6],
     SectionSpec { id: "seen", name: "Previously seen", query: Query::people(false), kind: SectionKind::Rows, heading: Some("Previously seen") },
 ];
 

@@ -25,14 +25,16 @@ impl Worker {
         let clock = LocalClock::now();
         let p = inbox_store::search::parse(text, clock.now_ms, i64::from(clock.offset_s) * 1000);
         let cat = self.store.catalog()?;
-        let own = scope.strip_prefix("@account:").or_else(|| {
+        let space = inbox_store::projection::space(scope)?;
+        let scope = if space.is_some() { "@inboxes" } else { scope };
+        let (account, scope) = inbox_store::search::account_scope(scope);
+        let own = account.or_else(|| {
             cat.boxes
                 .iter()
                 .find(|b| b.id == scope)
                 .map(|b| b.account.as_str())
         });
-        let account_wide = scope.starts_with("@account:");
-        let everywhere = account_wide || scope == "@everywhere";
+        let everywhere = scope == "@everywhere";
         let imap: BTreeMap<_, _> = self
             .store
             .imap_accounts()?
@@ -42,7 +44,7 @@ impl Worker {
         let template = s::RemoteQuery {
             query: text.into(),
             include_spam_trash: everywhere || !matches!(scope, "@live" | "@inboxes"),
-            collection_scope: own.is_some() && !account_wide,
+            collection_scope: own.is_some() && account.is_none(),
             text: p.terms.iter().map(|t| t.0.clone()).collect(),
             from: p.filters.from.clone(),
             to: p.filters.to.clone(),
@@ -59,7 +61,7 @@ impl Worker {
         let mut not_searched = Vec::new();
         for account in &cat.accounts {
             let a = &account.id;
-            if own.is_some_and(|owner| owner != a) {
+            if own.is_some_and(|owner| owner != a) || space.as_ref().is_some_and(|g| !g.accounts.contains(a)) {
                 continue;
             }
             let is_imap = imap.contains_key(a);
@@ -68,6 +70,13 @@ impl Worker {
                 continue;
             }
             if p.filters.waiting.is_some()
+                || p.filters.sales
+                || p.filters.local_labels_or_order()
+                || !p.filters.marks.is_empty()
+                || p.filters.expired_before.is_some()
+                || !p.filters.tasks.is_empty()
+                || p.filters.recipient.is_some()
+                || !p.filters.inside.is_empty()
                 || is_imap
                     && (p.filters.attachment.is_some()
                         || !p.filters.mailbox.is_empty()

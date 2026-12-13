@@ -39,7 +39,7 @@ pub struct FileHit {
     pub subject: String,
 }
 
-/// A page of `Command::Files`, newest first.
+/// A page of `Command::Files`, newest first unless the search requests oldest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilePage {
     pub files: Vec<FileHit>,
@@ -53,7 +53,7 @@ pub struct FilePage {
     pub capped: bool,
     /// Messages here known to carry files that aren't listed, because their content isn't
     /// downloaded on this server yet (Gmail's has:attachment says so before it is): (conversation,
-    /// message), newest first, up to 50, the first page only. Hydrate them and ask again to list
+    /// message), in search order, up to 50, the first page only. Hydrate them and ask again to list
     /// their files.
     #[serde(default)]
     pub unlisted: Vec<(Key, String)>,

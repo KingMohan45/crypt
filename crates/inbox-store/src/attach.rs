@@ -43,7 +43,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS attachment_cache(a TEXT,entry TEXT,part TEXT,file TEXT NOT NULL,bytes INTEGER NOT NULL,detected TEXT,used_ms INTEGER NOT NULL,
              PRIMARY KEY(a,entry,part),FOREIGN KEY(a,entry) REFERENCES entries(a,id) ON DELETE CASCADE) WITHOUT ROWID;",
         )?;
-        Ok(())
+        self.init_file_search()
     }
     fn attachment_table(&self) -> Result<bool> {
         Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='attachment_cache')")?.query_row([], |r| r.get(0))?)
@@ -171,12 +171,47 @@ impl Store {
                     name = format!("{stem} ({n}){ext}");
                 }
                 let (calendar, message) = self.file_facts(a, m, &id).unwrap_or_default();
-                let original = filename.filter(|f| *f != name && !f.is_empty() && f.len() <= 1024);
+                let original = filename.filter(|f| *f != name && !f.is_empty() && !f.trim().eq_ignore_ascii_case("unnamed part") && f.len() <= 1024);
                 (id, PartFacts { name, mime, bytes: size.max(0) as u64, inline, cached, size_estimated, detected, calendar, message, original })
             })
             .collect())
     }
 }
+/// Both the reader and Files number unnamed attachments in MIME order, including
+/// inline resources. Only the placeholder needs the sibling lookup. Leave the
+/// stored MIME metadata alone: a download can refine the file's type.
+pub(super) fn filename_sql(alias: &str, cache: bool) -> String {
+    let mime = if cache {
+        format!("coalesce((SELECT detected FROM attachment_cache ac WHERE (ac.a,ac.entry,ac.part)=({alias}.a,{alias}.entry,{alias}.id)),{alias}.mime)")
+    } else {
+        format!("{alias}.mime")
+    };
+    format!("CASE WHEN trim({alias}.filename)='unnamed part' COLLATE NOCASE THEN
+        inbox_default_name({mime},1+(SELECT count(*) FROM parts other
+            WHERE (other.a,other.entry)=({alias}.a,{alias}.entry) AND inbox_part_before(other.id,{alias}.id)
+              AND (other.filename IS NOT NULL OR EXISTS(SELECT 1 FROM mime_descriptor md
+                   WHERE (md.a,md.entry,md.part)=(other.a,other.entry,other.id) AND md.cid IS NOT NULL))))
+        ELSE {alias}.filename END")
+}
+
+pub(super) fn register_names(db: &rusqlite::Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags as Flags;
+    let flags = Flags::SQLITE_UTF8 | Flags::SQLITE_DETERMINISTIC | Flags::SQLITE_DIRECTONLY;
+    db.create_scalar_function(c"inbox_default_name", 2, flags, |ctx| {
+        Ok(safe_name(None, &ctx.get::<String>(0)?, ctx.get(1)?))
+    })?;
+    db.create_scalar_function(c"inbox_part_before", 2, flags, |ctx| {
+        Ok(natural(&ctx.get::<String>(0)?) < natural(&ctx.get::<String>(1)?))
+    })?;
+    // SQLite's built-in lower() folds only ASCII; the parser folds Unicode.
+    db.create_scalar_function(c"inbox_contains_folded", 2, flags, |ctx| {
+        let name: String = ctx.get(0)?;
+        let needle: String = ctx.get(1)?;
+        Ok(name.to_lowercase().contains(&needle))
+    })?;
+    Ok(())
+}
+
 /// A part ID as numbers for ordering ("1.10" -> [1, 10]); other IDs sort after, by text.
 fn natural(id: &str) -> (Vec<u64>, String) {
     let nums: Option<Vec<u64>> = id.split('.').map(|p| p.parse().ok()).collect();

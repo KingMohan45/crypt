@@ -121,7 +121,25 @@ pub fn short_name(mail: &crate::mail::Mail, a: &inbox_api::Account) -> String {
 
 /// What a row's preview says, for assistive technology to read on request (its description).
 pub fn thread_description(s: &Summary) -> String {
-    snippet(s).trim().chars().take(200).collect()
+    let preview: String = snippet(s).chars().take(200).collect();
+    if s.facts.category == "Sales" || s.facts.basis.starts_with("GitHub: ") || s.facts.basis == "Moved to Important by a rule" {
+        return format!("{}. {preview}", s.facts.basis);
+    }
+    preview
+}
+
+/// Keep the reason beside the sender, where even a long issue title can't
+/// displace it. The subject and preview keep their original search ranges.
+fn filing_reason(k: &Kit, s: &Summary) -> Option<El> {
+    let (reason, key) = if s.facts.category == "Sales" {
+        ("Sales", "sales-reason")
+    } else if s.facts.basis == "Moved to Important by a rule" {
+        ("Priority", "priority-reason")
+    } else {
+        (s.facts.basis.strip_prefix("GitHub: ")?, "github-reason")
+    };
+    Some(rune::text(reason.to_owned()).key(key).font(theme::ty::META)
+        .color(theme::ink(k.dark).muted).truncate_fade().shrink().min_w(0.0).help(s.facts.basis.clone()).a11y_hidden())
 }
 
 /// The text a row shows after the subject: the newest message's start, or nothing while the

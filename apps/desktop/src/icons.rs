@@ -132,10 +132,30 @@ pub static BELL: Icon = Icon {
     body: r#"<path d="M8 2.25C5.65 2.25 4 4.1 4 6.5V9.5L2.75 11.25H13.25L12 9.5V6.5C12 4.1 10.35 2.25 8 2.25Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M6.5 11.75C6.75 12.8 7.3 13.5 8 13.5C8.7 13.5 9.25 12.8 9.5 11.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
 };
 
+pub static PERSON: Icon = Icon {
+    name: "inbox-person",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="5.25" r="2.75" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M3 13.5C3.4 10.9 5.4 9.5 8 9.5C10.6 9.5 12.6 10.9 13 13.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
 /// Split view: the window as a list's column and a conversation beside it (the band's view
 /// button, shell/split.rs).
 pub static SPLIT_VIEW: Icon = Icon {
     name: "inbox-split-view",
     view: 16.0,
     body: r#"<path d="M2 3.5H14V12.5H2Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M6.5 3.5V12.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// Optional collapsible left navigation sidebar (parts/sidebar.rs).
+pub static SIDEBAR_LEFT: Icon = Icon {
+    name: "inbox-sidebar-left",
+    view: 16.0,
+    body: r#"<rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M6 3V13M3.6 6H4.6M3.6 8H4.6M3.6 10H4.6" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// Stacked layers: opt-in grouping of repeated senders in Feed (mail/feed_groups.rs).
+pub static LAYERS: Icon = Icon {
+    name: "inbox-layers",
+    view: 16.0,
+    body: r#"<path d="M2.5 5.75L8 2.75L13.5 5.75L8 8.75Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M2.5 8.75L8 11.75L13.5 8.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 11.25L8 14.25L13.5 11.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };

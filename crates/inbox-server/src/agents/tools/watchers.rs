@@ -31,7 +31,16 @@ pub(super) async fn events(served: &Served, args: &Value) -> Result<Value, CallE
             events,
             cursor,
             has_more,
-        }) => ok(json!({ "cursor":cursor,"events":events,"has_more":has_more })),
+        }) => {
+            let rows: Vec<_> = events.into_iter().map(|e| {
+                let mut row = json!(e);
+                if let Some(id) = &e.conversation_id {
+                    row["crypt_url"] = json!(Key::new(&e.account, id).mail_link(e.message_id.as_deref()));
+                }
+                row
+            }).collect();
+            ok(json!({ "cursor":cursor,"events":rows,"has_more":has_more }))
+        }
         Ok(_) => refusal("Crypt couldn't read the event feed."),
         Err(f) => refusal(fault_words(&f)),
     })
@@ -138,6 +147,7 @@ pub(super) async fn search(
             let mut value = json!(hit);
             value.as_object_mut().unwrap().remove("date_ms");
             value["date"] = json!(iso(hit.date_ms));
+            value["crypt_url"] = json!(key.mail_link(Some(&hit.message_id)));
             value
         } else if let Some(summary) = rows.iter().find(|s| s.key == key) {
             row(summary)

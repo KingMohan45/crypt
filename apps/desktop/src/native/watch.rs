@@ -4,34 +4,31 @@
 //!
 //! What's new comes from the engine's arrivals feed (`NewMail { after, limit }`): messages that
 //! arrived after their account was first caught up, unread, in an inbox, never the person's own.
-//! The app keeps the feed's `last` and asks again from it whenever the directory moves on. The
+//! The app drains each batch before advancing to its `last` when the directory moves on. The
 //! first ask after launch only learns where the feed is, so nothing that arrived while the app
 //! was closed notifies. Only accounts of the person's own notify (never the demo's), and only
 //! once new mail could notify: when the first of them has finished its first check for new mail
 //! (`Mail::ready_to_notify`). That is also when the system first asks to allow notifications,
 //! never at launch. At most `AT_ONCE` notifications post at a time, and anything beyond them
 //! becomes one summary. Mail bundled as promotions or notifications never notifies; "People"
-//! notifies only mail the bundles call People (the bundle is read from the newest page of All
-//! Inboxes, asked for beside the feed). Nothing posts while the window is in front. A
-//! notification per conversation (a newer message replaces the older), with Archive and Mark as
-//! Read where the account allows them; it leaves Notification Center once the conversation is
-//! read or gone from that page.
+//! notifies only mail the bundles call People. The feed carries the effective category even
+//! beyond the first page of All Inboxes. Nothing posts while the window is in front. Each
+//! conversation gets one notification (a newer message replaces the older), with Archive and
+//! Mark as Read where the account allows them. Recheck the posted conversations themselves.
 
 use std::collections::HashMap;
 
-use inbox_api::{Answer, Arrival, Command, Fault, Key, Row, ViewQuery};
-use inbox_core::{MailScope, PresetId, Route};
+use inbox_api::{Answer, Arrival, ArrivalPage, BoxInfo, Command, Fault, Key, Summary};
+use inbox_core::MailScope;
 use rune::Tx;
 
 use super::prefs::Notify;
 use crate::app::App;
 use crate::host::Host;
-use crate::mail::{Event, Item};
+use crate::mail::Event;
 
-/// Conversations looked at for their bundles and for what's been read: the newest of All Inboxes.
-pub(super) const PAGE: usize = 40;
-/// Arrivals asked for at a time; the feed's `last` skips any beyond them.
-pub(super) const FEED: usize = 200;
+/// Arrivals requested per page.
+const FEED: usize = 200;
 /// Notifications posted from one look; more become one summary.
 pub(super) const AT_ONCE: usize = 3;
 /// The summary's notification.
@@ -43,23 +40,98 @@ pub struct Watch {
     badge: Option<Option<u32>>,
     /// The directory revision and inbox unread count the last look was asked at.
     asked_at: Option<(u64, usize)>,
-    /// The page and the feed in flight.
-    page_request: Option<u64>,
+    /// The posted conversations and the feed in flight.
+    check_request: Option<u64>,
     feed_request: Option<u64>,
     /// What came back of each, until both have.
-    page: Option<HashMap<Key, (String, bool)>>,
-    feed: Option<(Vec<Arrival>, i64)>,
+    checked: Option<Vec<Summary>>,
+    feed: Option<Batch>,
     /// The feed's newest seq, once learnt (the first look only learns it).
     last: Option<i64>,
-    /// Each conversation on the page last time: its bundle and whether it's unread.
-    seen: HashMap<Key, (String, bool)>,
     /// Notifications posted and still shown, by conversation.
-    posted: HashMap<Key, String>,
+    posted: Posted,
+}
+
+/// Seeing a conversation fall off the first list page doesn't mean it's read.
+/// Check only the banners we actually posted, including watched replies outside
+/// the inbox. Keep the same bounded history even in a very busy inbox.
+#[derive(Default)]
+pub(super) struct Posted(Vec<(Key, String)>);
+
+impl Posted {
+    pub(super) fn remember(&mut self, key: Key, id: String) {
+        self.remove(&key);
+        self.0.push((key, id));
+    }
+
+    fn remove(&mut self, key: &Key) {
+        self.0.retain(|(k, _)| k != key);
+    }
+
+    pub(super) fn check(&self) -> Option<Command> {
+        (!self.0.is_empty()).then(|| Command::Summaries {
+            scope: "@live".to_owned(),
+            keys: self.0.iter().rev().take(40).map(|(k, _)| k.clone()).collect(),
+        })
+    }
+
+    pub(super) fn retire(&mut self, rows: &[Summary], boxes: &[BoxInfo]) -> Vec<String> {
+        let mut ids = Vec::new();
+        self.0.retain(|(key, id)| {
+            let keep = rows.iter().any(|s| {
+                &s.key == key && s.facts.unread && (s.watched || boxes.iter().any(|b| {
+                    b.account == key.account && b.role == "inbox" && s.mailboxes.contains(&b.id)
+                }))
+            });
+            if !keep {
+                ids.push(id.clone());
+            }
+            keep
+        });
+        ids
+    }
+}
+
+/// One check spans all pages up to its original high-water mark. Group before
+/// applying the banner limit so a busy inbox still gets only one summary.
+pub(super) struct Batch {
+    after: Option<i64>,
+    pub(super) last: i64,
+    pub(super) newest: HashMap<Key, Arrival>,
+}
+
+impl Batch {
+    pub(super) fn new(after: Option<i64>) -> Self {
+        Self { after, last: 0, newest: HashMap::new() }
+    }
+
+    pub(super) fn command(&self) -> Command {
+        match self.after {
+            Some(after) => Command::NewMail { after, limit: FEED, for_notification: true },
+            None => Command::NewMail { after: 0, limit: 1, for_notification: false },
+        }
+    }
+
+    /// The first look at launch only establishes the cursor. Further arrivals
+    /// during a paged look belong to the next check, with their own deadlines.
+    pub(super) fn push(&mut self, page: ArrivalPage) -> bool {
+        if self.last == 0 {
+            self.last = page.last;
+        }
+        let Some(after) = self.after else { return false };
+        for a in page.items {
+            if a.seq <= self.last && self.newest.get(&a.key).is_none_or(|b| (a.arrived_ms, a.seq) > (b.arrived_ms, b.seq)) {
+                self.newest.insert(a.key.clone(), a);
+            }
+        }
+        self.after = page.next_after.filter(|&n| n > after && n < self.last);
+        self.after.is_some()
+    }
 }
 
 /// Bundles that never notify (unless the thread is explicitly watched).
 pub(super) fn bulk(category: &str) -> bool {
-    matches!(category, "Promotions" | "Notifications" | "Updates" | "Newsletters" | "Social")
+    matches!(category, "Promotions" | "Sales" | "Notifications" | "Updates" | "Newsletters" | "Social")
 }
 
 /// Whether an arriving unread message should post a system notification.
@@ -132,58 +204,66 @@ pub(super) fn tend(s: &mut App) {
     // A new directory, or the unread count moving (mail read here or elsewhere).
     let revision = (s.mail.directory().revision, s.mail.directory().inbox.unread);
     let w = &s.native.watch;
-    if w.page_request.is_some() || w.feed_request.is_some() || w.asked_at == Some(revision) {
+    if w.check_request.is_some() || w.feed_request.is_some() || w.asked_at == Some(revision) {
         return;
     }
-    let query = ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, passive: true, ..ViewQuery::new(PresetId::Column) };
-    // Before the feed is known, one item is enough to learn its `last`.
-    let feed = match s.native.watch.last {
-        Some(after) => Command::NewMail { after, limit: FEED, for_notification: true },
-        None => Command::NewMail { after: 0, limit: 1, for_notification: false },
+    let feed = Batch::new(w.last);
+    let check = match w.posted.check() {
+        Some(command) => {
+            let Some(id) = s.submit_native(command) else { return };
+            Some(id)
+        }
+        None => None,
     };
-    let page = s.submit_native(Command::View(query));
-    let arrivals = page.and_then(|_| s.submit_native(feed));
+    let arrivals = s.submit_native(feed.command());
     let w = &mut s.native.watch;
-    w.page_request = page;
+    w.check_request = check;
     w.feed_request = arrivals;
-    if page.is_some() && arrivals.is_some() {
+    w.feed = arrivals.map(|_| feed);
+    if arrivals.is_some() {
         w.asked_at = Some(revision);
     }
 }
 
-/// The page or the feed came back; once both have, post for what's new and take back what's been
-/// read.
+/// Recheck old banners before posting their replacements.
 pub(super) fn answer(s: &mut App, id: u64, result: Result<Answer, Fault>) {
     let w = &mut s.native.watch;
-    if w.page_request == Some(id) {
-        w.page_request = None;
-        let mut page = HashMap::new();
-        if let Ok(Answer::View(v)) = result {
-            for row in &v.rows {
-                if let Row::Thread(t) = row {
-                    page.insert(t.key.clone(), (t.facts.category.clone(), t.facts.unread));
-                }
-            }
+    if w.check_request == Some(id) {
+        w.check_request = None;
+        if let Ok(Answer::Summaries(rows)) = result {
+            w.checked = Some(rows);
+        } else {
+            // A failed check isn't an empty inbox. Retry from the same cursor.
+            w.asked_at = None;
+            w.feed = None;
         }
-        w.page = Some(page);
     } else if w.feed_request == Some(id) {
         w.feed_request = None;
-        // An engine without the feed (or a failed read) learns nothing: the next look asks again.
-        w.feed = match result {
-            Ok(Answer::Arrivals(a)) => Some((a.items, a.last)),
-            _ => None,
-        };
-        if w.feed.is_none() {
+        if let Ok(Answer::Arrivals(page)) = result {
+            if let Some(feed) = &mut w.feed && feed.push(page) {
+                let command = feed.command();
+                let request = s.submit_native(command);
+                let w = &mut s.native.watch;
+                w.feed_request = request;
+                if request.is_some() {
+                    return;
+                }
+                w.feed = None;
+                w.asked_at = None;
+            }
+        } else {
+            w.feed = None;
             w.asked_at = None;
         }
     } else {
         return;
     }
-    if w.page_request.is_some() || w.feed_request.is_some() {
+    let w = &mut s.native.watch;
+    if w.check_request.is_some() || w.feed_request.is_some() {
         return;
     }
-    let (Some(page), feed) = (w.page.take(), w.feed.take()) else { return };
-    look(s, page, feed);
+    let (checked, feed) = (w.checked.take(), w.feed.take());
+    look(s, checked, feed);
 }
 
 /// A notification, in the shape the platform's poster takes it.
@@ -192,7 +272,7 @@ type Notice = inbox_platform::NotifyMessage;
 #[cfg(not(target_os = "linux"))]
 type Notice = rune_mac::notify::Notification;
 
-fn look(s: &mut App, page: HashMap<Key, (String, bool)>, feed: Option<(Vec<Arrival>, i64)>) {
+fn look(s: &mut App, checked: Option<Vec<Summary>>, feed: Option<Batch>) {
     let dir = s.mail.directory();
     let notify = s.native.prefs.notify;
     #[cfg(target_os = "windows")]
@@ -207,50 +287,38 @@ fn look(s: &mut App, page: HashMap<Key, (String, bool)>, feed: Option<(Vec<Arriv
     let in_front = rune_mac::notify::app_focused();
     let metrics = std::env::var_os("INBOX_METRICS").is_some();
     let w = &mut s.native.watch;
-    // Read, archived or moved on: its notification goes.
-    let gone: Vec<Key> = w.posted.keys().filter(|k| !page.get(*k).is_some_and(|(_, unread)| *unread)).cloned().collect();
-    let ids: Vec<String> = gone.iter().filter_map(|k| w.posted.remove(k)).collect();
-    #[cfg(target_os = "linux")]
-    inbox_platform::linux_notify_remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
-    #[cfg(not(target_os = "linux"))]
-    rune_mac::notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
-    if metrics && !ids.is_empty() {
-        eprintln!("inbox: notifications taken back: {}", ids.join(", "));
+    if let Some(rows) = checked {
+        let ids = w.posted.retire(&rows, &dir.boxes);
+        if !ids.is_empty() {
+            #[cfg(target_os = "linux")]
+            inbox_platform::linux_notify_remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+            #[cfg(not(target_os = "linux"))]
+            rune_mac::notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+            if metrics {
+                eprintln!("inbox: notifications taken back: {}", ids.join(", "));
+            }
+        }
     }
-    let Some((arrivals, last)) = feed else {
-        w.seen = page;
-        return;
-    };
+    let Some(Batch { newest, last, .. }) = feed else { return };
     let primed = w.last.is_some();
     w.last = Some(last);
     if !primed {
         if metrics {
             eprintln!("inbox: watching new mail from arrival {last} (permission {:?})", inbox_mac::permission());
         }
-        w.seen = page;
         return;
-    }
-    // One per conversation, its newest arrival; the page's bundle where it has the conversation
-    // (the seen page for one that dropped off since).
-    let mut newest: HashMap<Key, Arrival> = HashMap::new();
-    for a in arrivals {
-        if newest.get(&a.key).is_none_or(|b| a.arrived_ms >= b.arrived_ms) {
-            newest.insert(a.key.clone(), a);
-        }
     }
     let mut posts = Vec::new();
     for (key, a) in newest {
         let own = dir.account(&key.account).is_some_and(|acc| acc.info.kind != "synthetic");
-        let category = page.get(&key).or_else(|| w.seen.get(&key)).map_or("", |(c, _)| c.as_str());
-        // Read here already (the page says so): nothing to tell.
-        let unread = page.get(&key).is_none_or(|(_, u)| *u);
+        let category = a.category.as_str();
         let watched = a.watched || s.mail.is_watched(&key);
         let wanted = should_notify(notify, category, watched);
-        if metrics && own && unread {
+        if metrics && own {
             let why = if !wanted { "its kind doesn't notify" } else if !allowed { "notifications refused" } else if in_front { "the window is in front" } else { "notifies" };
             eprintln!("inbox: new mail in {}:{} ({category}): {why}", key.account, key.id);
         }
-        if !(own && unread && wanted && allowed && !in_front) {
+        if !(own && wanted && allowed && !in_front) {
             continue;
         }
         let rights = dir.rights(&key.account);
@@ -292,7 +360,7 @@ fn look(s: &mut App, page: HashMap<Key, (String, bool)>, feed: Option<(Vec<Arriv
                 n.actions.push(("read".to_owned(), "Mark as Read".to_owned()));
             }
         }
-        posts.push((key, a.arrived_ms, id, n));
+        posts.push((key, (a.arrived_ms, a.seq), id, n));
     }
     // Newest first; past a few, one summary says how many more.
     posts.sort_by_key(|(_, at, _, _)| std::cmp::Reverse(*at));
@@ -317,10 +385,9 @@ fn look(s: &mut App, page: HashMap<Key, (String, bool)>, feed: Option<(Vec<Arriv
         }
         // The summary stays until the person dismisses it; a conversation's goes once it's read.
         if posted && let Some(key) = key {
-            w.posted.insert(key, id);
+            w.posted.remember(key, id);
         }
     }
-    w.seen = page;
 }
 
 /// A banner's two lines: the subject, then the message's first words (cut at a word near 140
@@ -354,13 +421,8 @@ pub(super) fn clicked(s: &mut App, click: rune_mac::notify::Click, tx: &mut Tx) 
     let key = Key::new(account.to_owned(), thread.to_owned());
     s.native.watch.posted.remove(&key);
     match click.action() {
-        Some("archive") => s.send(Event::ArchiveItem(Item::Thread(key)), tx),
-        // Only while it's still unread: the toggle would otherwise mark it unread again.
-        Some("read") => {
-            if s.native.watch.seen.get(&key).is_none_or(|(_, unread)| *unread) {
-                s.send(Event::ToggleReadOf(key), tx);
-            }
-        }
+        Some("archive") => s.send(Event::ArchiveArrival(key), tx),
+        Some("read") => s.send(Event::ReadArrival(key), tx),
         // The conversation opens at its newest message, the one the notification was about.
         _ => {
             s.native.show();
@@ -385,13 +447,8 @@ pub(super) fn clicked_linux(s: &mut App, click: inbox_platform::NotifyClick, tx:
     let key = Key::new(account.to_owned(), thread.to_owned());
     s.native.watch.posted.remove(&key);
     match click.action.as_deref() {
-        Some("archive") => s.send(Event::ArchiveItem(Item::Thread(key)), tx),
-        // Only while it's still unread: the toggle would otherwise mark it unread again.
-        Some("read") => {
-            if s.native.watch.seen.get(&key).is_none_or(|(_, unread)| *unread) {
-                s.send(Event::ToggleReadOf(key), tx);
-            }
-        }
+        Some("archive") => s.send(Event::ArchiveArrival(key), tx),
+        Some("read") => s.send(Event::ReadArrival(key), tx),
         // The conversation opens at its newest message, the one the notification was about.
         _ => {
             if let Some(h) = s.native.handle.as_ref() {

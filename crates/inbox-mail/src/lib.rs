@@ -26,6 +26,9 @@ pub struct Fields {
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
+    /// Request an optional read receipt at the selected sending address (RFC 8098).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_read_receipt: bool,
     pub subject: String,
     pub body: String,
 }
@@ -127,7 +130,8 @@ pub struct Origin {
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub subject: String,
-    pub text: String,
+    /// None when the headers are here but the body hasn't been downloaded.
+    pub text: Option<String>,
 }
 pub fn bare_id(value: &str) -> Option<&str> {
     let id = value.trim();
@@ -329,6 +333,74 @@ pub fn thread_subject(subject: &str) -> String {
     }
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
+/// The same To and Cc for the immediate editor and the saved reply. Delivery
+/// addresses are exclusions, never additional recipients.
+pub fn reply_recipients(
+    own: &[String],
+    delivery: &[String],
+    from: &str,
+    reply_to: &[String],
+    original_to: &[String],
+    original_cc: &[String],
+    all: bool,
+) -> (Vec<String>, Vec<String>) {
+    let (mut to, mut cc) = (Vec::new(), Vec::new());
+    let mine = own
+        .iter()
+        .chain(delivery)
+        .filter_map(|v| email_of(v))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut seen = mine.clone();
+    let mut add = |v: &str, out: &mut Vec<String>| {
+        let token = v.trim();
+        // A stored name that reads as several addresses can't be sent as one (freeze says so,
+        // visibly), but it stays in the draft: the person sees it instead of losing it.
+        let key = email_of(token).or_else(|| last_bracketed(token).map(|_| token.to_lowercase()));
+        if let Some(key) = key
+            && seen.insert(key)
+        {
+            out.push(token.into())
+        }
+    };
+    // Compare the sender by address, so "Name <me@…>" is the person too.
+    let from_me = email_of(from).is_some_and(|e| mine.contains(&e));
+    if from_me {
+        for v in original_to {
+            add(v, &mut to)
+        }
+        // Mail only to the person's own addresses. From one of them to another (jordan@fieldnote.example
+        // to jordan@postbox.example, one message in Sent and Inbox): answered as the address it
+        // arrived at answers, to the one it came from. A note to self (to the same address):
+        // to that address.
+        if to.is_empty() {
+            let first = original_to.iter().find(|v| email_of(v).is_some()).cloned();
+            let to_other = first.as_deref().and_then(email_of).is_some_and(|t| email_of(from).is_some_and(|f| f != t));
+            to = if to_other { vec![from.to_owned()] } else { first.into_iter().collect() };
+            if to.is_empty() {
+                to.push(from.to_owned());
+            }
+        }
+    } else if reply_to.is_empty() {
+        add(from, &mut to)
+    } else {
+        for v in reply_to {
+            // A Reply-To that is the sender's own address keeps the sender's name.
+            let named = email_of(v).is_some_and(|e| email_of(from).as_deref() == Some(e.as_str()));
+            add(if named { from } else { v }, &mut to)
+        }
+    }
+    if all {
+        // As Gmail, Outlook and Apple Mail: the sender above, then the original's To in To
+        // and its Cc in Cc; an address in both stays in To, where it was first.
+        for v in original_to {
+            add(v, &mut to)
+        }
+        for v in original_cc {
+            add(v, &mut cc)
+        }
+    }
+    (to, cc)
+}
 /// `own`: every address that is the person's on this account (its address and sign-in, every
 /// send-as identity); the answered message's delivery addresses count too.
 pub fn make_draft(a: &str, own: &[String], mode: Mode, o: Option<Origin>) -> Option<Draft> {
@@ -374,62 +446,17 @@ pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, off
     }
     // Re: / Fwd: in front; Gmail threads by References whatever the prefix.
     d.fields.subject = prefixed(&o.subject, mode);
-    let mine = own
-        .iter()
-        .chain(&o.delivery_addresses)
-        .filter_map(|v| email_of(v))
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut seen = mine.clone();
-    let mut add = |v: &str, out: &mut Vec<String>| {
-        let token = v.trim();
-        // A stored name that reads as several addresses can't be sent as one (freeze says so,
-        // visibly), but it stays in the draft: the person sees it instead of losing it.
-        let key = email_of(token).or_else(|| last_bracketed(token).map(|_| token.to_lowercase()));
-        if let Some(key) = key
-            && seen.insert(key)
-        {
-            out.push(token.into())
-        }
-    };
     if mode != Mode::Forward {
-        // Compare the sender by address, so "Name <me@…>" is the person too.
-        let from_me = email_of(&o.from).is_some_and(|e| mine.contains(&e));
-        if from_me {
-            for v in &o.to {
-                add(v, &mut d.fields.to)
-            }
-            // Mail only to the person's own addresses. From one of them to another (jordan@fieldnote.example
-            // to jordan@postbox.example, one message in Sent and Inbox): answered as the address it
-            // arrived at answers, to the one it came from. A note to self (to the same address):
-            // to that address.
-            if d.fields.to.is_empty() {
-                let first = o.to.iter().find(|v| email_of(v).is_some()).cloned();
-                let to_other = first.as_deref().and_then(email_of).is_some_and(|t| email_of(&o.from).is_some_and(|f| f != t));
-                d.fields.to = if to_other { vec![o.from.clone()] } else { first.into_iter().collect() };
-                if d.fields.to.is_empty() {
-                    d.fields.to.push(o.from.clone());
-                }
-            }
-        } else if o.reply_to.is_empty() {
-            add(&o.from, &mut d.fields.to)
-        } else {
-            for v in &o.reply_to {
-                // A Reply-To that is the sender's own address keeps the sender's name.
-                let named = email_of(v).is_some_and(|e| email_of(&o.from).as_deref() == Some(e.as_str()));
-                add(if named { &o.from } else { v }, &mut d.fields.to)
-            }
-        }
-        if mode == Mode::ReplyAll {
-            // As Gmail, Outlook and Apple Mail: the sender above, then the original's To in To
-            // and its Cc in Cc; an address in both stays in To, where it was first.
-            for v in &o.to {
-                add(v, &mut d.fields.to)
-            }
-            for v in &o.cc {
-                add(v, &mut d.fields.cc)
-            }
-        }
+        (d.fields.to, d.fields.cc) = reply_recipients(
+            own, &o.delivery_addresses, &o.from, &o.reply_to, &o.to, &o.cc, mode == Mode::ReplyAll,
+        );
     }
+    // The headers are enough to reply in the right thread while offline. A
+    // forward still needs the original, and a preview isn't a quotation.
+    let Some(text) = o.text else {
+        normalize_recipients(&mut d.fields);
+        return (mode != Mode::Forward).then_some(d);
+    };
     let when = o.date_ms.map(|ms| rfc5322_date(ms, offset_s));
     let mut body = if mode == Mode::Forward {
         // A forward is a header block, then the original's text as it was.
@@ -453,7 +480,7 @@ pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, off
             None => format!("\n\n{} wrote:\n", o.from),
         }
     };
-    for line in o.text.lines() {
+    for line in text.lines() {
         if body.len() + line.len() > 256 * 1024 {
             body.push_str(if mode == Mode::Forward { "[…]\n" } else { "> […]\n" });
             break;
@@ -555,6 +582,10 @@ pub fn freeze_draft_at(d: &Draft, name: &str, addr: &str, now_ms: i64, offset_s:
         .subject(&d.fields.subject)
         .raw_header(HeaderValue::new(HeaderName::new_from_ascii_str("Date"), rfc5322_date(now_ms, offset_s)))
         .keep_bcc();
+    if d.fields.request_read_receipt {
+        // The return address is the validated From, never a caller-supplied header.
+        b = b.raw_header(HeaderValue::new(HeaderName::new_from_ascii_str("Disposition-Notification-To"), addr.to_owned()));
+    }
     if let Some(r) = revision.filter(|r| !r.is_empty() && r.len() <= 64 && r.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')) {
         b = b.raw_header(HeaderValue::new(HeaderName::new_from_ascii_str(DRAFT_REVISION), r.to_owned()));
     }
@@ -1339,7 +1370,7 @@ mod tests {
             to: to.iter().map(|v| v.to_string()).collect(),
             cc: cc.iter().map(|v| v.to_string()).collect(),
             subject: "x".into(),
-            text: "hi".into(),
+            text: Some("hi".into()),
         }
     }
     fn draft(mode: Mode, o: Origin) -> Draft {

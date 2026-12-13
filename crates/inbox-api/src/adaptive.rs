@@ -54,6 +54,7 @@ pub enum RecommendationAction {
     MoveToFeed,
     MoveToOther,
     MoveToImportant,
+    /// A separate, confirmed unsubscribe through the message, never a split change.
     Unsubscribe,
     Keep,
 }
@@ -99,7 +100,7 @@ pub struct Recommendation {
     pub kind: RecommendationKind,
     /// Split where this sender's mail currently lands ("important", "feed", or "other").
     pub current_split: String,
-    /// Recommended destination split ("feed", "other", or "important").
+    /// Recommended destination split. Unsubscribing leaves the current split alone.
     pub suggested_split: String,
     /// Plain-English explanation citing exact behavioral counts.
     pub reason: String,

@@ -65,6 +65,7 @@ mod native;
 /// the person's own is here.
 mod onboard;
 pub mod parts;
+pub mod popup;
 pub mod preview;
 mod print;
 pub mod remote;

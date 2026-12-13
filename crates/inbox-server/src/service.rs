@@ -48,6 +48,9 @@ const LINGER: Duration = Duration::from_secs(20);
 const DRAIN: Duration = Duration::from_secs(2);
 /// How long the tunnel may take to let go before the listeners close.
 const TUNNEL: Duration = Duration::from_secs(2);
+/// Past unregister: the engine and sockets drain together, then the last network
+/// tasks stop. Allow another second for the runtime to exit.
+pub(super) const DRAINING: Duration = STOP.saturating_add(TUNNEL).saturating_add(Duration::from_secs(1));
 
 /// What the service runs with: the engine's options (the profile and its network settings) and
 /// the build's version, reported by the registration and the serving line.

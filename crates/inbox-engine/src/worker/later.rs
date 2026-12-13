@@ -65,8 +65,7 @@ impl Worker {
             return Err(Fault::Stale);
         }
         let now = submission::now();
-        let op = self.store.queue_mail(&key.account, &key.id, &ids, &MailAction::Move { collection: label.to_owned() }, now)?;
-        self.store.snooze_add(&key.account, &key.id, until_ms, label, now)?;
+        let op = self.store.queue_snooze(&key.account, &key.id, &ids, label, until_ms, now)?;
         self.schedule_mail(&key.account)?;
         self.changed(vec![key.account.clone()], vec![key.clone()], true, true, true, false)?;
         Ok(op.map_or(Answer::NoChange, Answer::Action))
@@ -85,19 +84,33 @@ impl Worker {
     }
     pub(super) fn unsnooze(&mut self, key: &Key) -> Result<Answer> {
         let z = self.store.snooze_of(&key.account, &key.id)?.ok_or(Fault::Stale)?;
-        self.return_snoozed(&z, false)?;
+        if !self.return_snoozed(&z, false)? {
+            return Err(Fault::Stale);
+        }
         Ok(Answer::Configured)
     }
     /// Back to the inbox: the label off, Inbox on, unread (when its time came), at the top.
-    fn return_snoozed(&mut self, z: &inbox_store::later::Snooze, unread: bool) -> Result<()> {
+    fn return_snoozed(&mut self, z: &inbox_store::later::Snooze, unread: bool) -> Result<bool> {
         let now = submission::now();
         let catalog = self.store.catalog()?;
         let imap = catalog.accounts.iter().any(|a| a.id == z.a && a.kind == "imap");
         let inbox = catalog.boxes.into_iter().find(|b| b.account == z.a && b.role == "inbox").map(|b| b.id);
-        let ids = self.store.scoped_targets(&z.label, &z.a, &z.conversation)?;
+        let ids = if imap {
+            let ids = self.store.imap_snooze_targets(z)?;
+            // Discovery can precede the renamed folder's first page, even across a
+            // restart. Keep the reminder until we can actually queue its return.
+            if ids.is_empty() || inbox.is_none() {
+                return Ok(false);
+            }
+            ids
+        } else {
+            self.store.scoped_targets(&z.label, &z.a, &z.conversation)?
+        };
         if let Some(inbox) = inbox.filter(|_| !ids.is_empty()) {
             if imap {
-                self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Move { collection: inbox }, now)?;
+                if self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Move { collection: inbox }, now)?.is_none() {
+                    return Ok(false);
+                }
             } else {
                 self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Label { collection: inbox, apply: true }, now)?;
                 self.store.queue_mail(&z.a, &z.conversation, &ids, &MailAction::Label { collection: z.label.clone(), apply: false }, now)?;
@@ -113,7 +126,7 @@ impl Worker {
             self.store.snooze_cancel(&z.a, &z.conversation)?;
         }
         self.changed(vec![z.a.clone()], vec![Key::new(&z.a, &z.conversation)], true, true, true, false)?;
-        Ok(())
+        Ok(true)
     }
     /// Send later: hold a message in the outbox until `at_ms`.
     pub(super) fn send_later(&mut self, id: &str, revision: i64, at_ms: i64) -> Result<Answer> {
@@ -124,7 +137,7 @@ impl Worker {
         if d.revision != revision {
             return Err(Fault::Stale);
         }
-        let o = self.freeze_submission(&d, None)?;
+        let o = self.freeze_submission(&d, None, None)?;
         self.store.schedule_submission(o.id, at_ms)?;
         self.changed(vec![d.account.clone()], vec![], true, false, false, false)?;
         Ok(Answer::Submission(self.explained(self.store.outgoing(o.id)?)))
@@ -140,7 +153,7 @@ impl Worker {
     }
     /// The next time something here is due (a snooze's return, a scheduled send).
     pub(super) fn next_later(&self) -> Option<i64> {
-        let a = self.store.next_snooze().ok().flatten();
+        let a = self.store.next_snooze(self.snooze_checked_ms).ok().flatten();
         let b = self.store.next_scheduled().ok().flatten();
         let signin = self.auto_archive_signin.then(|| submission::now() + 60_000);
         a.into_iter().chain(b).chain(self.next_followup()).chain(self.next_quiet()).chain(signin).min()
@@ -164,12 +177,12 @@ impl Worker {
         for a in accounts {
             self.schedule_mail(&a)?;
         }
+        self.snooze_checked_ms = now;
         for (a, c) in self.store.snoozes_ended_elsewhere()? {
             crate::log::note("snooze ended elsewhere", format!("{a} {c}"));
         }
         for z in self.store.snoozes(None)?.into_iter().filter(|z| z.until_ms <= now) {
-            if self.require_mail_writes(&z.a).is_ok() {
-                self.return_snoozed(&z, true)?;
+            if self.require_mail_writes(&z.a).is_ok() && self.return_snoozed(&z, true)? {
                 n += 1;
             }
         }

@@ -518,6 +518,7 @@ impl Dir {
             MailScope::Inboxes => "Inbox".into(),
             MailScope::Starred => "Starred".into(),
             MailScope::Mailbox(id) => match self.mailbox(id) {
+                Some(b) if b.id.starts_with(inbox_api::SPACE_SCOPE) => b.name.clone(),
                 Some(b) if Role::of(&b.role) == Role::Inbox => self.account(&b.account).map_or_else(|| "Inbox".into(), |a| a.info.name.clone()),
                 Some(b) => b.name.clone(),
                 None => "Inbox".into(),

@@ -1,6 +1,6 @@
 //! The attachment browser ("Files"): every file of a person, a conversation or a search, newest
-//! first, in the list's place (parts/browse.rs draws it as tiles with pictures). Opened from the
-//! command menu, the right column and search's filter line; Escape goes back to where it was
+//! first by default, in the list's place (parts/browse.rs draws it as tiles with pictures). Opened from the
+//! command menu, sidebar, reader and search's filter line; Escape goes back to where it was
 //! opened. Its files open, save and drag out as the reader's do (mail/files.rs keeps each
 //! file's state for both), Space shows them in Quick Look, and O opens the message one came with.
 //!
@@ -29,6 +29,8 @@ pub const LOOK_AHEAD_MAX: u64 = 5 * 1024 * 1024;
 /// Whose files.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
+    /// Invitations and reminders from the selected accounts for one local week.
+    Agenda { accounts: Vec<String>, start_ms: i64, end_ms: i64 },
     /// The files of the messages a search finds: SearchMail's words and scope.
     Search { text: String, scope: String },
     /// One conversation's.
@@ -56,7 +58,8 @@ pub struct Place {
     /// The one quiet line an empty place says, said when it opens ("No files.").
     empty: String,
     pub origin: Origin,
-    /// Newest first, as the engine listed them, page after page.
+    pub agenda: Option<agenda::Week>,
+    /// In the engine's search order, page after page.
     pub files: Vec<FileHit>,
     /// The last page's `next`: more to ask for.
     pub next: Option<String>,
@@ -109,11 +112,15 @@ pub struct Browse {
     /// Files the person asked to open or look at that are being fetched, by (message, part).
     pub(super) asked: HashSet<(String, String)>,
     /// Messages known to carry files that weren't listed (their content wasn't here): being
-    /// downloaded for the place, by message.
-    pub(super) downloading: HashSet<String>,
+    /// downloaded for the place, by account and message.
+    pub(super) downloading: HashSet<(String, String)>,
     /// Every message the place asked to download, answered or not: never asked twice while it's
     /// open (one that fails, or brings no named file, would be listed as unlisted again).
-    pub(super) fetched: HashSet<String>,
+    pub(super) fetched: HashSet<(String, String)>,
+    /// The current page has messages whose file names are not here yet.
+    /// Remember the accounts, not the messages: when a gate opens the
+    /// original query must still match before we request anything.
+    pub(super) deferred: HashSet<String>,
     /// One of those has come: the place asks for its first page again.
     pub(super) refresh: bool,
     /// The tiles last in view.
@@ -123,6 +130,11 @@ pub struct Browse {
 /// What the person does in the browser, and how it opens.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
+    Agenda,
+    /// Previous / next week, or zero for today.
+    Week(i32),
+    LoadInvitations,
+    ExportAgenda(agenda::Export),
     /// Every file from someone: their name as shown, and their address.
     FromPerson { name: String, address: String },
     /// Every file from whoever the command menu's words name (`person::from_query(words)`),
@@ -157,6 +169,10 @@ pub enum Act {
 }
 
 impl Place {
+    fn item_count(&self) -> usize {
+        self.agenda.as_ref().map_or(self.files.len(), |week| week.page.items.len())
+    }
+
     /// The one quiet line of an empty place: "No files from Ana Ortiz.", "No files in this
     /// conversation.", "No files in these results.", "No files.".
     pub fn empty_words(&self) -> String {
@@ -262,6 +278,11 @@ impl Mail {
         let mut fx = Effects::new();
         // Opening the place: from someone, a conversation, the search on screen, or everyone.
         if let Some((source, title, empty)) = self.browse_opening(&act) {
+            // On compact screens Files opens from the filter popup. Leaving that
+            // modal behind the grid would consume the first Escape.
+            if let Some(f) = &mut self.finder {
+                f.menu = None;
+            }
             self.browse.round += 1;
             let round = self.browse.round;
             let origin = match self.open_key().cloned() {
@@ -278,8 +299,9 @@ impl Mail {
             self.browse.asked.clear();
             self.browse.downloading.clear();
             self.browse.fetched.clear();
+            self.browse.deferred.clear();
             self.browse.refresh = false;
-            self.browse.place = Some(Place { source, title, empty, origin, files: Vec::new(), next: None, total: 0, capped: false, answered: false, failed: false, at: 0, busy: false, want: Some(None), round });
+            self.browse.place = Some(Place { source, title, empty, origin, agenda: None, files: Vec::new(), next: None, total: 0, capped: false, answered: false, failed: false, at: 0, busy: false, want: Some(None), round });
             self.browse.rev += 1;
             self.revs.list += 1;
             // The app gives the keys to the grid.
@@ -288,7 +310,10 @@ impl Mail {
         }
         match act {
             Act::Move(by) => fx.extend(self.browse_move(by)),
-            Act::Rows(rows) => fx.extend(self.browse_move(rows.saturating_mul(crate::parts::browse::columns() as i32))),
+            Act::Rows(rows) => fx.extend(self.browse_move(if self.in_agenda() { rows } else { rows.saturating_mul(crate::parts::browse::columns() as i32) })),
+            Act::Week(by) => self.agenda_week(by),
+            Act::LoadInvitations => self.load_invitations(),
+            Act::ExportAgenda(how) => fx.push(Effect::ExportAgenda(how)),
             Act::To(i) => self.browse_to(i),
             Act::Open => fx.extend(self.browse_here(false, now)),
             Act::OpenAt(i) => {
@@ -317,6 +342,7 @@ impl Mail {
                                 fx.push(Effect::ScrollReader(y));
                             }
                         }
+                        Origin::Search if self.finder.as_ref().is_some_and(|f| f.in_field && f.split.is_none()) => fx.push(Effect::Focus(FocusTarget::Find)),
                         Origin::Search | Origin::List => fx.push(Effect::Focus(FocusTarget::List)),
                     }
                 }
@@ -334,21 +360,60 @@ impl Mail {
                 }
             }
             // The ways in are above.
-            Act::FromPerson { .. } | Act::FromNamed { .. } | Act::InConversation(_) | Act::InSearch | Act::All => {}
+            Act::Agenda | Act::FromPerson { .. } | Act::FromNamed { .. } | Act::InConversation(_) | Act::InSearch | Act::All => {}
         }
         fx
     }
     /// A message's content came down (`Req::Hydrate`'s answer): one the place was waiting for
     /// lists its files on the next pump.
-    pub(super) fn browse_hydrated(&mut self, message: &str) {
-        if self.browse.downloading.remove(message) && self.browse.place.is_some() {
+    pub(super) fn browse_hydrated(&mut self, key: &Key, message: &str, failed: bool) {
+        if self.browse.downloading.is_empty() {
+            return;
+        }
+        let id = (key.account.clone(), message.to_owned());
+        if self.browse.downloading.remove(&id) {
+            // If the connection closed during the fetch, let the next listing
+            // defer it. A bad message on a working connection must not loop.
+            if failed && !self.fetch_ahead(&key.account) {
+                self.browse.fetched.remove(&id);
+            }
             self.browse.refresh = true;
         }
+    }
+    /// Why not all the file names are here and whether the session's
+    /// Download anyway action would help.
+    pub fn browse_waiting(&self) -> Option<(&'static str, bool)> {
+        use inbox_api::NetworkPath;
+        let pending = &self.browse.deferred;
+        if pending.is_empty() {
+            return None;
+        }
+        if pending.iter().any(|id| self.dir.reach(id) == dir::Reach::Ok
+            && self.dir.account(id).is_some_and(|a| matches!(a.prefetch.path, NetworkPath::Metered | NetworkPath::Constrained)))
+        {
+            return Some(("Downloads paused on this connection.", true));
+        }
+        if pending.iter().any(|id| self.dir.reach(id) == dir::Reach::Offline) {
+            return Some(("Waiting for a connection to list files.", false));
+        }
+        if pending.iter().any(|id| self.dir.reach(id) == dir::Reach::SignIn) {
+            return Some(("Sign in again to list files.", false));
+        }
+        Some(("Waiting for mail to sync.", false))
+    }
+    pub fn browse_loading(&self) -> bool {
+        !self.browse.downloading.is_empty() || self.browse.refresh
     }
     /// What to ask the engine for now (`pump`).
     pub(super) fn browse_requests(&mut self) -> Vec<Req> {
         let mut out = Vec::new();
         self.browse_pictures();
+        self.agenda_pump(&mut out);
+        if self.browse.place.as_ref().is_some_and(|p| !p.busy && !p.failed)
+            && self.browse.deferred.iter().any(|id| self.fetch_ahead(id))
+        {
+            self.browse.refresh = true;
+        }
         // Files came down for messages the place was waiting on: its first page again, once
         // nothing else of it is on its way.
         if let Some(place) = &mut self.browse.place
@@ -404,7 +469,7 @@ impl Mail {
         }
     }
     /// The engine's answer to a Files asking.
-    pub(super) fn browse_answer(&mut self, ask: Ask, result: Result<Answer, Fault>) {
+    pub(super) fn browse_answer(&mut self, ask: Ask, result: Result<Answer, Fault>, fx: &mut Effects) {
         // The right column's count.
         if let Some(address) = ask.count_for {
             self.browse.counting = None;
@@ -419,6 +484,14 @@ impl Mail {
         let Some(place) = self.browse.place.as_mut().filter(|place| place.round == ask.round) else { return };
         place.busy = false;
         match result {
+            Ok(Answer::Agenda(page)) => {
+                if let Source::Agenda { start_ms, .. } = place.source {
+                    if place.agenda.as_ref().is_none_or(|week| week.reset || week.first != start_ms) {
+                        fx.push(Effect::AgendaTop);
+                    }
+                    Self::agenda_landed(place, start_ms, page, self.latest);
+                }
+            }
             Ok(Answer::FilePage(page)) if ask.after.is_none() => {
                 // The first page: the place shows these. Asked again (files came down), the
                 // cursor stays on its file.
@@ -431,14 +504,21 @@ impl Mail {
                 place.at = on.and_then(|(m, p)| place.files.iter().position(|h| h.message == m && h.part == p)).unwrap_or(place.at).min(place.files.len().saturating_sub(1));
                 // Messages whose files can't be listed until their content is here: download
                 // them (as the reader does a message it opens), and list again as they come.
+                self.browse.deferred.clear();
                 for (key, message) in page.unlisted {
-                    // The same gate as read-ahead: Files doesn't download then.
-                    if self.fetch_ahead(&key.account) && self.browse.fetched.insert(message.clone()) {
-                        self.browse.downloading.insert(message.clone());
-                        let want = (key, message);
-                        if !self.hydrate.contains(&want) && !self.hydrating.contains(&want) {
-                            self.hydrate.push(want);
-                        }
+                    let id = (key.account.clone(), message.clone());
+                    if self.browse.fetched.contains(&id) {
+                        continue;
+                    }
+                    if !self.fetch_ahead(&key.account) {
+                        self.browse.deferred.insert(key.account);
+                        continue;
+                    }
+                    self.browse.fetched.insert(id.clone());
+                    self.browse.downloading.insert(id);
+                    let want = (key, message);
+                    if !self.hydrate.contains(&want) && !self.hydrating.contains(&want) {
+                        self.hydrate.push(want);
                     }
                 }
             }
@@ -466,9 +546,12 @@ impl Mail {
         if self.browse.place.is_none() || !self.browse.asked.remove(&(at.message.clone(), at.part.clone())) {
             return fx;
         }
+        if look && !self.browsing() {
+            return fx;
+        }
         let Some(h) = self.browse.place.as_ref().and_then(|place| place.files.iter().find(|h| h.message == at.message && h.part == at.part)).cloned() else { return fx };
         match files::hand(&h.name, &h.mime, detected.as_deref(), Some(&path), look, self.file_trusted.contains(&(h.message.clone(), h.part.clone()))) {
-            files::Hand::Nothing => {}
+            files::Hand::Nothing => self.show_notice(NoticeKind::Info, "No preview available".into(), Some(h.name), UndoRef::None, now, &mut fx),
             // Space asked for it: Quick Look now it's here (the panel's, or Inbox's own).
             files::Hand::Look | files::Hand::Show => fx.extend(self.browse_quick_look(&h)),
             files::Hand::Save => {
@@ -517,6 +600,7 @@ impl Mail {
             return None;
         }
         Some(match act {
+            Act::Agenda => self.agenda_source(),
             Act::FromPerson { name, address } => {
                 let who = if name.trim().is_empty() { address.as_str() } else { name.as_str() };
                 (Source::Search { text: format!("from:{address}"), scope: "@live".to_owned() }, format!("Files from {who}"), format!("No files from {who}."))
@@ -532,8 +616,22 @@ impl Mail {
             Act::InSearch => {
                 let finder = self.finder.as_ref()?;
                 let words = finder.query.trim();
-                let title = if words.is_empty() { "Files in these results".to_owned() } else { format!("Files matching “{words}”") };
-                (Source::Search { text: find::engine_text(&finder.query), scope: self.find_scope() }, title, "No files in these results.".to_owned())
+                let account = finder.account.as_deref().and_then(|id| self.dir.account(id));
+                let tokens = find::tokens(words);
+                let query = match tokens.as_slice() {
+                    [t] if t.op.as_deref() == Some("attachment") && !t.value.is_empty() => format!("Files containing “{}”", t.value),
+                    _ => format!("Files matching “{words}”"),
+                };
+                let title = match (words.is_empty(), account) {
+                    (true, Some(a)) => format!("Files in {}", a.info.name),
+                    (true, None) if finder.everywhere || self.in_scheduled() => "All files".to_owned(),
+                    (true, None) if self.route.scope == MailScope::Inboxes => "Inbox files".to_owned(),
+                    (true, None) => format!("Files in {}", self.title()),
+                    (false, Some(a)) => format!("{query} in {}", a.info.name),
+                    (false, None) => query,
+                };
+                let empty = if words.is_empty() { "No files." } else { "No files in these results." };
+                (Source::Search { text: find::engine_text(&finder.query), scope: self.find_scope() }, title, empty.to_owned())
             }
             Act::All => (Source::Search { text: String::new(), scope: "@live".to_owned() }, "Files".to_owned(), "No files.".to_owned()),
             _ => return None,
@@ -546,6 +644,7 @@ impl Mail {
         self.browse.asked.clear();
         self.browse.downloading.clear();
         self.browse.fetched.clear();
+        self.browse.deferred.clear();
         self.browse.refresh = false;
         self.browse.rev += 1;
         self.revs.list += 1;
@@ -555,21 +654,23 @@ impl Mail {
     fn browse_move(&mut self, by: i32) -> Effects {
         let mut fx = Effects::new();
         let Some(place) = &mut self.browse.place else { return fx };
-        if place.files.is_empty() {
+        let count = place.item_count();
+        if count == 0 {
             return fx;
         }
-        let at = (place.at as i32).saturating_add(by).clamp(0, place.files.len() as i32 - 1) as usize;
+        let at = (place.at as i32).saturating_add(by).clamp(0, count as i32 - 1) as usize;
         if at != place.at {
             place.at = at;
             self.browse.rev += 1;
-            fx.push(Effect::Reveal(crate::parts::browse::tile_key(at)));
+            let key = if place.agenda.is_some() { crate::parts::agenda::row_key(at) } else { crate::parts::browse::tile_key(at) };
+            fx.push(Effect::Reveal(key));
         }
         fx
     }
     /// Puts the browser's cursor on the tile at `i`, when there is one.
     fn browse_to(&mut self, i: usize) {
         if let Some(place) = &mut self.browse.place
-            && i < place.files.len()
+            && i < place.item_count()
             && i != place.at
         {
             place.at = i;
@@ -583,8 +684,11 @@ impl Mail {
     /// Does what the cursor's file does: opens it (Return), or shows it in Quick Look (`look`,
     /// Space).
     fn browse_here(&mut self, look: bool, now: f64) -> Effects {
+        if self.in_agenda() {
+            return self.browse_message(now);
+        }
         let Some(h) = self.browse_current() else { return Effects::new() };
-        if look { self.browse_look(&h) } else { self.browse_open(&h, now) }
+        if look { self.browse_look(&h, now) } else { self.browse_open(&h, now) }
     }
     /// Opens a file of the place's, as the reader decides it (files::hand) with the file's bytes
     /// when they're here: a shortcut or Outlook's wrapper is saved, a page asks first, a file
@@ -628,14 +732,18 @@ impl Mail {
     /// Shows a file of the place's in Quick Look, as the reader's row does: web content and
     /// shortcuts open nothing from Space, what the panel wouldn't draw shows in Inbox's own
     /// preview, and one that isn't here comes for it.
-    fn browse_look(&mut self, h: &FileHit) -> Effects {
+    fn browse_look(&mut self, h: &FileHit, now: f64) -> Effects {
         let ready = match self.files.state(&h.message, &h.part) {
             Some(files::State::Ready { path, detected, .. }) => Some((path.clone(), detected.clone().or(Some(h.mime.clone())))),
             _ => None,
         };
         let detected = ready.as_ref().and_then(|(_, d)| d.as_deref());
         match files::hand(&h.name, &h.mime, detected, ready.as_ref().map(|(p, _)| p.as_path()), true, false) {
-            files::Hand::Nothing => Effects::new(),
+            files::Hand::Nothing => {
+                let mut fx = Effects::new();
+                self.show_notice(NoticeKind::Info, "No preview available".into(), Some(h.name.clone()), UndoRef::None, now, &mut fx);
+                fx
+            }
             files::Hand::Save => {
                 self.browse.saving = Some((h.message.clone(), h.part.clone()));
                 vec![Effect::SaveDialog { message: h.message.clone(), part: h.part.clone(), name: files::safe_file_name(&h.name) }]
@@ -654,9 +762,21 @@ impl Mail {
     /// Opens the conversation the cursor's file came with, at its message: the place stays under
     /// it.
     fn browse_message(&mut self, now: f64) -> Effects {
-        let Some(h) = self.browse_current() else { return Effects::new() };
-        let fx = self.step_inner(Event::Activate(Item::Thread(h.key)), now);
-        self.reader.arrive = Some(Arrive::Message(h.message));
+        let Some(p) = self.browse_place() else { return Effects::new() };
+        if p.agenda.as_ref().is_some_and(|week| week.reset) {
+            return Effects::new();
+        }
+        let (key, message) = if let Some(item) = p.agenda.as_ref().and_then(|week| week.page.items.get(p.at)) {
+            (item.key.clone(), item.message.clone())
+        } else if let Some(h) = p.current() {
+            (h.key.clone(), Some(h.message.clone()))
+        } else {
+            return Effects::new();
+        };
+        let fx = self.step_inner(Event::Activate(Item::Thread(key)), now);
+        if let Some(message) = message {
+            self.reader.arrive = Some(Arrive::Message(message));
+        }
         fx
     }
     /// Quick Look over the place's files that are here and safe to show, in the place's order,
@@ -730,6 +850,40 @@ pub(super) fn commands(s: &Mail) -> Vec<commands::Command> {
     let row = |group: Group, label: &str, act: Act, keys: &'static [Hotkey]| commands::Command { group, label: label.to_owned(), event: Event::Files(act), keys: keys.to_vec(), chord: None, checked: None };
     let place = s.browse_place();
     let mut out = Vec::new();
+    if s.in_agenda() {
+        const TODAY: &[Hotkey] = &[ch('t')];
+        const EARLIER: &[Hotkey] = &[Hotkey::plain(inbox_core::Key::Left)];
+        const LATER: &[Hotkey] = &[Hotkey::plain(inbox_core::Key::Right)];
+        const DOWN: &[Hotkey] = &[ch('j'), Hotkey::plain(inbox_core::Key::Down)];
+        const UP: &[Hotkey] = &[ch('k'), Hotkey::plain(inbox_core::Key::Up)];
+        if place.is_some_and(|p| p.item_count() > 0) {
+            out.push(row(Group::Conversation, "Open conversation", Act::Message, OPEN));
+            out.push(row(Group::Move, "Next item", Act::Move(1), DOWN));
+            out.push(row(Group::Move, "Previous item", Act::Move(-1), UP));
+            if let Some((items, ..)) = s.agenda_selection() {
+                out.push(row(Group::Conversation, "Save selected item as .ics…", Act::ExportAgenda(agenda::Export::Item), SAVE));
+                if items.len() > 1 {
+                    out.push(row(Group::Conversation, &format!("Save {} agenda items as .ics…", items.len()), Act::ExportAgenda(agenda::Export::Shown), &[]));
+                }
+            }
+            if let Some(item) = place.and_then(|p| p.agenda.as_ref()?.page.items.get(p.at))
+                && let Some(task) = super::tasks::task_at(item)
+            {
+                let action = super::tasks::Act::Complete(item.key.clone(), task);
+                out.push(commands::Command { group: Group::Conversation, label: "Complete task".into(), event: Event::Task(action), keys: vec![ch('x')], chord: None, checked: None });
+                out.push(commands::Command { group: Group::Conversation, label: "Edit task…".into(), event: Event::Task(super::tasks::Act::Edit), keys: vec![], chord: None, checked: None });
+            }
+        }
+        out.push(row(Group::Move, "Previous week", Act::Week(-1), EARLIER));
+        out.push(row(Group::Move, "Next week", Act::Week(1), LATER));
+        out.push(row(Group::GoTo, "Today", Act::Week(0), TODAY));
+        if place.is_some_and(|p| p.failed) {
+            out.push(row(Group::Conversation, "Try again", Act::TryAgain, &[]));
+        } else if place.and_then(|p| p.agenda.as_ref()).is_some_and(|week| !week.reading && week.loadable(s).next().is_some()) {
+            out.push(row(Group::GoTo, "Load invitations", Act::LoadInvitations, &[]));
+        }
+        return out;
+    }
     if place.is_some_and(|place| place.current().is_some()) {
         out.push(row(Group::Conversation, "Open file", Act::Open, OPEN));
         // Space is the grid's own key: the menu shows it as the chord.
@@ -769,6 +923,8 @@ pub(super) fn entries(s: &Mail) -> Vec<commands::Command> {
     if s.finder().is_some() {
         out.push(row(Group::GoTo, "Files in these results".to_owned(), Act::InSearch));
     }
-    out.push(row(Group::GoTo, "Files".to_owned(), Act::All));
+    for (label, act, c) in [("Files", Act::All, 'f'), ("Agenda", Act::Agenda, 'c')] {
+        out.push(commands::Command { chord: Some(commands::place_chord(c)), ..row(Group::GoTo, label.into(), act) });
+    }
     out
 }

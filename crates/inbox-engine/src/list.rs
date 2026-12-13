@@ -27,6 +27,7 @@ fn category(c: &str) -> m::Category {
         "Newsletters" => Newsletters,
         "Notifications" => Notifications,
         "Promotions" => Promotions,
+        "Sales" => Sales,
         "Social" => Social,
         _ => People,
     }
@@ -227,6 +228,7 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
     let signin = signin_of(st, &c, now_ms, impostor.is_some())?;
     let pinned = st.is_pinned(&c.account, &c.id)?;
     let watched = st.is_watched(&c.account, &c.id)?;
+    let task = st.mail_task(&c.account, &c.id)?;
     Ok(Summary {
         key: Key::new(&c.account, &c.id),
         facts: c,
@@ -239,6 +241,7 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
         signin,
         pinned,
         watched,
+        task,
     })
 }
 #[allow(clippy::large_enum_variant, reason = "short-lived values of a list page, built and consumed once")]
@@ -312,9 +315,8 @@ fn buckets(
     days: &BTreeMap<i64, Count>,
 ) -> Result<Vec<Bucket>, Fault> {
     let truth = |fixed: i64| clock.start_of_day(fixed + DAY_MS / 2);
-    let count = |lo: i64, hi: i64| -> Result<usize, Fault> {
-        Ok(if lo < hi { st.segment(sc, f, Some((lo, hi)), 0, usize::MAX >> 1, false)?.len() } else { 0 })
-    };
+    // Heading corrections only need the number of matching slots in [lo, hi).
+    let count = |lo, hi| st.segment_newer(sc, f, Some((lo, hi)), lo, false);
     // Pieces newest first: (label, from, to, n).
     let mut pieces: Vec<(String, i64, i64, usize)> = vec![];
     let mut prev: Option<(i64, i64)> = None;
@@ -447,7 +449,8 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
     let demo = accounts.iter().all(|a| a.kind == "synthetic");
     let owners = owners(st, &accounts)?;
     let unified = p::UNIFIED.iter().find(|(id, _, _)| *id == sc.id).map(|(_, name, _)| *name);
-    let mailbox = if unified.is_some() {
+    let space = p::space(sc.id)?;
+    let mailbox = if unified.is_some() || space.is_some() {
         None
     } else {
         st.scope_box(sc.id)?
@@ -457,6 +460,7 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
     let scope_title = match &q.route.scope {
         MailScope::Inboxes => "All inboxes".into(),
         MailScope::Starred => "Starred".into(),
+        MailScope::Mailbox(_) if let Some(space) = space => space.name,
         MailScope::Mailbox(_) if unified.is_some() => unified.unwrap_or_default().to_owned(),
         MailScope::Mailbox(_) => {
             let (account, name, role) = mailbox.as_ref().ok_or(Fault::Invalid)?;
@@ -490,7 +494,7 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
     let mut seg = vec![];
     // Sections, splits and bundles sort an inbox. Every other mailbox, and an inbox whose
     // bundles are switched off (`route.all`), is one plain list, newest first, by day.
-    let inbox = sc.id == p::INBOXES || mailbox.as_ref().is_some_and(|(_, _, role)| role == "inbox");
+    let inbox = sc.is_inbox();
     let plain = !inbox || q.route.all;
     let by_day = q.preset.spec().group_by == GroupBy::Date;
     let prepend_pinned = |sc: &mut p::ListScope<'_>, seg: &mut Vec<Segment>, f: Option<&[Facet]>| -> Result<bool, Fault> {
@@ -1050,7 +1054,7 @@ pub(crate) fn search(st: &Store, cache: &mut inbox_store::intent::Cache, text: &
 /// search without from: or to: (those already say who), not the person's own name, not a split.
 fn entities(st: &Store, cache: &inbox_store::intent::Cache, p: &inbox_store::search::Parsed, scope: &str, now_ms: i64) -> Result<Vec<EntityHit>, Fault> {
     let words: Vec<String> = p.terms.iter().map(|t| t.0.clone()).collect();
-    if words.iter().all(|w| w.chars().filter(|c| c.is_alphanumeric()).count() < 2) || !p.filters.from.is_empty() || !p.filters.to.is_empty() || scope.starts_with(inbox_api::SPLIT_SCOPE) || st.names_the_person(p)? {
+    if words.iter().all(|w| w.chars().filter(|c| c.is_alphanumeric()).count() < 2) || !p.filters.from.is_empty() || !p.filters.to.is_empty() || !p.filters.inside.is_empty() || !p.filters.marks.is_empty() || p.filters.local_labels_or_order() || p.filters.sales || p.filters.expired_before.is_some() || !p.filters.tasks.is_empty() || scope.starts_with(inbox_api::SPLIT_SCOPE) || st.names_the_person(p)? {
         return Ok(vec![]);
     }
     let typing = p.terms.last().is_some_and(|t| t.2);
@@ -1079,6 +1083,7 @@ pub(crate) struct Snapshot {
     text: String,
     scope: String,
     revision: u64,
+    clock: LocalClock,
     hits: Vec<inbox_store::search::Hit>,
     capped: bool,
     rejected: Vec<Rejected>,
@@ -1090,6 +1095,73 @@ pub(crate) struct Snapshots {
     next: u64,
     kept: std::collections::VecDeque<Snapshot>,
 }
+/// Only explicit paging past the quick count or Select All expands a search.
+/// Keep a bounded list of identities, not thousands of rendered rows.
+const EXTENDED: usize = 100_000;
+
+impl Snapshots {
+    fn locate(&self, text: &str, scope: &str, cursor: &str) -> Result<(usize, usize), Fault> {
+        let mut it = cursor.split(':');
+        let (Some("search"), Some(id), Some(at), None) = (it.next(), it.next().and_then(|v| v.parse::<u64>().ok()), it.next().and_then(|v| v.parse::<usize>().ok()), it.next()) else {
+            return Err(Fault::Invalid);
+        };
+        let n = self.kept.iter().position(|s| s.id == id && s.text == text && s.scope == scope).ok_or(Fault::Stale)?;
+        if at > self.kept[n].hits.len() {
+            return Err(Fault::Invalid);
+        }
+        Ok((n, at))
+    }
+
+    pub(crate) fn selection(&mut self, st: &Store, text: &str, scope: &str, after: &str, revision: u64) -> Result<Answer, Fault> {
+        let (n, _) = self.locate(text, scope, after)?;
+        let snap = &self.kept[n];
+        if snap.revision != revision || st.search_backlog()? != 0 {
+            return Err(Fault::Stale);
+        }
+        if !snap.rejected.is_empty() {
+            return Err(Fault::Invalid);
+        }
+        self.extend(st, n, revision)?;
+        let snap = &self.kept[n];
+        // A partial selection must never be passed off as all the matches.
+        if snap.capped {
+            return Err(Fault::Invalid);
+        }
+        let rows = st.search_selection(&snap.hits)?;
+        if rows.len() != snap.hits.len() {
+            return Err(Fault::Stale);
+        }
+        Ok(Answer::SearchSelection(rows))
+    }
+
+    fn extend(&mut self, st: &Store, n: usize, revision: u64) -> Result<(), Fault> {
+        let snap = &mut self.kept[n];
+        if !snap.capped || snap.hits.len() >= EXTENDED {
+            return Ok(());
+        }
+        // A fresh query against a different mailbox must not silently add
+        // messages to an old selection. Resolve relative dates at page one.
+        if snap.revision != revision || st.search_backlog()? != 0 {
+            return Err(Fault::Stale);
+        }
+        if !snap.rejected.is_empty() {
+            return Err(Fault::Invalid);
+        }
+        let parsed = inbox_store::search::parse(&snap.text, snap.clock.now_ms, i64::from(snap.clock.offset_s) * 1000);
+        let mut rest = st.remaining_search_keys(&parsed, &snap.scope, snap.clock.now_ms, EXTENDED + 1)?;
+        // Preserve the entire ranked prefix, including keys whose date would
+        // place them later in the continuation.
+        let mut seen: std::collections::HashSet<_> = snap.hits.iter().collect();
+        rest.retain(|h| !seen.remove(h));
+        if !seen.is_empty() && rest.len() + snap.hits.len() <= EXTENDED {
+            return Err(Fault::Stale);
+        }
+        snap.capped = rest.len() + snap.hits.len() > EXTENDED;
+        snap.hits.extend(rest.into_iter().take(EXTENDED - snap.hits.len()));
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments, reason = "one call site, each argument a distinct part of the page")]
 pub(crate) fn search_page(
     st: &Store,
@@ -1107,33 +1179,41 @@ pub(crate) fn search_page(
     }
     let limit = limit.clamp(1, 200);
     let p = inbox_store::search::parse(text, clock.now_ms, i64::from(clock.offset_s) * 1000);
-    let (n, offset) = match after {
+    let single;
+    let (snap, offset) = match after {
         None => {
             // The people index caught up first (nothing to do when no mail came in since).
             cache.refresh(st, clock.now_ms)?;
             let entities = entities(st, cache, &p, scope, clock.now_ms)?;
-            // A split is an inbox tab of the person's own: newest first, as the inbox lists.
+            // A saved split uses inbox order unless it explicitly asks for a date order.
             let all = if scope.starts_with(inbox_api::SPLIT_SCOPE) { st.search_all(&p, scope, clock.now_ms)? } else { st.search_all_with(&p, scope, clock.now_ms, cache)? };
             snaps.next += 1;
             let rejected = p.rejected.iter().chain(&all.rejected).map(|(t, r)| Rejected { token: t.clone(), reason: r }).collect();
-            snaps.kept.push_back(Snapshot { id: snaps.next, text: text.into(), scope: scope.into(), revision, hits: all.hits, capped: all.capped, rejected, ranked: all.ranked, entities });
-            // A few searches stay pageable (the app's current one and a back step or two).
-            while snaps.kept.len() > 8 {
-                snaps.kept.pop_front();
+            let snap = Snapshot { id: snaps.next, text: text.into(), scope: scope.into(), revision, clock, hits: all.hits, capped: all.capped, rejected, ranked: all.ranked, entities };
+            // A one-page search has no cursor to resume. In particular the agent's
+            // exclusion checks must not evict the search they run after each page.
+            if snap.hits.len() <= limit && !snap.capped {
+                single = snap;
+                (&single, 0)
+            } else {
+                snaps.kept.push_back(snap);
+                if snaps.kept.len() > 8 {
+                    snaps.kept.pop_front();
+                }
+                (&snaps.kept[snaps.kept.len() - 1], 0)
             }
-            (snaps.kept.len() - 1, 0)
         }
         Some(k) => {
-            let mut it = k.split(':');
-            let (Some("search"), Some(id), Some(at), None) = (it.next(), it.next().and_then(|v| v.parse::<u64>().ok()), it.next().and_then(|v| v.parse::<usize>().ok()), it.next()) else {
-                return Err(Fault::Invalid);
-            };
-            // An old cursor (from before snapshots, or a search long gone): search again.
-            let n = snaps.kept.iter().position(|s| s.id == id && s.text == text && s.scope == scope).ok_or(Fault::Stale)?;
-            (n, at)
+            let (n, offset) = snaps.locate(text, scope, k)?;
+            if offset == snaps.kept[n].hits.len() {
+                snaps.extend(st, n, revision)?;
+            }
+            // Keep a search being paged ahead of older, abandoned cursors.
+            let snap = snaps.kept.remove(n).ok_or(Fault::Stale)?;
+            snaps.kept.push_back(snap);
+            (&snaps.kept[snaps.kept.len() - 1], offset)
         }
     };
-    let snap = &snaps.kept[n];
     let slice = &snap.hits[offset.min(snap.hits.len())..(offset + limit).min(snap.hits.len())];
     // Each field marks the words that searched it: plain words everywhere; from: only the
     // sender (and addresses), to: only the people, subject: only the subject.
@@ -1142,6 +1222,9 @@ pub(crate) fn search_page(
     let subject_words = with(&[&p.filters.subject]);
     let sender_words = with(&[&p.filters.from]);
     let people_words = with(&[&p.filters.from, &p.filters.to]);
+    let file_expr = if (!p.filters.inside.is_empty() || !plain.is_empty()) && st.indexed_files()? {
+        inbox_store::search::match_expr(&p)
+    } else { None };
     // Ranked results are best first already (who the words name, who the mail is with, the
     // split, then the date): no "Top results" picked again over them, which read a hundred more
     // rows on every keystroke.
@@ -1151,7 +1234,17 @@ pub(crate) fn search_page(
         .into_iter()
         .map(|row| {
             let r = |t: &str, w: &[String]| inbox_store::search::ranges(t, w);
-            let (people, excerpt) = st.match_context(&row.key.account, &row.key.id, &people_words, &plain, &own)?;
+            let (people, mut excerpt) = st.match_context(&row.key.account, &row.key.id, &people_words, &plain, &own)?;
+            // Explain a hit inside a file without reading the attachment on every keystroke.
+            if (excerpt.is_none() || !p.filters.inside.is_empty()) && let Some(expr) = &file_expr
+                && let Some(name) = st.matching_filename(&row.key.account, &row.key.id, expr, &p.filters.filename)?
+            {
+                let name = inbox_store::attach::safe_name(Some(&name), "", 1);
+                excerpt = Some((format!("In attachment: {name}"), Vec::new()));
+            }
+            if !p.filters.tasks.is_empty() && let Some(task) = &row.task {
+                excerpt = Some((format!("{} · {}", clock.due_label(&task.due), task.title), Vec::new()));
+            }
             Ok(SearchHit {
                 server: false,
                 matches: Matches {
@@ -1172,7 +1265,7 @@ pub(crate) fn search_page(
         hits,
         total: snap.hits.len(),
         more: snap.capped,
-        next: (end < snap.hits.len()).then(|| format!("search:{}:{end}", snap.id)),
+        next: (end < snap.hits.len() || (snap.capped && end < EXTENDED && snap.rejected.is_empty())).then(|| format!("search:{}:{end}", snap.id)),
         indexing: st.search_backlog()?,
         top: 0,
         changed: snap.revision != revision,

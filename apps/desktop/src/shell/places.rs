@@ -7,7 +7,10 @@ use rune_kit::{Kit, glyphs};
 
 use crate::app::App;
 use crate::host::Host;
-use crate::mail::{Event, Item, Mail};
+use crate::keybindings::{primary, read_key};
+use crate::keys::label as key_label;
+use crate::mail::{Event, Finder, Item, Mail};
+use crate::mail::find::{self, Filter, Menu};
 use crate::parts::{bar, list};
 use crate::theme::{self, frame as f, ty, weight};
 use crate::icons;
@@ -16,14 +19,14 @@ use crate::icons;
 pub const FIND_KEY: &str = "find-input";
 
 thread_local! {
-    /// Whether the filters last drew folded into one "Filters" control (`find_head`).
-    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Last focusable control on the search filter bar as last drawn (`app::search_cycle`).
+    static LAST_CHIP: std::cell::Cell<&'static str> = const { std::cell::Cell::new("chip-files") };
 }
 
 /// The filters' last control as last drawn: where Shift-Tab from the search field lands, and
 /// where Tab leaves them for the field again (`app::search_cycle`), so every filter is reached.
 pub fn last_filter() -> &'static str {
-    if FOLDED.get() { "chip-filters" } else { "chip-files" }
+    LAST_CHIP.get()
 }
 /// The query in the band, in large type as Superhuman's search sets it (about 22 px there).
 const QUERY: rune::TextStyle = rune::TextStyle::new(20.0, 400.0).lh(26.0);
@@ -45,9 +48,15 @@ pub fn glyph_button(k: &Kit, key: &str, glyph: &'static rune::Icon, label: &str,
 }
 
 /// Search's field: what it would quietly ignore is marked where it's typed.
-pub fn find_field(s: &App, k: &Kit) -> El {
+pub fn find_field(s: &App, k: &Kit, compact: bool) -> El {
     let mail = &s.mail;
     let i = theme::ink(k.dark);
+    let placeholder = match mail.finder() {
+        _ if compact => "Search".to_owned(),
+        Some(f) if let Some(a) = f.account.as_deref().and_then(|id| mail.directory().account(id)) => format!("Search {}", a.info.name),
+        Some(f) if f.everywhere => "Search everywhere".to_owned(),
+        _ => format!("Search {}", here_label(mail)),
+    };
     // With suggestions under the field, the arrows move through them and Tab or Enter takes
     // one; else who the words name come first: Down moves into them, Tab or Enter scopes the
     // search to one, and with none highlighted Down, Tab and Enter take the keys to the results.
@@ -56,14 +65,15 @@ pub fn find_field(s: &App, k: &Kit) -> El {
         if crate::app::search_cycle(s, ev, tx) {
             return true;
         }
+        let menu_open = s.mail.finder().is_some_and(|f| f.menu.is_some());
         let suggesting = s.mail.find_suggestions().is_some();
         let pick = s.mail.finder().map_or(0, |f| f.pick);
         let picked = s.mail.find_entity_pick();
         let named = !s.mail.find_entities().is_empty();
         let e = match ev.key {
-            // One level at a time: the suggestions, then search itself.
+            // One level at a time: open filter menu, suggestions, highlighted entity, then search.
+            K::Escape if menu_open => Event::FindMenu(None),
             K::Escape if suggesting => Event::FindHush,
-            // A highlighted entity goes before the search itself, the words and results staying.
             K::Escape if let Some(n) = picked => Event::FindEntityStep(-(n as i32) - 1),
             K::Escape => Event::FindClose,
             K::Down if suggesting => Event::FindSuggest(1),
@@ -94,10 +104,10 @@ pub fn find_field(s: &App, k: &Kit) -> El {
         .key(FIND_KEY)
         .single_line()
         .grow(1.0)
-        .min_w(80.0)
+        .min_w(0.0)
         .py(2.5)
         .color(i.text)
-        .placeholder("Search", i.faint)
+        .placeholder(placeholder, i.faint)
         .caret(i.text, k.selection())
         .label("Search mail")
         .on_edit(|s: &mut App| &mut s.find)
@@ -143,111 +153,281 @@ pub fn sending_strip(s: &App, k: &Kit) -> Option<El> {
     Some(col().key("sending-strip").w_full().child(row().h(34.0).pl(f::text_x()).items_end().pb(6.0).child(text("On its way").font(ty::HEADING).color(i.muted)).role("heading").label("On its way")).children(holding).child(el().h(16.0).w_full().a11y_hidden()))
 }
 
-/// Where to search: this mailbox or everywhere, two quiet words, the current one in the text
-/// ink. First on the filters' row.
-fn scope_toggle(s: &App, k: &Kit) -> El {
-    let mail = &s.mail;
-    let Some(f) = mail.finder() else { return el() };
-    let scope = |key: &str, words: String, on: bool, everywhere: bool| filter_word(k, key, &words, on, "radio").on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::FindScope(everywhere), tx));
-    row()
-        .key("find-scope")
-        .role("radiogroup")
-        .label("Where to search")
-        .gap(WORDS)
-        .center_y()
-        .child(scope("find-here", mail.title(), !f.everywhere, false))
-        .child(scope("find-everywhere", "Everywhere".into(), f.everywhere, true))
+const CHIP_H: f32 = 30.0;
+
+fn here_label(mail: &Mail) -> String {
+    let title = mail.title();
+    if title == "All inboxes" { "Inbox".to_owned() } else { title }
 }
 
-/// Between search's words.
-const WORDS: f32 = 20.0;
-
-/// One of search's words (where to look, a filter): on, it's stronger, as the band's tabs are.
-fn filter_word(k: &Kit, key: &str, words: &str, on: bool, role: &'static str) -> El {
+fn scope_toggle(k: &Kit, here: &str, f: &Finder) -> El {
     let i = theme::ink(k.dark);
-    let (font, color) = if on { (weight(ty::UI, 600.0), i.text) } else { (ty::UI, i.muted) };
-    let w = rune::text::measure(words, &[], weight(ty::UI, 600.0), None).0.ceil();
-    row()
-        .key(key.to_owned())
-        .role(role)
-        .label(words.to_owned())
-        .checked(on)
-        .h(f::target())
-        .center_y()
-        .radius(6.0)
-        .focusable(true)
-        .focus_ring(2.0, 3.0, i.accent)
-        .hover_group()
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(rune::Cursor::Pointer)
-        .child(text(words.to_owned()).font(font).color(color).min_w(w).group_color(i.text).a11y_hidden())
+    let cell = |key: &str, name: &str, everywhere: bool| {
+        let on = f.account.is_none() && f.everywhere == everywhere;
+        let label = text(name.to_owned()).font(ty::UI).color(if on { i.text } else { i.muted }).max_w(126.0).truncate().a11y_hidden();
+        let b = bar::button::<App>(k, key, name, false, label, Event::FindFilter(Filter::Scope(everywhere)))
+            .role("radio").checked(on).focus_selected(on).h(CHIP_H - 4.0).px(10.0).radius(theme::craft::CELL);
+        if on { theme::craft::cell(b, k.dark) } else { theme::craft::press(b) }
+    };
+    let track = row().key("find-scope").role("radiogroup").label("Where to search").focus_group()
+        .h(CHIP_H).padding(2.0).gap(2.0).center_y().radius(theme::craft::WELL)
+        .child(cell("find-here", here, false))
+        .child(cell("find-everywhere", "Everywhere", true));
+    theme::craft::well(track, k.dark)
 }
 
-/// A filter under the search field: on, it holds its filter in the words.
-fn chip(k: &Kit, key: &str, words: &str, on: bool, event: Event) -> El {
-    // From… leads to its choices: a button, not a checkbox (68).
-    let role = if words.ends_with('…') { "button" } else { "checkbox" };
-    filter_word(k, key, words, on, role).on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(event.clone(), tx))
+/// A toggle, a picker, or a shortcut to the matching files. A selected picker has two
+/// targets: its label changes the choice and its × removes just that filter.
+fn chip(k: &Kit, key: &str, name: &str, glyph: &'static rune::Icon, on: bool, event: Event, remove: Option<Filter>) -> El {
+    let i = theme::ink(k.dark);
+    let color = if on { i.text } else { i.muted };
+    let toggle = matches!(event, Event::FindFilter(Filter::Toggle(_)));
+    let picker = matches!(event, Event::FindMenu(_));
+    let lead = if key == "chip-unread" && on {
+        row().size(13.0, 13.0).center().child(el().size(6.0, 6.0).radius(3.0).fill(i.accent))
+    } else {
+        icon(glyph, 13.0).color(color)
+    };
+    let content = row().gap(5.0).center_y().a11y_hidden().child(lead)
+        .child(text(name.to_owned()).font(ty::UI).color(color).group_color(i.text).max_w(128.0).truncate())
+        .children((picker && remove.is_none()).then(|| icon(&icons::CHEVRON_DOWN, 11.0).color(i.faint)));
+    let mut b = bar::button::<App>(k, key, name, false, content, event).h(CHIP_H).px(10.0).hover_group().radius(theme::craft::KEY);
+    if toggle {
+        b = b.role("checkbox").checked(on);
+    }
+    if let Some(filter) = remove {
+        let label = format!("Remove {name}");
+        let close = bar::button::<App>(k, &format!("{key}-clear"), &label, false, icon(&icons::CLOSE, 11.0).color(i.muted).a11y_hidden(), Event::FindFilter(filter))
+            .size(24.0, 26.0).center().mr(2.0).radius(5.0).help(label);
+        return theme::craft::key(row().h(CHIP_H).center_y().radius(theme::craft::KEY).child(b.pr(3.0)).child(close), k.dark);
+    }
+    theme::craft::press(if on { theme::craft::key(b, k.dark) } else { b.border(1.0, i.tray_edge) })
 }
 
-/// The date chip: a short menu of spans, any date filter in the words lighting it.
-fn date_chip(k: &Kit, q: &str) -> El {
-    let on = crate::mail::find::tokens(q).iter().any(crate::mail::find::date_filter_ok);
-    filter_word(k, "chip-date", "Date", on, "button")
-        .on_press_tx(|_s: &mut App, tx: &mut Tx| {
-            use rune::{PopupItem, PopupMenu};
-            let menu = PopupMenu::new()
-                .item(PopupItem::new("newer_than:7d", "In the Last Week"))
-                .item(PopupItem::new("newer_than:1m", "In the Last Month"))
-                .item(PopupItem::new("newer_than:1y", "In the Last Year"))
-                .separator()
-                .item(PopupItem::new("older_than:1y", "Older Than a Year"));
-            tx.popup_menu(menu, "chip-date", |s: &mut App, picked, tx| {
-                if let Some(f) = picked {
-                    s.send(Event::FindToggle(f.to_string()), tx);
-                }
-            });
-        })
+fn menu_row(k: &Kit, key: &str, title: &str, detail: Option<&str>, checked: bool, event: Event) -> El {
+    let i = theme::ink(k.dark);
+    let mut content = row().w_full().px(8.0).gap(8.0).center_y().a11y_hidden()
+        .child(text(title.to_owned()).font(ty::UI).color(i.text).truncate().max_w(184.0))
+        .child(el().grow(1.0));
+    let mut name = title.to_owned();
+    if let Some(d) = detail.filter(|d| *d != title) {
+        name = format!("{title}, {d}");
+        content = content.child(text(d.to_owned()).font(ty::META).color(i.faint).truncate_middle().shrink().min_w(0.0).max_w(232.0));
+    }
+    if checked {
+        content = content.child(icon(&glyphs::CHECK_SMALL, 14.0).color(i.text));
+    } else if matches!(event, Event::FindMenu(_)) {
+        content = content.child(icon(&icons::CHEVRON_RIGHT, 12.0).color(i.faint));
+    }
+    let b = bar::button::<App>(k, key, &name, false, content, event).w_full().role("menuitem")
+        .radius(theme::depth::inner(theme::depth::FLOAT, theme::depth::FLOAT_INSET))
+        .focus_selected(checked).focus_highlight(i.hover).no_focus_ring();
+    if checked { b.checked(true).fill(i.selected) } else { b }
 }
 
-/// Where the filters' row has too little room for them all (78): one "Filters" control
-/// ("Filters · 2" with two on) whose menu has every filter, ticked where it's on.
-fn filters_button(k: &Kit, q: &str) -> El {
-    let has = |t: &str| crate::mail::find::has(q, t);
-    let toks = crate::mail::find::tokens(q);
-    let from = toks.iter().any(|t| t.op.as_deref() == Some("from"));
-    let date = toks.iter().any(crate::mail::find::date_filter_ok);
-    let on = [has("is:unread"), has("is:starred"), has("has:attachment"), from, date].iter().filter(|x| **x).count();
-    let words = if on == 0 { "Filters".to_owned() } else { format!("Filters · {on}") };
-    let (unread, starred, attachment) = (has("is:unread"), has("is:starred"), has("has:attachment"));
-    filter_word(k, "chip-filters", &words, on > 0, "button")
-        .on_press_tx(move |_s: &mut App, tx: &mut Tx| {
-            use rune::{PopupItem, PopupMenu};
-            let menu = PopupMenu::new()
-                .item(PopupItem::new("is:unread", "Unread").checked(unread))
-                .item(PopupItem::new("is:starred", "Starred").checked(starred))
-                .item(PopupItem::new("has:attachment", "Has Attachment").checked(attachment))
-                .item(PopupItem::new("from:", "From…").checked(from))
-                .separator()
-                .item(PopupItem::new("newer_than:7d", "In the Last Week"))
-                .item(PopupItem::new("newer_than:1m", "In the Last Month"))
-                .item(PopupItem::new("newer_than:1y", "In the Last Year"))
-                .item(PopupItem::new("older_than:1y", "Older Than a Year"));
-            tx.popup_menu(menu, "chip-filters", |s: &mut App, picked, tx| {
-                if let Some(f) = picked {
-                    s.send(Event::FindToggle(f.to_string()), tx);
-                }
-            });
-        })
+fn menu_rule(k: &Kit) -> El {
+    el().w_full().h(1.0).my(4.0).fill(theme::ink(k.dark).tray_edge).a11y_hidden()
+}
+
+fn filter_bar(mail: &Mail, k: &Kit, f: &Finder, active: &find::Active) -> (El, Option<El>) {
+    let i = theme::ink(k.dark);
+    let account = f.account.as_deref().and_then(|id| mail.directory().account(id)).map(|a| a.info.name.as_str());
+    let multi = account.is_some() || mail.find_accounts().nth(1).is_some();
+    let from = active.from.as_deref().map(|value| {
+        if value.eq_ignore_ascii_case("me") {
+            return "Me".to_owned();
+        }
+        mail.name_for(value).unwrap_or_else(|| value.split('@').next().unwrap_or(value).to_owned())
+    });
+    let date = active.date.as_deref().map(find::date_label);
+    let date_choice = date.as_deref().or_else(|| active.sort.map(find::order_label));
+    let clear_date = if date.is_none() { Filter::Sort(None) } else { Filter::Date(None) };
+    let mut pickers = vec![
+        (Menu::Account, "chip-account", "Account", &icons::TRAY, account, Filter::Account(None)),
+        (Menu::From, "chip-from", "From", &icons::PERSON, from.as_deref(), Filter::From(None)),
+        (Menu::Recipient, "chip-recipient", "To", &icons::SENT, active.recipient.map(find::recipient_name), Filter::Recipient(None)),
+        (Menu::Folder, "chip-folder", "Folder", &glyphs::FOLDER, active.folder.as_deref(), Filter::Folder(None)),
+        (Menu::Date, "chip-date", "Date", &icons::CALENDAR, date_choice, clear_date),
+    ];
+    if active.category.is_some() || mail.find_has_google() {
+        pickers.push((Menu::Category, "chip-category", "Category", &icons::TAG, active.category.map(|c| c.name), Filter::Category(None)));
+    }
+    let toggles = [
+        ("chip-unread", "Unread", &icons::ENVELOPE, active.unread, find::UNREAD),
+        ("chip-attachment", "Attachments", &icons::PAPERCLIP, active.attachment, "has:attachment"),
+        ("chip-starred", "Starred", if active.starred { &glyphs::STAR_FILLED } else { &glyphs::STAR }, active.starred, find::STARRED),
+    ];
+    let count = toggles.iter().filter(|(_, _, _, on, _)| *on).count()
+        + pickers.iter().filter(|(_, _, _, _, value, _)| value.is_some()).count();
+    let reset = f.account.is_some() || active.resettable;
+    let here = here_label(mail);
+    let room = rune::memo::layout_size("find-chips-scroll").map_or(f::width(), |[w, _]| w);
+    let caption = |n: usize| {
+        let (menu, _, label, _, value, _) = pickers[n];
+        match (menu, value) {
+            (Menu::From, Some(v)) => format!("From: {v}"),
+            (Menu::Folder, Some(v)) => format!("In: {v}"),
+            _ => value.unwrap_or(label).to_owned(),
+        }
+    };
+    // The well, separator and trailing actions keep their room, even before typing. Each
+    // control adds its padding, glyphs and gap to the width of its current label.
+    let width = |s: &str| rune::text::measure(s, &[], ty::UI, None).0.ceil().min(128.0);
+    let need = f::text_x() + width(&here) + 300.0
+        + toggles.iter().map(|(_, label, ..)| width(label) + 44.0).sum::<f32>()
+        + (usize::from(!multi)..pickers.len()).map(|n| width(&caption(n)) + 64.0).sum::<f32>();
+    let fold = need > room;
+    let mut chips = row().key("find-chips").on_key(crate::app::search_cycle)
+        .pl(if room < 390.0 { f::inset() } else { f::text_x() }).pr(12.0).py(2.0).gap(6.0).center_y()
+        .child(scope_toggle(k, &here, f))
+        .child(el().w(1.0).h(16.0).mx(4.0).fill(i.tray_edge).a11y_hidden());
+    let mut last;
+    let toggle = |n: usize| {
+        let (key, label, icon, on, token) = toggles[n];
+        chip(k, key, label, icon, on, Event::FindFilter(Filter::Toggle(token)), None)
+    };
+    let picker = |n: usize| {
+        let (menu, key, _, icon, value, clear) = &pickers[n];
+        chip(k, key, &caption(n), icon, value.is_some(), Event::FindMenu(Some(*menu)), value.map(|_| clear.clone()))
+    };
+    if fold {
+        let label = if count == 0 { "Filters".to_owned() } else { format!("Filters · {count}") };
+        chips = chips.child(chip(k, "chip-filters", &label, &icons::SLIDERS, count > 0, Event::FindMenu(Some(Menu::Filters)), None));
+        last = "chip-filters";
+        if room >= 800.0 {
+            chips = chips.children((0..toggles.len()).map(toggle));
+            last = "chip-starred";
+        }
+    } else {
+        if multi {
+            chips = chips.child(picker(0));
+        }
+        chips = chips.child(toggle(0)).child(toggle(1)).children((1..pickers.len()).map(picker)).child(toggle(2));
+        last = "chip-starred";
+    }
+    if room >= 480.0 {
+        chips = chips.child(chip(k, "chip-files", "Files", &glyphs::FILE, false, Event::Files(crate::mail::browse::Act::InSearch), None));
+        last = "chip-files";
+    }
+    if reset && room >= 480.0 {
+        chips = chips.child(bar::button::<App>(k, "chip-clear", "Reset filters", false, text("Reset").font(ty::UI).color(i.muted).a11y_hidden(), Event::FindFilter(Filter::Reset)).h(CHIP_H).px(9.0));
+        last = "chip-clear";
+    }
+    LAST_CHIP.set(last);
+    let bar = row().key("find-chips-scroll").label("Filters").w_full().scroll_x().scroll_edge_fade(16.0).child(chips);
+    let Some(menu) = f.menu else { return (bar, None) };
+    let anchor = if fold { "chip-filters" } else { pickers.iter().find(|p| p.0 == menu).map_or("find-scope", |p| p.1) };
+    let mut items = col().key("find-menu-items").w_full().gap(2.0);
+    let same = |v: &Option<String>, name: &str| v.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(name));
+    match menu {
+        Menu::Account => {
+            for a in mail.find_accounts() {
+                let on = f.account.as_ref() == Some(&a.info.id);
+                let event = Event::FindFilter(Filter::Account((!on).then(|| a.info.id.clone())));
+                items = items.child(menu_row(k, &format!("find-menu-account-{}", a.info.id), &a.info.name, a.info.address.as_deref(), on, event));
+            }
+        }
+        Menu::From => {
+            let me = same(&active.from, "me");
+            items = items.child(menu_row(k, "find-menu-me", "Me", None, me, Event::FindFilter(Filter::From((!me).then(|| "me".to_owned())))));
+            for (n, (name, addr)) in mail.find_senders().into_iter().enumerate() {
+                let on = same(&active.from, addr) || same(&active.from, name);
+                let title = if name.is_empty() { addr } else { name };
+                items = items.child(menu_row(k, &format!("find-menu-sender-{n}"), title, Some(addr), on, Event::FindFilter(Filter::From((!on).then(|| addr.to_owned())))));
+            }
+            items = items.child(menu_rule(k)).child(menu_row(k, "find-menu-type", "Other sender…", None, false, Event::FindFilter(Filter::From(Some(String::new())))));
+        }
+        Menu::Recipient => {
+            for choice in find::RECIPIENTS {
+                let on = active.recipient == Some(choice);
+                let event = Event::FindFilter(Filter::Recipient((!on).then_some(choice)));
+                items = items.child(menu_row(k, &format!("find-menu-{choice:?}"), find::recipient_name(choice), Some(choice.token()), on, event));
+            }
+        }
+        Menu::Folder => {
+            let folder = |n, name: &str| {
+                let on = same(&active.folder, name);
+                menu_row(k, &format!("find-menu-folder-{n}"), name, None, on, Event::FindFilter(Filter::Folder((!on).then(|| name.to_owned()))))
+            };
+            let names = mail.label_names(false);
+            for (n, name) in names.iter().enumerate() {
+                items = items.child(folder(n, name));
+            }
+            if !names.is_empty() {
+                items = items.child(menu_rule(k));
+            }
+            for (n, name) in ["Inbox", "Sent", "Drafts", "Archive"].into_iter().enumerate() {
+                items = items.child(folder(names.len() + n, name));
+            }
+        }
+        Menu::Category => {
+            for category in inbox_api::GmailCategory::ALL {
+                let on = active.category == Some(category);
+                let event = Event::FindFilter(Filter::Category((!on).then_some(category)));
+                items = items.child(menu_row(k, &format!("find-menu-{}", category.label), category.name, None, on, event));
+            }
+        }
+        Menu::Date => {
+            for order in find::ORDERS {
+                let on = active.sort == Some(order);
+                let event = Event::FindFilter(Filter::Sort((!on).then_some(order)));
+                items = items.child(menu_row(k, &format!("find-menu-{}", order.token()), find::order_label(order), None, on, event));
+            }
+            items = items.child(menu_rule(k));
+            for (n, &(token, label)) in find::DATE_PRESETS.iter().enumerate() {
+                let on = same(&active.date, token);
+                items = items.child(menu_row(k, &format!("find-menu-date-{n}"), label, None, on, Event::FindFilter(Filter::Date((!on).then(|| token.to_owned())))));
+            }
+        }
+        Menu::Filters => {
+            for (key, label, _, on, token) in toggles {
+                items = items.child(menu_row(k, &format!("find-menu-{key}"), label, None, on, Event::FindFilter(Filter::Toggle(token))));
+            }
+            items = items.child(menu_rule(k));
+            for (menu, key, label, _, value, _) in pickers.iter().skip(usize::from(!multi)) {
+                items = items.child(menu_row(k, &format!("find-menu-{key}"), label, *value, false, Event::FindMenu(Some(*menu))));
+            }
+            if room < 480.0 {
+                items = items.child(menu_row(k, "find-menu-files", "Files", None, false, Event::Files(crate::mail::browse::Act::InSearch)));
+            }
+            if reset {
+                items = items.child(menu_rule(k)).child(menu_row(k, "find-menu-reset", "Reset filters", None, false, Event::FindFilter(Filter::Reset)));
+            }
+        }
+    }
+    if let Some((_, _, _, _, Some(_), clear)) = pickers.iter().find(|p| p.0 == menu) {
+        let label = match menu {
+            Menu::Account => "All accounts",
+            Menu::From => "Any sender",
+            Menu::Recipient => "Any recipient",
+            Menu::Folder => "Any folder",
+            Menu::Category => "Any category",
+            Menu::Date if date.is_none() => "Automatic order",
+            Menu::Date => "Any time",
+            Menu::Filters => "Reset filters",
+        };
+        items = items.child(menu_rule(k)).child(menu_row(k, "find-menu-remove", label, None, false, Event::FindFilter(clear.clone())));
+    }
+    let width: f32 = match menu {
+        Menu::From | Menu::Account => 372.0,
+        Menu::Date | Menu::Category => 196.0,
+        _ => 244.0,
+    };
+    let scroll = col().key("find-menu-scroll").w_full().shrink().min_h(0.0).max_h(372.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(items);
+    let card = col().key(format!("find-menu-{menu:?}")).role("menu").label("Search filters").focus_group()
+        .modal_tx(true, |s: &mut App, tx: &mut Tx| s.send(Event::FindMenu(None), tx))
+        .anchored_fit(anchor, rune::Side::Bottom, rune::Align::Start, 6.0).anchored_round()
+        .w(width.min(room - 16.0)).padding(theme::depth::FLOAT_INSET).child(k.scroll_bar(scroll));
+    (bar, Some(theme::depth::float(card, k.dark, theme::depth::FLOAT)))
 }
 
 /// The element that has the keys while they're in search's results.
 pub const RESULTS_KEY: &str = "search-results";
 
 /// Search's results, laid over the list (which keeps its place and scroll underneath). Under
-/// the field: filter chips, suggestions for the operator being typed, what the engine would
-/// ignore, and how many conversations match; then the matches in the list's own rows, page by
-/// page as the person scrolls, with where they matched marked. Recent searches while empty.
+/// the field: filter chips, suggestions, unrecognised operators and a conversation count; then
+/// the matches in the list's own rows, page by page as the person scrolls, with where they
+/// matched marked. Recent searches while empty.
 pub fn find_results(s: &App, k: &Kit) -> El {
     let mail = &s.mail;
     let i = theme::ink(k.dark);
@@ -274,60 +454,18 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     }
     let look = list::look(mail);
     let q = f.query.trim();
-    let line = |key: &str, words: String, color: rune::Color| row().key(key.to_owned()).w_full().min_h(30.0).pl(f::text_x()).pr(12.0).center_y().child(text(words).font(ty::UI).color(color).wrap()).role("status");
-    let mut head = col().key("find-head").w_full().pb(4.0).gap(2.0);
+    let line = |key: &str, words: String, color: rune::Color| row().key(key.to_owned()).w_full().min_h(30.0).pl(f::text_x()).pr(12.0).center_y().child(text(words).font(ty::UI).color(color).wrap().shrink().min_w(0.0)).role("status");
+    let mut head = col().key("find-head").w_full().pt(6.0).pb(4.0).gap(2.0);
     let mut empty: Option<El> = None;
-    // The common filters, one press each; From… and Date… lead to their choices.
-    // Where to search, then the filters, on one line that scrolls sideways where the pane is
-    // narrow: nothing truncates or wraps at any width (appearance 55).
-    // Does the whole row fit the room it has (as last laid out)? If not, the filters fold into
-    // one control rather than run off the pane cut mid-word (78).
-    let room = rune::memo::layout_size("find-chips-scroll").map_or(f32::MAX, |[w, _]| w);
-    let need = {
-        thread_local! {
-            static CHIPS_CACHE: std::cell::RefCell<(u32, String, f32)> = const { std::cell::RefCell::new((0, String::new(), 0.0)) };
-        }
-        let ui_bits = ty::UI.size.to_bits();
-        let title = mail.title();
-        let static_w = CHIPS_CACHE.with(|c| {
-            let mut g = c.borrow_mut();
-            if g.0 == ui_bits && g.1 == title {
-                return g.2;
-            }
-            let chip_w = |w: &str| rune::text::measure(w, &[], weight(ty::UI, 600.0), None).0 + WORDS;
-            let scope_w = rune::text::measure(&title, &[], weight(ty::UI, 560.0), None).0 + rune::text::measure("Everywhere", &[], ty::UI, None).0 + 34.0 + 9.0;
-            let w = 12.0 + scope_w + ["Unread", "Starred", "Has attachment", "From…", "Files"].iter().map(|w| chip_w(w)).sum::<f32>() + chip_w("Date") + 14.0;
-            *g = (ui_bits, title, w);
-            w
-        });
-        f::text_x() + static_w
-    };
-    let fold = need > room;
-    FOLDED.set(fold);
-    let chips = row()
-        .key("find-chips")
-        .on_key(crate::app::search_cycle)
-        // The chips' outer edge on the column's one left edge: the count and the rows' text
-        // start there too.
-        .pl(f::text_x())
-        .pr(12.0)
-        .gap(WORDS)
-        .center_y()
-        .child(scope_toggle(s, k))
-        .child(el().w(12.0).a11y_hidden());
-    let chips = if fold {
-        chips.child(filters_button(k, &f.query))
-    } else {
-        chips
-            .child(chip(k, "chip-unread", "Unread", crate::mail::find::has(&f.query, "is:unread"), Event::FindToggle("is:unread".into())))
-            .child(chip(k, "chip-starred", "Starred", crate::mail::find::has(&f.query, "is:starred"), Event::FindToggle("is:starred".into())))
-            .child(chip(k, "chip-attachment", "Has attachment", crate::mail::find::has(&f.query, "has:attachment"), Event::FindToggle("has:attachment".into())))
-            .child(chip(k, "chip-from", "From…", crate::mail::find::tokens(&f.query).iter().any(|t| t.op.as_deref() == Some("from")), Event::FindToggle("from:".into())))
-            .child(date_chip(k, &f.query))
-            // These results' files, in the attachment browser (parts/browse.rs).
-            .child(chip(k, "chip-files", "Files", false, Event::Files(crate::mail::browse::Act::InSearch)))
-    };
-    head = head.child(row().key("find-chips-scroll").label("Filters").w_full().scroll_x().scroll_edge_fade(16.0).child(chips));
+
+    let active = find::active(q);
+    let has_reset = active.resettable || f.account.is_some();
+    let mut menu = None;
+    if !split {
+        let (bar, picker) = filter_bar(mail, k, f, &active);
+        head = head.child(bar);
+        menu = picker;
+    }
     // The model reading a search that found nothing (know.rs).
     head = head.children(crate::parts::answer::reading_search(k, mail));
     // What the operator being typed can take.
@@ -420,30 +558,38 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                     .cursor(rune::Cursor::Pointer)
                     .child(icon(&glyphs::SEARCH, 14.0).color(i.faint).a11y_hidden())
                     .child(text(r.clone()).font(ty::ROW).color(i.text).truncate().a11y_hidden())
-                    .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::FindRecent(words.clone()), tx));
+                    .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::FindText(words.clone()), tx));
                 head = head.child(col().w_full().px(f::inset()).child(k.interactive(b)));
             }
         }
         // Nothing searched and nothing recent: no line explaining the interface (60, 44); the
         // field's placeholder and the filters say what it does.
-    } else if answered || (!f.answered.is_empty() && (f.total > 0 || f.stale)) {
+    } else if mail.find_scope_answered() && (answered || (!f.answered.is_empty() && (f.total > 0 || f.stale))) {
         // A query in flight keeps the last answer's results on screen, and its count line with
         // them: the head holds its height, so the list doesn't jump while the person types. A
         // sentence about a query names the one answered, not the one still being typed.
         let shown = if answered { q } else { f.answered.as_str() };
+        let here = here_label(mail);
+        let active_account = f.account.as_deref().and_then(|id| mail.directory().account(id)).map(|a| a.info.name.as_str());
+        let place = active_account.unwrap_or(&here);
         let count = match (f.total, f.more) {
-            // The words searched, in a sentence (65).
-            (0, _) if f.everywhere => format!("Nothing matches “{shown}” anywhere."),
-            (0, _) => format!("Nothing in {} matches “{shown}”.", mail.title()),
-            (_, true) => "More than 1,000 conversations".to_owned(),
+            (0, _) if f.everywhere && active_account.is_none() && shown.eq_ignore_ascii_case("is:pinned") => "No pinned conversations.".into(),
+            (0, _) if f.everywhere && active_account.is_none() && shown.eq_ignore_ascii_case("is:watched") => "No watched conversations.".into(),
+            (0, _) if f.everywhere && active_account.is_none() && shown.eq_ignore_ascii_case("is:muted") => "No muted conversations.".into(),
+            (0, _) if f.everywhere && active_account.is_none() && shown.eq_ignore_ascii_case("is:expired") => "No unopened offers past their end date.".into(),
+            (0, _) if f.everywhere && active_account.is_none() && shown.eq_ignore_ascii_case("is:sales") => "No mail filed as sales.".into(),
+            (0, _) if f.everywhere && active_account.is_none() => format!("Nothing matches “{shown}” anywhere."),
+            (0, _) => format!("Nothing in {place} matches “{shown}”."),
+            (n, true) => format!("More than {} conversations", crate::mail::dir::grouped(n)),
             (1, _) => "1 conversation".to_owned(),
             (n, _) => format!("{} conversations", crate::mail::dir::grouped(n)),
         };
+        let count = match active_account {
+            Some(name) if f.total > 0 => format!("{count} in {name}"),
+            _ => count,
+        };
         // While older mail is still on its way, the results can't cover it: said with the count.
-        // Only while older mail is really on its way (the engine has a time left, or the account
-        // is syncing it now), not for an account that can't sync (85); after a sentence, its own.
-        // Paused for the network (metered, Low Data Mode) is said as paused, not downloading.
-        let missing = |a: &&inbox_api::Account| a.info.kind != "synthetic" && matches!(a.backfill, inbox_api::BackfillState::NotStarted | inbox_api::BackfillState::Partial) && a.trouble.is_none();
+        let missing = |a: &&inbox_api::Account| f.account.as_ref().is_none_or(|id| a.info.id == *id) && a.info.kind != "synthetic" && matches!(a.backfill, inbox_api::BackfillState::NotStarted | inbox_api::BackfillState::Partial) && a.trouble.is_none();
         let accounts = &mail.directory().accounts;
         let partial = accounts.iter().filter(missing).any(|a| a.inventory.paused.is_none() && (a.inventory.eta.is_some() || matches!(a.sync, inbox_api::SyncState::Syncing { .. })));
         let paused = !partial && accounts.iter().filter(missing).any(|a| a.inventory.paused.is_some());
@@ -461,12 +607,21 @@ pub fn find_results(s: &App, k: &Kit) -> El {
         if f.stale {
             status = status.child(text("·").font(ty::UI).color(i.faint).a11y_hidden()).child(small_button(k, "find-refresh".into(), "Mail changed · Refresh", Event::FindRefresh));
         }
-        // No match: one calm line on the results' optical centre with its one action, not a
-        // status over a blank page (appearance 59).
+        // Keep the way out beside the empty result: widen the scope or remove filters.
         if answered && f.total == 0 && !f.stale {
             let mut center = col().key("find-empty").w_full().h_full().center().pb(80.0).px(24.0).gap(12.0).child(text(count_words.clone()).font(ty::UI).color(i.muted).wrap().max_w(520.0).role("status"));
-            if !f.everywhere {
-                center = center.child(bar::button::<App>(k, "find-wider", "Search everywhere", false, row().px(10.0).child(text("Search everywhere").font(weight(ty::UI, 520.0)).color(i.text).a11y_hidden()), Event::FindScope(true)));
+            let mut actions = row().gap(8.0).center_y();
+            if !f.everywhere || f.account.is_some() {
+                actions = actions.child(small_button(k, "find-wider".into(), "Search everywhere", Event::FindFilter(Filter::Scope(true))));
+            }
+            let sales = f.everywhere && f.account.is_none() && q.eq_ignore_ascii_case("is:sales");
+            if sales {
+                actions = actions.child(small_button(k, "find-sales-rule".into(), "Sales rule", Event::OpenSettingsAt(crate::mail::rules::SECTION)));
+            } else if has_reset {
+                actions = actions.child(small_button(k, "find-reset-empty".into(), "Reset filters", Event::FindFilter(Filter::Reset)));
+            }
+            if !f.everywhere || f.account.is_some() || has_reset || sales {
+                center = center.child(actions);
             }
             empty = Some(center);
         } else {
@@ -476,8 +631,8 @@ pub fn find_results(s: &App, k: &Kit) -> El {
         // No earlier count to keep: the count line's room, held.
         head = head.child(row().key("find-count").w_full().h(30.0));
     }
-    if !q.is_empty() && empty.is_none() && f.indexing > 0 {
-        head = head.child(line("find-indexing", format!("Still indexing {} messages, so some may be missing.", crate::mail::dir::grouped(f.indexing)), i.faint));
+    if !q.is_empty() && f.indexing > 0 {
+        head = head.child(line("find-indexing", "Indexing mail and attachments…".to_owned(), i.faint));
     }
     // The matches, as a virtual list: rows build as they scroll in, and the next page is asked
     // for before the person reaches the end.
@@ -559,7 +714,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                     })
                     .on_secondary_press(move |s: &mut App, p, tx: &mut Tx| {
                         s.send(Event::Point(Item::Thread(key.clone())), tx);
-                        list::open_menu::<App>(&s.mail, &key, p.into(), tx);
+                        list::open_menu::<App>(s, &key, p.into(), tx);
                     })
             },
         )
@@ -580,12 +735,12 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     if split && empty.is_some() {
         empty = Some(super::splits::nothing_here(k, &mail.list_name()));
     }
-    match empty {
+    let layer = match empty {
         Some(center) => layer.child(col().key("find-empty-room").w_full().grow(1.0).min_h(0.0).child(center)),
         None => layer.child(k.scroll_bar(scroll)),
-    }
+    };
+    layer.children(menu)
 }
-
 
 /// A quiet text button in a list (Check again, Undo).
 fn small_button(k: &Kit, key: String, words: &str, event: Event) -> El {
@@ -602,7 +757,7 @@ fn small_button(k: &Kit, key: String, words: &str, event: Event) -> El {
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(text(words.to_owned()).font(weight(ty::UI, 520.0)).color(i.text).a11y_hidden())
+        .child(text(words.to_owned()).font(weight(ty::UI, 520.0)).color(i.text).shrink().min_w(0.0).truncate().a11y_hidden())
         .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(event.clone(), tx));
     k.interactive(theme::craft::press(theme::craft::key(b, k.dark)))
 }
@@ -688,6 +843,8 @@ fn line_row(r: El, who: El, subject: String, preview: String, preview_color: run
 pub fn drafts_list(s: &App, k: &Kit) -> El {
     let mail = &s.mail;
     let i = theme::ink(k.dark);
+    // Drafts replaces the ordinary list, including its keyboard and accessibility focus.
+    let mut viewport = col().key(list::KEY).role("listbox").label("Drafts").focusable(true).no_focus_ring().w_full().h_full().min_h(0.0);
     let mut body = col().key("draft-rows").w_full().pt(4.0).pb(64.0);
     let unsure = sending_rows(s, k, false);
     let rows_shown = unsure.len();
@@ -699,28 +856,34 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
         // Said once, where every empty mailbox says it.
         if rows_shown == 0 {
             let line = text("No drafts.").font(ty::UI).color(i.faint).role("status").label("No drafts.");
-            return col().key("drafts-layer").transition(rune::Transition::none()).instant_changes().absolute(0.0, 0.0).w_full().h_full().fill(i.page).center().pb(80.0).child(line);
+            return col().key("drafts-layer").transition(rune::Transition::none()).instant_changes().absolute(0.0, 0.0).w_full().h_full().fill(i.page).child(viewport.center().pb(80.0).child(line));
         }
     }
     for (n, d) in rows.iter().enumerate() {
         let to = if d.to.is_empty() { "No recipients yet".to_owned() } else { format!("To {}", d.to.join(", ")) };
         let subject = crate::words::subject(&d.subject);
         let failure = mail.draft_failure(&d.id).map(str::to_owned);
+        let date = crate::words::draft_row_mark(d.local && !d.on_server, &mail.clock().list_date(d.date));
         let mark = match &failure {
             Some(_) => text("Not sent").font(weight(ty::META, 560.0)).color(k.c.danger.fg),
             None if !d.local => text("On the server").font(ty::META).color(i.faint),
-            None => text(crate::words::draft_row_mark(d.local && !d.on_server, &mail.clock().list_date(d.date))).font(ty::META).color(i.muted),
+            None => text(date.clone()).font(ty::META).color(i.muted),
         };
         let (preview, preview_color) = match failure {
             Some(why) => (why, k.c.danger.fg),
             None => (d.preview.clone(), i.faint),
         };
+        let label = format!("Draft, {to}, {subject}, {date}");
         let who = text(to).font(weight(crate::parts::rows::column::ROW_TEXT, crate::parts::rows::column::SENDER_READ)).color(if d.to.is_empty() { i.muted } else { i.text });
         let here = n == mail.draft_at();
+        if here {
+            viewport = viewport.active_descendant(format!("draft-{}", d.id));
+        }
         let mut r = row()
             .key(format!("draft-{}", d.id))
             .role("option")
-            .label(if d.local && !d.on_server && !cfg!(target_arch = "wasm32") { format!("Draft, {}, on this Mac", d.subject) } else { format!("Draft, {}", d.subject) })
+            .label(label)
+            .position_in_set(n + 1, rows.len())
             .hover_group()
             .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::OpenDraftRow(n), tx));
         // Under a finger there's no hover to see it by: Discard is in the draft.
@@ -749,7 +912,7 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
         }
         body = body.child(col().key(format!("draft-row-{n}")).w_full().px(f::inset()).child(k.interactive(r)));
     }
-    let scroll = col().key("drafts-scroll").w_full().h_full().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).items_center().child(body);
+    let scroll = viewport.scroll(rune::ScrollSpec { stick_bottom: false }).items_center().child(body);
     col().key("drafts-layer").transition(rune::Transition::none()).instant_changes().absolute(0.0, 0.0).w_full().h_full().fill(i.page).child(k.scroll_bar(scroll))
 }
 
@@ -789,9 +952,30 @@ pub fn sched_cursor(s: &App) -> Option<&crate::compose::Outgoing> {
 /// "More": every action on the conversation in a menu, Reply all, Forward, Label and Move
 /// included, as a right-click on its row offers them.
 pub fn more_button(k: &Kit, key: inbox_api::Key) -> El {
+    more_key(k, MORE_KEY).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        list::open_menu::<App>(s, &key, MORE_KEY.into(), tx);
+    })
+}
+
+/// When the window buttons crowd out the title, keep Search and Compose together.
+pub fn browse_more(k: &Kit) -> El {
+    const KEY: &str = "files-more";
+    more_key(k, KEY).on_press_tx(|s: &mut App, tx: &mut Tx| {
+        let menu = crate::popup::Menu::new()
+            .item(rune::PopupItem::new("search", "Search"))
+            .item(rune::PopupItem::new("compose", "New message"));
+        s.popup_menu(tx, menu, KEY, |s: &mut App, picked, tx| match picked {
+            Some("search") => s.send(Event::FindOpen, tx),
+            Some("compose") => s.send(Event::Compose(crate::compose::Mode::New), tx),
+            _ => {}
+        });
+    })
+}
+
+fn more_key(k: &Kit, key: &'static str) -> El {
     let i = theme::ink(k.dark);
     let b = row()
-        .key(MORE_KEY)
+        .key(key)
         .role("button")
         .label("More actions")
         .help("More actions")
@@ -801,10 +985,7 @@ pub fn more_button(k: &Kit, key: inbox_api::Key) -> El {
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-        .child(icon(&icons::MORE, 16.0).color(i.muted).a11y_hidden())
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-            list::open_menu::<App>(&s.mail, &key, MORE_KEY.into(), tx);
-        });
+        .child(icon(&icons::MORE, 16.0).color(i.muted).a11y_hidden());
     k.interactive(theme::craft::press(theme::craft::key(b, k.dark)))
 }
 
@@ -860,20 +1041,20 @@ fn file_button(mail: &crate::mail::Mail, k: &Kit) -> El {
             None => dir.accounts.iter().any(crate::mail::dir::folders),
         }
     } else {
-        mail.picked().iter().any(|p| dir.folders(&p.account))
+        dir.accounts.iter().any(|a| crate::mail::dir::folders(a) && mail.picked().iter().any(|p| p.account == a.info.id))
     };
     if folders {
-        glyph_button(k, "pick-move", &glyphs::FOLDER, &format!("{}…", crate::words::MOVE_TO), Some("V".into()), false, Event::CommandsWith("Move to ".into()))
+        glyph_button(k, "pick-move", &glyphs::FOLDER, &format!("{}…", crate::words::MOVE_TO), primary("move").as_ref().map(key_label), false, Event::CommandsWith("Move to ".into()))
     } else {
-        glyph_button(k, "pick-label", &icons::TAG, &format!("{}…", crate::words::LABEL), Some("L".into()), false, Event::CommandsWith("Label as ".into()))
+        glyph_button(k, "pick-label", &icons::TAG, &format!("{}…", crate::words::LABEL), primary("label").as_ref().map(key_label), false, Event::CommandsWith("Label as ".into()))
     }
 }
 
 /// With conversations picked: how many, what to do with all of them, the rest of the mailbox
-/// when more than are loaded, and Clear, in one line for the floating bar at the list's foot
+/// when more than are loaded, and Clear, in the floating bar at the list's foot
 /// (dock.rs). It stood under the band, the list's width, pushing the rows down (Ryan,
 /// 2026-12-02: "move this down to our floating bar on the bottom").
-pub fn selection_bar(s: &App, k: &Kit) -> Option<El> {
+pub fn selection_bar(s: &App, k: &Kit, room: f32) -> Option<El> {
     let mail = &s.mail;
     // The attachment browser takes the list's place: its picks are not the person's there.
     if !mail.picking() || mail.browsing() {
@@ -881,35 +1062,52 @@ pub fn selection_bar(s: &App, k: &Kit) -> Option<El> {
     }
     let i = theme::ink(k.dark);
     let n = mail.picked_count();
-    let count = if mail.picking_everything() { format!("All {} selected", crate::mail::dir::grouped(n)) } else { format!("{} selected", crate::mail::dir::grouped(n)) };
-    let any = |f: fn(&inbox_api::Summary) -> bool| mail.picked().iter().filter_map(|k| mail.summary(k)).any(f);
-    let all_starred = !any(|s| !s.facts.starred);
-    let all_read = !any(|s| s.facts.unread);
+    let count = if mail.selecting_matches() { "Selecting…".to_owned() } else if mail.picking_everything() { format!("All {} selected", crate::mail::dir::grouped(n)) } else { format!("{} selected", crate::mail::dir::grouped(n)) };
+    let all_starred = mail.all_picked_marked(true);
+    let all_read = mail.all_picked_marked(false);
     // In Trash and Spam, what's done there.
     let held = |key: &inbox_api::Key| mail.in_trash(key) || mail.in_spam(key);
     let can = |f: fn(&crate::mail::dir::Rights) -> bool| mail.picked().iter().any(|key| !held(key) || f(&mail.rights(key)));
+    let more = mail.more_to_pick_words();
+    // Touch targets grow to 40 pt on small windows. Keep the count and
+    // Clear inside the tray even with six-digit selections in Zen.
+    let compact = room < 6.0 * f::target() + 210.0 || (more.is_some() && (mail.split_on() || room < 720.0));
+    let tight = compact && room < 6.0 * f::target() + 94.0;
+    let gap = if tight { 1.0 } else if compact { 4.0 } else { 6.0 };
     let actions = row()
         .key("pick-actions")
-        .gap(6.0)
+        .gap(gap)
         .center_y()
-        .children(can(|r| r.archive).then(|| glyph_button(k, "pick-archive", &icons::ARCHIVE, &format!("{} ({n})", crate::words::ARCHIVE), Some("E".into()), false, Event::Archive).transition(super::dock::fade())))
-        .children(can(|r| r.trash).then(|| glyph_button(k, "pick-delete", &icons::TRASH, &format!("Delete {n}"), Some("#".into()), false, Event::Delete).transition(super::dock::fade())))
-        .child(glyph_button(k, "pick-star", if all_starred { &glyphs::STAR_FILLED } else { &glyphs::STAR }, if all_starred { "Remove star" } else { "Star" }, Some("S".into()), false, Event::ToggleStar))
-        .child(glyph_button(k, "pick-read", if all_read { &icons::ENVELOPE } else { &icons::ENVELOPE_OPEN }, if all_read { "Mark as unread" } else { "Mark as read" }, Some("U".into()), false, Event::ToggleRead))
+        .children(can(|r| r.archive).then(|| glyph_button(k, "pick-archive", &icons::ARCHIVE, &format!("{} ({n})", crate::words::ARCHIVE), primary("archive").as_ref().map(key_label), false, Event::Archive).transition(super::dock::fade())))
+        .children(can(|r| r.trash).then(|| glyph_button(k, "pick-delete", &icons::TRASH, &format!("Delete {n}"), primary("delete").as_ref().map(key_label), false, Event::Delete).transition(super::dock::fade())))
+        .child(glyph_button(k, "pick-star", if all_starred { &glyphs::STAR_FILLED } else { &glyphs::STAR }, if all_starred { "Remove star" } else { "Star" }, primary("star").as_ref().map(key_label), false, Event::ToggleStar))
+        .child(glyph_button(k, "pick-read", if all_read { &icons::ENVELOPE } else { &icons::ENVELOPE_OPEN }, if all_read { "Mark as unread" } else { "Mark as read" }, read_key(!all_read).as_ref().map(key_label), false, Event::ToggleRead))
         .child(file_button(mail, k));
+    let number = match (compact, mail.selecting_matches()) {
+        (true, true) => "…".to_owned(),
+        (true, false) => crate::mail::dir::grouped(n),
+        _ => count.clone(),
+    };
+    let status = text(number).key("pick-count").label(count.clone()).help(count).font(rune::TextStyle { features: "'tnum' 1", ..weight(if tight { ty::META } else { ty::UI }, 560.0) }).color(i.text).pl(if tight { 0.0 } else if compact { 4.0 } else { 10.0 }).pr(if tight { 1.0 } else { 4.0 }).role("status");
     let mut line = row()
         .key("selection-line")
         .role("toolbar")
         // Named for what it is; the count inside it is its status, said once (80).
         .label("Selection")
-        .gap(8.0)
+        .gap(if compact { gap } else { 8.0 })
         .center_y()
         .transition(super::dock::fade())
-        .child(text(count).key("pick-count").font(rune::TextStyle { features: "'tnum' 1", ..weight(ty::UI, 560.0) }).color(i.text).pl(10.0).pr(4.0).role("status"))
+        .child(status)
         .child(actions);
-    if let Some(words) = mail.more_to_pick_words() {
-        line = line.child(small_button(k, "pick-everything".into(), &words, Event::PickEverything).transition(super::dock::fade()));
+    // Keep the full scope of a mailbox-wide action legible above the keys.
+    let all = more.map(|words| small_button(k, "pick-everything".into(), &words, Event::PickEverything).help(words).transition(super::dock::fade()));
+    if compact {
+        line = line.child(glyph_button(k, "pick-clear", &glyphs::CLOSE, "Clear selection", Some("Esc".into()), false, Event::ClearPicks));
+        return Some(match all {
+            Some(button) => col().gap(4.0).items_center().child(button.max_w(room)).child(line),
+            None => line,
+        });
     }
-    Some(line.child(small_button(k, "pick-clear".into(), "Clear", Event::ClearPicks)))
+    Some(line.children(all).child(small_button(k, "pick-clear".into(), "Clear", Event::ClearPicks)))
 }
 

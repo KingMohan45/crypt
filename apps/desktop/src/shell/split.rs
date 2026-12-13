@@ -53,17 +53,21 @@ pub fn active(s: &App) -> bool {
     s.mail.split_on()
 }
 
-/// The window is wide enough for Split view (the frame's width, text size counted).
-pub fn fits(width: f32) -> bool {
-    width >= SPLIT_FROM
+/// The same minimum for the mail tray in either arrangement.
+pub fn fits(width: f32, docked: bool) -> bool {
+    let sidebar = if docked { crate::parts::sidebar::DOCKED_WIDTH + theme::depth::GUTTER } else { 0.0 };
+    width - sidebar >= SPLIT_FROM
 }
 
-/// The window was laid out `width` wide: where that crosses Split view's width while Split is
-/// chosen, the other arrangement takes the window in one frame, nothing in it fading or
-/// springing across.
+/// The window was laid out `width` wide: where that crosses Split view's or the left sidebar's
+/// breakpoint while enabled, the other arrangement takes the window in one frame, nothing in it
+/// fading or springing across.
 pub fn resized(s: &mut App, width: f32, tx: &mut Tx) {
-    let fits = fits(width);
-    if s.split_fits.replace(Some(fits)) != Some(fits) && s.mail.settings().view_layout == ViewLayout::Split {
+    let nav_fits = crate::parts::sidebar::fits(width);
+    let nav_crossed = s.sidebar_fits.replace(Some(nav_fits)) != Some(nav_fits) && s.mail.left_sidebar();
+    let split_fits = fits(width, s.mail.left_sidebar() && nav_fits);
+    let split_crossed = s.split_fits.replace(Some(split_fits)) != Some(split_fits) && s.mail.settings().view_layout == ViewLayout::Split;
+    if nav_crossed || split_crossed {
         tx.instant();
     } else {
         tx.live_only();
@@ -91,7 +95,7 @@ pub fn reader_width(s: &App, window: f32) -> f32 {
 
 /// What a notice, the floating bar and the coach centre over: the list's column, in the window.
 pub fn foot_region(s: &App, window: f32) -> (f32, f32) {
-    (theme::depth::gutter() + EDGE, list_width(s, window))
+    (zen::arrange(s, window).main_x + EDGE, list_width(s, window))
 }
 
 /// The band's view key: Split's glyph on a key like the band's others (`craft::key`), latched
@@ -99,7 +103,7 @@ pub fn foot_region(s: &App, window: f32) -> (f32, f32) {
 /// do nothing to see.
 pub fn toggle(s: &App, k: &Kit) -> Option<El> {
     let mail = &s.mail;
-    if !fits(s.window_width.get()) || f::touch() || mail.directory().none() {
+    if !fits(s.window_width.get(), mail.left_sidebar_on()) || f::touch() || mail.directory().none() {
         return None;
     }
     let split = mail.settings().view_layout == ViewLayout::Split;
@@ -114,7 +118,7 @@ pub fn band_tail(s: &App, k: &Kit) -> Vec<El> {
     if active(s)
         && let Some(key) = s.mail.split_key().filter(|_| !s.mail.composing_new())
     {
-        out.extend(zen::reader_actions_for(s, k, key, false));
+        out.extend(zen::reader_actions_for(s, k, key, None));
     }
     // After the conversation's keys the view key stands a step off, as Zen's steps do.
     let after = !out.is_empty();
@@ -213,14 +217,15 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     let reader_w = reader_width(s, chrome.width);
     // The reader is laid out for the column it has this frame.
     thread::set_pane_now(Some(reader_w));
+    let main_chrome = if a.nav > 0.0 { Chrome { lights: 0.0, ..chrome } } else { chrome };
     // Zen's band over both columns, first in the tree for the keys and painted over the panes.
-    let band = zen::list_band_for(s, k, a, chrome).absolute(0.0, 0.0).paint_order(1);
+    let band = zen::list_band_for(s, k, a, main_chrome).absolute(0.0, 0.0).paint_order(1);
     let (head, _) = zen::head(chrome.height);
     let gutter = theme::depth::gutter();
     // The tray (tier 1) and what it holds, clipped a hair inside its hairline, as zen::view has
     // them.
     let ground = theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)), k.dark).a11y_hidden();
-    let list = col().key("split-list").absolute(0.0, 0.0).w(list_w).h_full().min_h(0.0).transition(rune::Transition::none()).child(zen::list_pane(s, k, chrome, false));
+    let list = col().key("split-list").absolute(0.0, 0.0).w(list_w).h_full().min_h(0.0).transition(rune::Transition::none()).child(zen::list_pane(s, k, main_chrome, false));
     let held = el()
         .key("tray-held")
         .pin(Some(EDGE), Some(head + EDGE), Some(EDGE), Some(EDGE))
@@ -229,6 +234,7 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
         .child(reader(s, k, list_w + EDGE, reader_w))
         .child(divider(k, chrome, list_w));
     let main = el().key("main").w(a.main).h_full().min_w(0.0).child(band).child(ground).child(held);
+    let nav_el = (a.nav > 0.0).then(|| crate::parts::sidebar::docked(s, k, chrome, crate::native::update_state(s) == crate::native::Update::Ready).mr(gutter));
     // The canvas (tier 0) is the window's own fill (shell/mod.rs).
-    rune::row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).child(main)
+    rune::row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).children(nav_el).child(main)
 }

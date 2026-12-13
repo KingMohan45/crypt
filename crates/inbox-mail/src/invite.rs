@@ -6,6 +6,9 @@
 //! events, 500 attendees each, a few dozen time zones; no input makes it panic.
 use serde::{Deserialize, Serialize};
 
+mod series;
+pub use series::Series;
+
 const MAX_INPUT: usize = 1024 * 1024;
 const MAX_LINE: usize = 64 * 1024;
 const MAX_EVENTS: usize = 64;
@@ -116,6 +119,9 @@ pub struct Recurrence {
     pub words: Option<String>,
     /// Dates left out of the series (EXDATE values).
     pub exceptions: usize,
+    /// Nominal milliseconds for dates/floating times; UTC otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_ms: Vec<i64>,
 }
 
 /// A time as the file gives it.
@@ -666,7 +672,15 @@ fn invitation(e: RawEvent, method: Option<Method>, zones: &mut Zones) -> Option<
             .filter(|p| p.name == "EXDATE")
             .map(|p| p.value.split(',').filter(|v| !v.trim().is_empty()).count())
             .fold(0usize, usize::saturating_add);
-        Recurrence { words: words(&rule, start_civil.as_ref()), rule, exceptions }
+        let mut excluded_ms = Vec::new();
+        for p in e.props.iter().filter(|p| p.name == "EXDATE") {
+            for value in p.value.split(',').take(512 - excluded_ms.len()) {
+                if let Some((time, _, _)) = zones.time_value(p, value.trim()) {
+                    excluded_ms.push(time.utc_ms);
+                }
+            }
+        }
+        Recurrence { words: words(&rule, start_civil.as_ref()), rule, exceptions, excluded_ms }
     });
     let status = first("STATUS")
         .map(|p| p.value.trim().to_ascii_uppercase())
@@ -1220,6 +1234,10 @@ impl Zones {
     fn time(&mut self, p: &Prop) -> Option<(When, Civil, Frame)> {
         let v = p.value.trim();
         let v = v.split(',').next().unwrap_or(v).trim();
+        self.time_value(p, v)
+    }
+
+    fn time_value(&mut self, p: &Prop, v: &str) -> Option<(When, Civil, Frame)> {
         let utc_suffix = v.ends_with(['Z', 'z']);
         let (civil, date) = parse_civil(v.trim_end_matches(['Z', 'z']))?;
         let as_date = p.param("VALUE").is_some_and(|x| x.trim().eq_ignore_ascii_case("DATE"));
@@ -1485,7 +1503,7 @@ fn words(rule: &str, start: Option<&Civil>) -> Option<String> {
 // The reply.
 
 /// TEXT escaped: backslash, semicolon, comma, newline; other control characters dropped.
-fn escape(v: &str) -> String {
+pub fn escape(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     for c in v.chars() {
         match c {
@@ -1530,6 +1548,16 @@ fn compact(c: &Civil, date_only: bool) -> String {
     } else {
         format!("{:04}{:02}{:02}T{:02}{:02}{:02}", c.y, c.mo, c.d, c.h, c.mi, c.s)
     }
+}
+
+/// RFC 5545 UTC instant, or a date-only calendar value encoded at UTC midnight.
+pub fn calendar_time(ms: i64, date_only: bool) -> Result<String, InviteError> {
+    let c = Civil::from_secs(ms.div_euclid(1000)).ok_or(InviteError::BadValue)?;
+    let mut value = compact(&c, date_only);
+    if !date_only {
+        value.push('Z');
+    }
+    Ok(value)
 }
 
 /// The wall time back as a Civil: "2026-12-03", "2026-12-03T09:30", "2026-12-03T09:30:15".
@@ -1590,7 +1618,7 @@ fn time_value(w: &When) -> Result<String, InviteError> {
 }
 
 /// A content line folded at 75 octets (never inside a character), CRLF after each piece.
-fn fold(line: &str, out: &mut String) {
+pub fn fold(line: &str, out: &mut String) {
     let mut rest = line;
     let mut first = true;
     loop {

@@ -53,6 +53,7 @@ pub(super) fn commands() -> Vec<Spec> {
     let to = json!({"type":"array","items":id,"minItems":1,"maxItems":100});
     let fields = json!({
         "from":id, "body":{"type":"string","maxLength":200000},
+        "request_read_receipt":{"type":"boolean","default":false,"description":"Ask recipients for a read receipt at the From address. Recipients may decline."},
         "attachments":{"type":"array","maxItems":100,"items":file_schema(false,false)}
     });
     let mut new = fields.clone();

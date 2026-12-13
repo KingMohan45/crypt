@@ -522,6 +522,7 @@ pub const REPLY_ALL: &str = "Reply all";
 pub const FORWARD: &str = "Forward";
 pub const SEND: &str = "Send";
 pub const SEND_DONE: &str = "Send and mark done";
+pub const READ_RECEIPT: &str = "Request a read receipt";
 /// The action: the conversation is done with and leaves the inbox.
 pub const ARCHIVE: &str = "Mark done";
 /// On a button.
@@ -1535,6 +1536,10 @@ pub const OPENING: &str = "Opening a conversation";
 pub const VIEW: &str = "View";
 pub const TO_SPLIT: &str = "Switch to Split view";
 pub const TO_ZEN: &str = "Switch to Zen view";
+/// Optional collapsible left navigation sidebar (Settings › Appearance, band toggle, ⌘K).
+pub const SIDEBAR: &str = "Sidebar";
+pub const SHOW_SIDEBAR: &str = "Show sidebar";
+pub const HIDE_SIDEBAR: &str = "Hide sidebar";
 /// Split view's reader with no row chosen.
 pub const NOTHING_CHOSEN: &str = "No conversation selected";
 pub const CHECK_FOR_UPDATES: &str = "Check for updates";

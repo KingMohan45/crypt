@@ -8,8 +8,11 @@
 //! `Mail::rule_answer`. The sentence is read here (`rules::read`) on every change, with no
 //! round trip.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod thunderbird;
+
 use inbox_api::rules::{
-    self as r, Action, Autopilot, Condition, MailKind, Reading, Rule, RuleMatches, RuleProblem,
+    self as r, Action, Autopilot, Compare, Condition, Header, MailKind, Reading, Rule, RuleMatches, RuleProblem,
 };
 use inbox_api::{Answer, Command, Fault, Key, Summary};
 use rune::TextEdit;
@@ -35,61 +38,80 @@ const MODEL_REST_MS: i64 = 600;
 /// One kind of condition, as the sheet's choice names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum When {
+    Header(Header, Compare),
     From,
     To,
     Subject,
     Mentions,
+    Body,
     Is,
     List,
     File,
     Outreach,
 }
 impl When {
-    pub const ALL: [When; 8] = [
+    pub const ALL: [When; 14] = [
         When::From,
         When::To,
         When::Subject,
+        When::Header(Header::From, Compare::Is),
+        When::Header(Header::Subject, Compare::Is),
+        When::Header(Header::To, Compare::Is),
+        When::Header(Header::Cc, Compare::Is),
+        When::Header(Header::ToOrCc, Compare::Is),
         When::Mentions,
+        When::Body,
         When::Is,
         When::List,
         When::File,
         When::Outreach,
     ];
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> String {
         match self {
+            When::Header(field, test) => return field.label(test),
             When::From => "From",
-            When::To => "To",
+            When::To => "To or Cc",
             When::Subject => "Subject has",
             When::Mentions => "Mentions",
+            When::Body => "Body contains",
             When::Is => "Is",
             When::List => "Mailing list",
             When::File => "Has a file",
             When::Outreach => "Cold sales outreach",
-        }
+        }.to_owned()
     }
     /// The field beside it, when it takes words.
     pub fn placeholder(self) -> Option<&'static str> {
         match self {
-            When::From => Some("Name, address or domain"),
+            When::Header(Header::Subject, _) => Some("Words"),
+            When::Header(_, _) | When::From => Some("Name, address or domain"),
             When::To => Some("Address"),
-            When::Subject | When::Mentions => Some("Words"),
+            When::Subject | When::Mentions | When::Body => Some("Words"),
             When::Is | When::List | When::File | When::Outreach => None,
         }
     }
-    pub fn id(self) -> &'static str {
+    pub fn id(self) -> String {
         match self {
+            When::Header(field, test) => return format!("{field:?}-{test:?}").to_ascii_lowercase(),
             When::From => "from",
             When::To => "to",
             When::Subject => "subject",
             When::Mentions => "mentions",
+            When::Body => "body",
             When::Is => "is",
             When::List => "list",
             When::File => "file",
             When::Outreach => "outreach",
-        }
+        }.to_owned()
     }
-    pub fn from_id(id: &str) -> Option<When> {
-        When::ALL.into_iter().find(|w| w.id() == id)
+    pub fn choices(self) -> Vec<When> {
+        let mut choices = Self::ALL.to_vec();
+        if let Self::Header(field, _) = self {
+            for test in [Compare::Contains, Compare::Begins, Compare::Ends] {
+                choices.push(Self::Header(field, test));
+            }
+        }
+        choices
     }
 }
 
@@ -97,45 +119,54 @@ impl When {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then {
     Label,
+    Move,
     Done,
     Star,
     Read,
     Remind,
+    Important,
     Quiet,
 }
 impl Then {
-    pub const ALL: [Then; 6] = [
+    pub const ALL: [Then; 8] = [
         Then::Label,
+        Then::Move,
         Then::Done,
         Then::Star,
         Then::Read,
         Then::Remind,
+        Then::Important,
         Then::Quiet,
     ];
     pub fn name(self) -> &'static str {
         match self {
             Then::Label => "Label",
+            Then::Move => "Move to",
             Then::Done => "Mark done",
             Then::Star => "Star",
             Then::Read => "Mark as read",
             Then::Remind => "Remind me",
+            Then::Important => "Move to Important",
             Then::Quiet => "Move to Other",
         }
     }
     pub fn placeholder(self) -> Option<&'static str> {
         match self {
             Then::Label => Some("Label"),
+            Then::Move => Some("Existing folder or label"),
             Then::Remind => Some("tomorrow 9, in 3 days, monday"),
-            Then::Done | Then::Star | Then::Read | Then::Quiet => None,
+            Then::Done | Then::Star | Then::Read | Then::Important | Then::Quiet => None,
         }
     }
     pub fn id(self) -> &'static str {
         match self {
             Then::Label => "label",
+            Then::Move => "move",
             Then::Done => "done",
             Then::Star => "star",
             Then::Read => "read",
             Then::Remind => "remind",
+            Then::Important => "important",
             Then::Quiet => "quiet",
         }
     }
@@ -160,10 +191,12 @@ pub struct WhenRow {
 impl WhenRow {
     fn of(c: &Condition) -> WhenRow {
         let (kind, words, is) = match c {
+            Condition::Header { field, test, value } => (When::Header(*field, *test), value.as_str(), MailKind::default()),
             Condition::From(x) => (When::From, x.as_str(), MailKind::default()),
             Condition::To(x) => (When::To, x.as_str(), MailKind::default()),
             Condition::Subject(x) => (When::Subject, x.as_str(), MailKind::default()),
             Condition::Words(x) => (When::Mentions, x.as_str(), MailKind::default()),
+            Condition::Body(x) => (When::Body, x.as_str(), MailKind::default()),
             Condition::Kind(k) => (When::Is, "", *k),
             Condition::List => (When::List, "", MailKind::default()),
             Condition::Attachment => (When::File, "", MailKind::default()),
@@ -178,10 +211,12 @@ impl WhenRow {
     fn condition(&self) -> Condition {
         let words = self.words.text.trim().to_owned();
         match self.kind {
+            When::Header(field, test) => Condition::Header { field, test, value: self.words.text.clone() },
             When::From => Condition::From(words),
             When::To => Condition::To(words),
             When::Subject => Condition::Subject(words),
             When::Mentions => Condition::Words(words),
+            When::Body => Condition::Body(words),
             When::Is => Condition::Kind(self.is),
             When::List => Condition::List,
             When::File => Condition::Attachment,
@@ -197,28 +232,33 @@ pub struct ThenRow {
     pub words: TextEdit,
 }
 impl ThenRow {
-    fn of(a: &Action) -> ThenRow {
+    fn of(a: &Action) -> Option<ThenRow> {
         let (kind, words) = match a {
             Action::Label(x) => (Then::Label, x.as_str()),
+            Action::Move(x) => (Then::Move, x.as_str()),
             Action::Done => (Then::Done, ""),
             Action::Star => (Then::Star, ""),
             Action::Read => (Then::Read, ""),
             Action::Remind(x) => (Then::Remind, x.as_str()),
+            Action::Important => (Then::Important, ""),
             Action::Quiet => (Then::Quiet, ""),
+            Action::TrashExpired => return None,
         };
-        ThenRow {
+        Some(ThenRow {
             kind,
             words: TextEdit::new(words),
-        }
+        })
     }
     fn action(&self) -> Action {
         let words = self.words.text.trim().to_owned();
         match self.kind {
             Then::Label => Action::Label(words),
+            Then::Move => Action::Move(words),
             Then::Done => Action::Done,
             Then::Star => Action::Star,
             Then::Read => Action::Read,
             Then::Remind => Action::Remind(words),
+            Then::Important => Action::Important,
             Then::Quiet => Action::Quiet,
         }
     }
@@ -235,10 +275,22 @@ pub enum Field {
 /// What the person did with rules.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
+    #[cfg(not(target_arch = "wasm32"))]
+    ImportFile(Option<std::path::PathBuf>),
+    #[cfg(not(target_arch = "wasm32"))]
+    ImportAccount(String),
+    #[cfg(not(target_arch = "wasm32"))]
+    ImportToggle(usize),
+    #[cfg(not(target_arch = "wasm32"))]
+    MoreFilters,
+    #[cfg(not(target_arch = "wasm32"))]
+    CancelImport,
     /// The sheet for a new rule, with this sentence typed (⌘K's own words, or none).
     New(String),
     /// The sheet for a kept rule, by its id.
     Edit(String),
+    /// The account selected in the rule sheet. None means all inboxes.
+    Account(Option<String>),
     /// A field was typed in.
     Edited(Field),
     SetWhen(usize, When),
@@ -259,6 +311,7 @@ pub enum Act {
     Toggle(String),
     /// Toggle the built-in "Quiet cold sales outreach" Autopilot rule template.
     ToggleColdSales,
+    ToggleExpiredOffers,
     /// Undo one time a rule acted.
     Undo(i64),
 }
@@ -266,6 +319,8 @@ pub enum Act {
 /// What an engine command was for, so its answer lands in the right place.
 #[derive(Clone, Debug)]
 pub enum Ask {
+    #[cfg(not(target_arch = "wasm32"))]
+    Import(u64, Vec<String>),
     /// Settings' list, or a refresh of it.
     List,
     /// The sheet's Turn on or Save; `run`: RunRule after it (the box ticked).
@@ -283,9 +338,9 @@ pub enum Ask {
     },
     Undo,
     /// A dry run for these conditions.
-    DryRun(Vec<Condition>),
+    DryRun(u64),
     /// The rows of a dry run's first matches, then shown with it.
-    Rows(RuleMatches),
+    Rows(u64, RuleMatches),
     /// The model's reading of this sentence (ReadRule).
     Read(String),
 }
@@ -313,6 +368,9 @@ struct Model {
 pub struct Sheet {
     /// The rule as kept, when editing one.
     pub kept: Option<Rule>,
+    pub account: Option<String>,
+    /// A Space is device-local. Keep a rule on one of its actual accounts.
+    pub members: Option<Vec<String>>,
     pub id: String,
     pub sentence: TextEdit,
     pub when: Vec<WhenRow>,
@@ -323,7 +381,7 @@ pub struct Sheet {
     pub matches: Option<RuleMatches>,
     pub rows: Vec<Summary>,
     /// A dry run (or its rows) is on its way; `stale`: the conditions changed since it was asked.
-    flying: bool,
+    flying: Option<u64>,
     stale: bool,
     /// The conditions the shown answer (or the one on its way) is for.
     asked_for: Option<Vec<Condition>>,
@@ -358,10 +416,11 @@ impl Sheet {
     fn of(rule: &Rule) -> Sheet {
         let mut s = Sheet {
             kept: Some(rule.clone()),
+            account: rule.account.clone(),
             id: rule.id.clone(),
             sentence: TextEdit::new(rule.said.clone()),
             when: rule.when.iter().map(WhenRow::of).collect(),
-            then: rule.then.iter().map(ThenRow::of).collect(),
+            then: rule.then.iter().filter_map(ThenRow::of).collect(),
             // The words its sentence leaves over: its rows stay as kept.
             unread: r::read(&rule.said).unread,
             ..Sheet::default()
@@ -374,7 +433,7 @@ impl Sheet {
     fn read(&mut self) {
         let reading = r::read(&self.sentence.text);
         self.when = reading.when.iter().map(WhenRow::of).collect();
-        self.then = reading.then.iter().map(ThenRow::of).collect();
+        self.then = reading.then.iter().filter_map(ThenRow::of).collect();
         self.unread = reading.unread;
         self.hand = false;
         self.model.due =
@@ -388,9 +447,21 @@ impl Sheet {
             return false;
         }
         self.when = reading.when.iter().map(WhenRow::of).collect();
-        self.then = reading.then.iter().map(ThenRow::of).collect();
+        self.then = reading.then.iter().filter_map(ThenRow::of).collect();
         self.unread = reading.unread.clone();
         true
+    }
+
+    pub fn needs_account(&self) -> bool {
+        self.members.is_some() && self.account.is_none()
+    }
+
+    pub fn allows(&self, account: &str) -> bool {
+        self.members.as_ref().is_none_or(|ids| ids.iter().any(|id| id == account))
+    }
+
+    pub fn offer_existing(&self) -> bool {
+        !self.editing() && self.flying.is_none() && self.matched() > 0
     }
 
     pub fn editing(&self) -> bool {
@@ -402,11 +473,13 @@ impl Sheet {
         let kept = self.kept.as_ref();
         Rule {
             id: self.id.clone(),
+            name: kept.map(|k| k.name.clone()).unwrap_or_default(),
+            message_only: kept.is_some_and(|k| k.message_only),
             said: self.sentence.text.trim().to_owned(),
             when: self.when.iter().map(WhenRow::condition).collect(),
             then: self.then.iter().map(ThenRow::action).collect(),
-            account: kept.and_then(|k| k.account.clone()),
-            on: true,
+            account: self.account.clone(),
+            on: kept.is_none_or(|k| k.on),
             revision: kept.map_or(0, |k| k.revision) + 1,
             changed_ms: 0,
         }
@@ -426,12 +499,66 @@ impl Sheet {
     }
 }
 
+/// The picker reads a local file once. Switching accounts only changes which
+/// destinations exist and which rules are already there.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Import {
+    pub token: u64,
+    pub account: Option<String>,
+    pub loaded: Option<thunderbird::Loaded>,
+    pub saving: bool,
+    pub failed: bool,
+    pub shown: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Import {
+    pub fn account<'a>(&self, mail: &'a Mail) -> Option<&'a inbox_api::Account> {
+        mail.find_accounts().find(|a| Some(&a.info.id) == self.account.as_ref())
+    }
+
+    /// Only complete, distinct filters for this account can be selected.
+    pub fn review<'a>(&'a self, mail: &'a Mail) -> Vec<(&'a thunderbird::Filter, Result<&'a Rule, &'static str>)> {
+        let Some(Ok(filters)) = &self.loaded else { return vec![] };
+        let account = self.account(mail);
+        let mut seen = std::collections::HashSet::new();
+        if let (Some(a), Some(kept)) = (account, &mail.rules.kept) {
+            for r in &kept.rules {
+                if r.account.as_ref() == Some(&a.info.id) {
+                    seen.insert((r.message_only, &r.when, &r.then));
+                }
+            }
+        }
+        filters.iter().map(|filter| {
+            let result = filter.rule.as_ref().map_err(|e| *e).and_then(|rule| {
+                if let Some(a) = account {
+                    for action in &rule.then {
+                        if let Action::Move(name) = action
+                            && r::move_target(mail.dir.boxes_of(&a.info.id), name).is_none()
+                        {
+                            return Err("No matching folder in this account");
+                        }
+                    }
+                }
+                if !seen.insert((rule.message_only, &rule.when, &rule.then)) {
+                    return Err("Duplicate rule");
+                }
+                Ok(rule)
+            });
+            (filter, result)
+        }).collect()
+    }
+}
+
 /// Settings › Rules and the rule sheet.
 #[derive(Default)]
 pub struct Rules {
     /// The engine's last answer.
     pub kept: Option<Autopilot>,
+    pub issue: Option<&'static str>,
     pub sheet: Option<Sheet>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub import: Option<Import>,
     asks: Vec<(Command, Ask)>,
     /// When the list was last asked for (UTC ms), and whether news came since.
     asked_at: Option<i64>,
@@ -484,40 +611,43 @@ impl Rules {
     fn dry_run(&mut self) {
         let Some(s) = self.sheet.as_mut() else { return };
         let when: Vec<Condition> = s.when.iter().map(WhenRow::condition).collect();
-        if when.is_empty() {
-            // No condition matches nothing: nothing to say.
+        let blank = when.iter().any(|c| matches!(c, Condition::Header { value: x, .. }
+            | Condition::From(x) | Condition::To(x) | Condition::Subject(x)
+            | Condition::Words(x) | Condition::Body(x) if x.trim().is_empty()));
+        if when.is_empty() || blank || s.needs_account() {
             s.matches = None;
             s.rows.clear();
             s.asked_for = None;
-            s.stale = s.flying;
+            s.stale = s.flying.is_some();
+            s.also = false;
             return;
         }
-        // A condition still without its words isn't asked about; the last answer stays.
-        let blank = when.iter().any(|c| matches!(c, Condition::From(x) | Condition::To(x) | Condition::Subject(x) | Condition::Words(x) if x.is_empty()));
-        if blank || (s.asked_for.as_ref() == Some(&when) && !s.stale) {
+        if s.asked_for.as_ref() == Some(&when) && !s.stale {
             return;
         }
-        if s.flying {
+        s.also = false;
+        if s.flying.is_some() {
             s.stale = true;
             return;
         }
-        s.flying = true;
+        let token = random();
+        s.flying = Some(token);
         s.stale = false;
         s.asked_for = Some(when.clone());
         let rule = Rule {
-            when: when.clone(),
+            when,
             then: Vec::new(),
             on: false,
             ..s.rule()
         };
         self.asks
-            .push((Command::DryRunRule(rule), Ask::DryRun(when)));
+            .push((Command::DryRunRule(rule), Ask::DryRun(token)));
     }
 
     /// The dry run on its way is done: the next one, if the conditions moved meanwhile.
     fn landed(&mut self) {
         let Some(s) = self.sheet.as_mut() else { return };
-        s.flying = false;
+        s.flying = None;
         if s.stale {
             s.stale = false;
             s.asked_for = None;
@@ -590,6 +720,8 @@ pub fn problem_words(p: RuleProblem, rule: &Rule, ok: impl Fn(&str) -> bool) -> 
     match p {
         RuleProblem::NoCondition => "Say which mail it's for.".to_owned(),
         RuleProblem::NoAction => "Say what it should do.".to_owned(),
+        RuleProblem::SplitConflict => "Choose either Important or Other.".to_owned(),
+        RuleProblem::ConversationAction => "Choose an action for a single message.".to_owned(),
         RuleProblem::Empty => "Fill in the empty line.".to_owned(),
         RuleProblem::NotATime => {
             let words = rule.then.iter().find_map(|a| match a {
@@ -653,6 +785,7 @@ impl Mail {
 
     /// What the person did, from `Event::Rule`.
     pub(super) fn rule_act(&mut self, act: Act, fx: &mut Effects) {
+        self.rules.issue = None;
         let from_settings = matches!(
             self.overlay,
             Overlay::Settings
@@ -661,8 +794,90 @@ impl Mail {
                 }
         );
         match act {
+            #[cfg(not(target_arch = "wasm32"))]
+            Act::ImportFile(path) => {
+                if !matches!(self.overlay, Overlay::Settings) {
+                    return;
+                }
+                let token = random();
+                let mut accounts = self.find_accounts();
+                let account = accounts.next().filter(|_| accounts.next().is_none()).map(|a| a.info.id.clone());
+                drop(accounts);
+                let loaded = match path {
+                    Some(path) => {
+                        fx.push(Effect::ReadFilters(token, path));
+                        None
+                    }
+                    None => Some(Err("Couldn’t open the file picker. Try again.")),
+                };
+                self.rules.sheet = None;
+                self.rules.import = Some(Import { token, account, loaded, saving: false, failed: false, shown: 30 });
+                self.set_overlay(Overlay::Rule { from_settings: true });
+                fx.push(Effect::FocusKey("import-account".to_owned()));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Act::ImportAccount(id) => {
+                if self.find_accounts().any(|a| a.info.id == id)
+                    && let Some(import) = &mut self.rules.import
+                    && !import.saving
+                {
+                    import.account = Some(id);
+                    import.failed = false;
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Act::ImportToggle(index) => {
+                if let Some(import) = &mut self.rules.import
+                    && !import.saving
+                    && let Some(Ok(filters)) = &mut import.loaded
+                    && let Some(filter) = filters.get_mut(index)
+                {
+                    filter.selected = !filter.selected;
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Act::CancelImport => self.rule_sheet_closes(fx),
+            #[cfg(not(target_arch = "wasm32"))]
+            Act::MoreFilters => {
+                if let Some(import) = &mut self.rules.import {
+                    import.shown += 30;
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Act::Primary if self.rules.import.is_some() => {
+                let Some(import) = &self.rules.import else { return };
+                let Some(a) = import.account(self) else { return };
+                if import.saving || self.rules.kept.is_none() {
+                    return;
+                }
+                let account = a.info.id.clone();
+                let rules: Vec<_> = import.review(self).into_iter()
+                    .filter(|(f, _)| f.selected)
+                    .filter_map(|(_, r)| r.ok())
+                    .map(|r| Rule { account: Some(account.clone()), ..r.clone() })
+                    .collect();
+                if rules.is_empty() {
+                    return;
+                }
+                let ask = Ask::Import(import.token, rules.iter().map(|r| r.id.clone()).collect());
+                if let Some(import) = &mut self.rules.import {
+                    import.saving = true;
+                    import.failed = false;
+                }
+                self.rules.asks.push((Command::ImportRules { account, rules }, ask));
+            }
             Act::New(said) => {
-                self.rules.sheet = Some(Sheet::new(&said));
+                let mut sheet = Sheet::new(&said);
+                sheet.account = self.finder.as_ref().and_then(|f| f.account.clone())
+                    .or_else(|| self.dir.account_of(&self.route.scope).map(|a| a.info.id.clone()));
+                if let Some(space) = self.space_for(&self.route.scope) {
+                    let members: Vec<_> = self.find_accounts().filter(|a| space.accounts.contains(&a.info.id))
+                        .map(|a| a.info.id.clone()).collect();
+                    sheet.account = sheet.account.filter(|a| members.contains(a))
+                        .or_else(|| (members.len() == 1).then(|| members[0].clone()));
+                    sheet.members = Some(members);
+                }
+                self.rules.sheet = Some(sheet);
                 self.set_overlay(Overlay::Rule { from_settings });
                 self.rules.dry_run();
                 fx.push(Effect::FocusKey(SENTENCE.to_owned()));
@@ -675,19 +890,25 @@ impl Mail {
                 self.rules.sheet = Some(Sheet::of(&rule));
                 self.set_overlay(Overlay::Rule { from_settings });
                 self.rules.dry_run();
-                fx.push(Effect::FocusKey(SENTENCE.to_owned()));
+                let focus = if !rule.name.is_empty() && rule.said.is_empty() { "rule-when-0-kind" } else { SENTENCE };
+                fx.push(Effect::FocusKey(focus.to_owned()));
             }
-            Act::ToggleColdSales => {
+            Act::ToggleColdSales | Act::ToggleExpiredOffers => {
+                let template = if act == Act::ToggleExpiredOffers {
+                    r::expired_offers(true)
+                } else {
+                    r::cold_sales_template(true)
+                };
                 let mut rule = self
                     .rules
-                    .rule(r::COLD_SALES_TEMPLATE_ID)
+                    .rule(&template.id)
                     .cloned()
                     .map(|mut existing| {
                         existing.on = !existing.on;
                         existing.revision += 1;
                         existing
                     })
-                    .unwrap_or_else(|| r::cold_sales_template(true));
+                    .unwrap_or(template);
                 if rule.revision == 0 {
                     rule.revision = 1;
                 }
@@ -728,6 +949,9 @@ impl Mail {
         let Some(s) = self.rules.sheet.as_mut() else {
             return;
         };
+        if s.busy {
+            return;
+        }
         // A change to the rule puts a problem said away until the next press.
         if !matches!(act, Act::Also(_) | Act::AskDelete(_)) {
             s.refused = false;
@@ -747,6 +971,23 @@ impl Mail {
             s.hand = true;
         }
         match act {
+            Act::Account(account) => {
+                if s.account == account || s.kept.as_ref().is_some_and(|r| r.message_only)
+                    || match &account {
+                        Some(id) => !s.allows(id),
+                        None => s.members.is_some(),
+                    }
+                {
+                    return;
+                }
+                s.account = account;
+                s.asked_for = None;
+                s.matches = None;
+                s.rows.clear();
+                s.also = false;
+                s.problem = None;
+                conditions = true;
+            }
             Act::Edited(Field::Sentence) => {
                 s.read();
                 s.problem = None;
@@ -827,7 +1068,7 @@ impl Mail {
                 )));
                 s.problem = None;
             }
-            Act::Also(on) => s.also = on,
+            Act::Also(on) => s.also = on && s.offer_existing(),
             Act::AskDelete(on) => {
                 s.confirm = on;
                 fx.push(Effect::FocusKey(
@@ -848,14 +1089,14 @@ impl Mail {
                 }
             }
             Act::Primary => {
-                if s.busy || !s.unread.is_empty() {
+                if s.needs_account() || !s.unread.is_empty() {
                     return;
                 }
                 let rule = s.rule();
                 s.problem = r::problem(&rule, |words| clock.parse_when(words).is_some());
                 if s.problem.is_none() {
                     s.busy = true;
-                    let run = s.also && !s.editing() && s.matched() > 0;
+                    let run = s.also && s.offer_existing();
                     let ask = Ask::Put {
                         id: rule.id.clone(),
                         new: !s.editing(),
@@ -864,7 +1105,9 @@ impl Mail {
                     self.rules.asks.push((Command::PutRule(rule), ask));
                 }
             }
-            Act::New(_) | Act::Edit(_) | Act::Toggle(_) | Act::ToggleColdSales | Act::Undo(_) => {}
+            #[cfg(not(target_arch = "wasm32"))]
+            Act::ImportFile(_) | Act::ImportAccount(_) | Act::ImportToggle(_) | Act::MoreFilters | Act::CancelImport => {}
+            Act::New(_) | Act::Edit(_) | Act::Toggle(_) | Act::ToggleColdSales | Act::ToggleExpiredOffers | Act::Undo(_) => {}
         }
         if conditions {
             self.rules.dry_run();
@@ -943,12 +1186,33 @@ impl Mail {
         let mut fx = Effects::new();
         let open = matches!(self.overlay, Overlay::Rule { .. });
         match (ask, result) {
-            (Ask::DryRun(when), Ok(Answer::RuleMatches(m))) => {
-                let current = self
-                    .rules
-                    .sheet
-                    .as_ref()
-                    .is_some_and(|s| s.asked_for.as_ref() == Some(&when) && !s.stale);
+            #[cfg(not(target_arch = "wasm32"))]
+            (Ask::Import(token, ids), result) => {
+                let here = open && self.rules.import.as_ref().is_some_and(|i| i.token == token);
+                if let Ok(Answer::Autopilot(a)) = result {
+                    let n = a.rules.iter().filter(|r| ids.contains(&r.id)).count();
+                    self.rules.kept = Some(a);
+                    if here {
+                        self.rule_sheet_closes(&mut fx);
+                    }
+                    let words = if n == 0 {
+                        "These rules are already here".to_owned()
+                    } else {
+                        w::plural_grouped(n, "Imported 1 rule · Off", "Imported {n} rules · Off")
+                    };
+                    fx.extend(self.compose_own_notice(NoticeKind::Info, words, None, UndoRef::None, NOTICE_SECS, now));
+                } else if here && let Some(i) = self.rules.import.as_mut() {
+                    i.saving = false;
+                    i.failed = true;
+                } else {
+                    fx.extend(self.compose_own_notice(NoticeKind::Failed, "Couldn’t import rules".to_owned(), None, UndoRef::None, NOTICE_SECS, now));
+                }
+            }
+            // A reopened rule can have the same id and conditions. Only the current
+            // request may publish its count or the subsequent row summaries.
+            (Ask::DryRun(id) | Ask::Rows(id, _), _) if self.rules.sheet.as_ref().is_none_or(|s| s.flying != Some(id)) => {}
+            (Ask::DryRun(id), Ok(Answer::RuleMatches(m))) => {
+                let current = self.rules.sheet.as_ref().is_some_and(|s| !s.stale);
                 if !open || !current {
                     self.rules.landed();
                 } else if m.keys.is_empty() {
@@ -966,16 +1230,16 @@ impl Mail {
                             scope: INBOXES.to_owned(),
                             keys,
                         },
-                        Ask::Rows(m),
+                        Ask::Rows(id, m),
                     ));
                 }
             }
-            (Ask::Rows(m), result) => {
+            (Ask::Rows(_, m), result) => {
                 let mut rows = match result {
                     Ok(Answer::Summaries(rows)) => rows,
                     _ => Vec::new(),
                 };
-                if open && let Some(s) = self.rules.sheet.as_mut() {
+                if open && let Some(s) = self.rules.sheet.as_mut() && !s.stale {
                     rows.sort_by_key(|row| {
                         m.keys
                             .iter()
@@ -988,7 +1252,14 @@ impl Mail {
                 }
                 self.rules.landed();
             }
-            (Ask::DryRun(_), _) => self.rules.landed(),
+            (Ask::DryRun(_), _) => {
+                if let Some(s) = self.rules.sheet.as_mut() {
+                    s.matches = None;
+                    s.rows.clear();
+                    s.asked_for = None;
+                }
+                self.rules.landed();
+            }
             (Ask::Read(sentence), result) => {
                 let reading = match result {
                     Ok(Answer::RuleReading(reading)) => Some(reading),
@@ -1033,6 +1304,7 @@ impl Mail {
             }
             (Ask::Run { new }, result) => {
                 let lead = if new { "Rule on" } else { "Rule saved" };
+                let mut kind = NoticeKind::Info;
                 let words = match result {
                     Ok(Answer::Autopilot(a)) => {
                         // Runs come newest first: what it added is what wasn't there. An older
@@ -1055,11 +1327,16 @@ impl Mail {
                             w::plural_grouped(n, "{n} conversation", "{n} conversations")
                         )
                     }
-                    _ => lead.to_owned(),
+                    _ => {
+                        kind = NoticeKind::Failed;
+                        let issue = "The rule was saved but couldn’t finish applying to existing mail.";
+                        self.rules.issue = Some(issue);
+                        issue.to_owned()
+                    }
                 };
                 self.rule_sheet_closes(&mut fx);
                 fx.extend(self.compose_own_notice(
-                    NoticeKind::Info,
+                    kind,
                     words,
                     None,
                     UndoRef::None,
@@ -1109,8 +1386,15 @@ impl Mail {
             (Ask::List | Ask::Toggle | Ask::Undo, Ok(Answer::Autopilot(a))) => {
                 self.rules.kept = Some(a)
             }
-            // A switch the engine didn't take, or an undo too late: the list as it is.
-            (Ask::Toggle | Ask::Undo, Err(_)) => self.rules.want_list(inbox_core::time::now_ms()),
+            (action @ (Ask::Toggle | Ask::Undo), Err(fault)) => {
+                self.rules.issue = Some(match (action, fault) {
+                    (Ask::Undo, Fault::Stale) => "That rule run can no longer be undone.",
+                    (Ask::Undo, _) => "Couldn’t finish undoing the rule. Try again.",
+                    _ => "Couldn’t change the rule. Try again.",
+                });
+                fx.push(Effect::RevealKey("rule-issue".to_owned(), 0.0));
+                self.rules.want_list(inbox_core::time::now_ms());
+            }
             _ => {}
         }
         fx

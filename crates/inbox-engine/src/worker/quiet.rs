@@ -8,8 +8,9 @@ impl Worker {
     /// Mute a conversation (on), or not anymore: its later replies stay out of the inbox. It isn't
     /// moved by this (the app marks it done with its own action).
     pub(super) fn mute(&mut self, key: Key, on: bool) -> Result<Answer> {
-        self.store.mute_set(&key.account, &key.id, on, submission::now())?;
-        self.changed(vec![key.account.clone()], vec![key], false, false, true, false)?;
+        if self.store.mute_set(&key.account, &key.id, on, submission::now())? {
+            self.changed(vec![key.account.clone()], vec![key], false, true, true, false)?;
+        }
         Ok(Answer::Configured)
     }
     /// Block a sender's address (on), or not anymore: their new mail goes to Trash, on every

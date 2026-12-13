@@ -164,6 +164,7 @@ pub enum Category {
     Newsletters,
     Notifications,
     Promotions,
+    Sales,
     Social,
 }
 

@@ -157,6 +157,7 @@ fn current_view(mail: &Mail) -> Value {
             Item::Thread(key) => json!({"kind":"conversation","account":key.account,"id":key.id}),
             Item::Stack(id) => json!({"kind":"stack","id":id}),
             Item::More(id) => json!({"kind":"more","id":id}),
+            Item::FeedGroup(id) => json!({"kind":"feed_group","id":id}),
         })
     };
     json!({

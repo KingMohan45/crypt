@@ -116,10 +116,10 @@ const LOOKED_AT: usize = 1500;
 
 thread_local! {
     /// The last waiting() answer on this thread's connection, by (file, the database's version as
-    /// this connection sees it, which kind, the minute): a search pages and types through the same
-    /// answer, and the brief reads it again only when mail changed.
+    /// this connection sees it, which kind, the minute, selected accounts). Search pages can share
+    /// a result, but a narrower inbox must make its own selection before the cap.
     #[allow(clippy::type_complexity, reason = "one cache entry")]
-    static WAITING: std::cell::RefCell<Option<((String, i64, bool, i64), Vec<(String, String, i64)>)>> = const { std::cell::RefCell::new(None) };
+    static WAITING: std::cell::RefCell<Option<((String, i64, bool, i64, Option<String>), Vec<(String, String, i64)>)>> = const { std::cell::RefCell::new(None) };
 }
 
 impl Store {
@@ -130,8 +130,12 @@ impl Store {
     /// more than twelve hours ago. Drafts don't count as a newest message; Spam and Trash are left
     /// out; the demo's mail only while there's no other.
     pub fn waiting(&self, kind: Waiting, now_ms: i64) -> Result<Vec<(String, String, i64)>> {
+        self.waiting_in(kind, now_ms, None)
+    }
+
+    pub(super) fn waiting_in(&self, kind: Waiting, now_ms: i64, selected: Option<&str>) -> Result<Vec<(String, String, i64)>> {
         let version: i64 = self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        let key = (self.db.path().unwrap_or_default().to_owned(), version, kind == Waiting::OnYou, now_ms / 60_000);
+        let key = (self.db.path().unwrap_or_default().to_owned(), version, kind == Waiting::OnYou, now_ms / 60_000, selected.map(str::to_owned));
         if let Some(hit) = WAITING.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
             return Ok(hit);
         }
@@ -153,14 +157,15 @@ impl Store {
              CROSS JOIN entries e ON e.a=c.a AND e.id=(SELECT e2.id FROM entries e2 WHERE e2.a=c.a AND e2.conversation=c.id
                AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e2.a,e2.id) AND b.role='drafts')
                ORDER BY e2.date_ms DESC,e2.id DESC LIMIT 1)
-             WHERE c.last_ms>=?1 AND c.a IN({visible}) AND EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=(?2,c.a,c.id)) AND {author}
+             WHERE c.last_ms>=?1 AND c.a IN({visible}) AND (?4 IS NULL OR c.a IN(SELECT value FROM json_each(?4)))
+               AND EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=(?2,c.a,c.id)) AND {author}
              ORDER BY c.last_ms DESC,c.a,c.id LIMIT {LOOKED_AT}"
         );
         type Newest = (String, String, String, Option<String>, i64, String, Option<String>, String);
         let rows: Vec<Newest> = self
             .db
             .prepare(&sql)?
-            .query_map(rusqlite::params![since, if kind == Waiting::OnYou { "@inboxes" } else { "@live" }, own_json], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+            .query_map(rusqlite::params![since, if kind == Waiting::OnYou { "@inboxes" } else { "@live" }, own_json, selected], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut to_me = self.db.prepare_cached("SELECT lower(trim(endpoint)) FROM recipients WHERE a=?1 AND entry=?2 AND role='to' AND endpoint IS NOT NULL")?;
         let mut out = vec![];
@@ -203,10 +208,6 @@ pub struct Morning {
     /// (at most NAMED), and how many there are.
     pub overnight: Vec<Named>,
     pub overnight_total: usize,
-    /// Invitations that start today, soonest first (at most two).
-    pub today: Vec<Named>,
-    /// Reminders that come back today, soonest first (at most two).
-    pub back: Vec<Named>,
     /// Conversations still waiting on the person from before last night, newest first (at most
     /// NAMED), and how many.
     pub waiting: Vec<Named>,
@@ -215,25 +216,26 @@ pub struct Morning {
 
 impl Store {
     /// The morning brief: what came in from people since `since_ms` (unread, in an inbox, the
-    /// newest message someone else's), what's on today (`day` is today's start and end, UTC ms)
-    /// and who's waiting on the person. The demo's mail only while there's no other.
+    /// newest message someone else's) and who's waiting on the person. Resolve the inbox
+    /// membership before the limits: a busy account must not crowd out another account's brief.
     /// `doubted`: whether a message (account, entry, its author, address and preview) only looks
     /// like someone it isn't; the brief names no one by such mail and doesn't count it.
-    pub fn morning(&self, since_ms: i64, day: (i64, i64), now_ms: i64, doubted: &mut Doubted<'_>) -> Result<Morning> {
+    pub fn morning(&self, since_ms: i64, accounts: &[String], now_ms: i64, doubted: &mut Doubted<'_>) -> Result<Morning> {
+        let selected = serde_json::to_string(accounts).map_err(|_| crate::Error::Invalid("briefAccounts"))?;
         let own = self.every_own_address()?;
         let visible = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
         let newest = "SELECT e2.id FROM entries e2 WHERE e2.a=c.a AND e2.conversation=c.id ORDER BY e2.date_ms DESC,e2.id DESC LIMIT 1";
         let sql = format!(
             "SELECT c.a,c.id,e.author,e.endpoint,c.title,e.date_ms,e.id,e.preview FROM scope_slot x CROSS JOIN conversations c ON (c.a,c.id)=(x.a,x.id)
              CROSS JOIN entries e ON e.a=c.a AND e.id=({newest})
-             WHERE x.scope='@inboxes' AND c.last_ms>=?1 AND c.a IN({visible})
+             WHERE x.scope='@inboxes' AND c.last_ms>=?1 AND c.a IN({visible}) AND c.a IN(SELECT value FROM json_each(?2))
                AND coalesce((SELECT bundle FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),c.category)='People'
                AND EXISTS(SELECT 1 FROM entries u WHERE u.a=c.a AND u.conversation=c.id AND u.unread)
              ORDER BY c.last_ms DESC,c.a,c.id LIMIT 200"
         );
         let mut m = Morning::default();
         type Row = (String, String, String, Option<String>, String, i64, String, String);
-        let rows: Vec<Row> = self.db.prepare(&sql)?.query_map([since_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?.collect::<rusqlite::Result<_>>()?;
+        let rows: Vec<Row> = self.db.prepare(&sql)?.query_map(rusqlite::params![since_ms, selected], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?.collect::<rusqlite::Result<_>>()?;
         for (account, conversation, who, address, subject, at_ms, entry, preview) in rows {
             if address.as_deref().is_some_and(|e| own.contains(&e.trim().to_lowercase())) || doubted(&account, &entry, &who, address.as_deref(), &preview) {
                 continue;
@@ -243,41 +245,8 @@ impl Store {
                 m.overnight.push(Named { account, conversation, who, address, subject, at_ms });
             }
         }
-        let live = "EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=('@live',e.a,e.conversation))";
-        // Every version of the invitations in conversations with one today, newest message first:
-        // an updated invitation is another row, and only its newest says when it is.
-        let invites = format!(
-            "SELECT e.a,e.conversation,i.title,c.title,i.start_ms FROM invites i JOIN entries e ON (e.a,e.id)=(i.a,i.entry) JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
-             WHERE e.a IN({visible}) AND {live} AND i.start_ms IS NOT NULL
-               AND EXISTS(SELECT 1 FROM invites i2 JOIN entries e2 ON (e2.a,e2.id)=(i2.a,i2.entry) WHERE e2.a=e.a AND e2.conversation=e.conversation AND i2.start_ms>=?1 AND i2.start_ms<?2)
-             ORDER BY e.date_ms DESC,e.id DESC LIMIT 60"
-        );
-        let invites: Vec<Named> = self
-            .db
-            .prepare(&invites)?
-            .query_map(rusqlite::params![day.0, day.1], |r| Ok(Named { account: r.get(0)?, conversation: r.get(1)?, who: r.get::<_, Option<String>>(2)?.unwrap_or_default(), address: None, subject: r.get(3)?, at_ms: r.get(4)? }))?
-            .collect::<rusqlite::Result<_>>()?;
-        // Each event once, as its newest version has it; those still ahead today, soonest first.
-        let mut newest: Vec<Named> = vec![];
-        for n in invites {
-            if !newest.iter().any(|t| t.who.eq_ignore_ascii_case(&n.who) && t.account == n.account && t.conversation == n.conversation) {
-                newest.push(n);
-            }
-        }
-        newest.retain(|n| n.at_ms >= day.0.max(now_ms) && n.at_ms < day.1);
-        newest.sort_by_key(|n| n.at_ms);
-        newest.truncate(2);
-        m.today = newest;
-        if self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='snoozes')", [], |r| r.get::<_, bool>(0))? {
-            let back = format!("SELECT s.a,s.conversation,c.title,s.until_ms FROM snoozes s JOIN conversations c ON (c.a,c.id)=(s.a,s.conversation) WHERE s.state='away' AND s.until_ms>=?1 AND s.until_ms<?2 AND s.a IN({visible}) AND EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=('@live',s.a,s.conversation)) ORDER BY s.until_ms LIMIT 2");
-            m.back = self
-                .db
-                .prepare(&back)?
-                .query_map(rusqlite::params![now_ms.max(day.0), day.1], |r| Ok(Named { account: r.get(0)?, conversation: r.get(1)?, who: String::new(), address: None, subject: r.get(2)?, at_ms: r.get(3)? }))?
-                .collect::<rusqlite::Result<_>>()?;
-        }
         // Still waiting from before last night (what came since is named above).
-        let waiting: Vec<(String, String, i64)> = self.waiting(Waiting::OnYou, now_ms)?.into_iter().filter(|(_, _, at)| *at < since_ms).collect();
+        let waiting: Vec<(String, String, i64)> = self.waiting_in(Waiting::OnYou, now_ms, Some(&selected))?.into_iter().filter(|(_, _, at)| *at < since_ms).collect();
         // Who's waiting: the newest message as waiting() read it (a draft of the person's isn't).
         let mut who = self.db.prepare_cached("SELECT e.author,e.endpoint,c.title,e.id,e.preview FROM entries e JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) WHERE e.a=?1 AND e.conversation=?2 AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='drafts') ORDER BY e.date_ms DESC,e.id DESC LIMIT 1")?;
         for (account, conversation, at_ms) in waiting {

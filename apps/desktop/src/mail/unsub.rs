@@ -57,9 +57,10 @@ pub const AGENT_BUSY: &str = "OpenCode is already unsubscribing from this list."
 
 /// The question before unsubscribing, at the message's own link: what will happen, as the menu's
 /// choices. OpenCode's agent the first time says what it gets.
-pub fn confirm_menu(way: &UnsubWay, agent_ok: bool) -> rune::PopupMenu {
+pub fn confirm_menu(way: &UnsubWay, agent_ok: bool) -> crate::popup::Menu {
     use crate::words::title;
-    use rune::{PopupItem, PopupMenu};
+    use crate::popup::Menu as PopupMenu;
+    use rune::PopupItem;
     let mut menu = PopupMenu::new();
     match way {
         UnsubWay::OneClick => menu = menu.item(PopupItem::new("yes", title(crate::words::UNSUBSCRIBE, false))),

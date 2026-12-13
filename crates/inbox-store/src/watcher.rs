@@ -77,6 +77,9 @@ impl Store {
             .query_row([], |r| r.get::<_, i64>(0))
             .optional()?
             .unwrap_or(0);
+        if limit == 0 {
+            return Ok((Vec::new(), end, false));
+        }
         let mut events = self
             .db
             .prepare_cached(

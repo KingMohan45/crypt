@@ -49,7 +49,8 @@ impl Store {
         )?;
         let sc = self.list_scope(scope, inbox_api::LocalClock::now().now_ms)?;
         let mut q = if indexed {
-            self.db.prepare("SELECT c.a,c.id,c.last_ms,c.title FROM scope_slot x JOIN conversations c ON (c.a,c.id)=(x.a,x.id) WHERE x.scope=?1 AND x.date>=?6 AND c.last_ms>=?6 AND c.a IN(SELECT id FROM accounts WHERE kind!='synthetic') AND (?2 IS NULL OR c.last_ms<?2 OR (c.last_ms=?2 AND (c.a,c.id)>(?3,?4))) ORDER BY c.last_ms DESC,c.a,c.id LIMIT ?5")?
+            let fits = crate::projection::scope_predicate(scope, "x", 1);
+            self.db.prepare(&format!("SELECT c.a,c.id,c.last_ms,c.title FROM scope_slot x JOIN conversations c ON (c.a,c.id)=(x.a,x.id) WHERE {fits} AND x.date>=?6 AND c.last_ms>=?6 AND c.a IN(SELECT id FROM accounts WHERE kind!='synthetic') AND (?2 IS NULL OR c.last_ms<?2 OR (c.last_ms=?2 AND (c.a,c.id)>(?3,?4))) ORDER BY c.last_ms DESC,c.a,c.id LIMIT ?5"))?
         } else {
             self.db.prepare("SELECT DISTINCT c.a,c.id,c.last_ms,c.title FROM collections b
             JOIN entries e ON e.a=b.a JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)

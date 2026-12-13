@@ -5,12 +5,69 @@ use serde::{Deserialize, Serialize};
 /// Search scope prefix for a saved inbox split. Ordinary mailbox searches include its history.
 pub const SPLIT_SCOPE: &str = "@split:";
 
+/// One account's mail excluding Spam and Trash, as in the desktop's Everywhere search.
+pub const LIVE_ACCOUNT_SCOPE: &str = "@live-account:";
+
+/// A device-local group of inboxes. Its scope carries the JSON value so independent
+/// readers can resolve the same membership without consulting desktop preferences.
+pub const SPACE_SCOPE: &str = "@space:";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxSpace {
+    pub name: String,
+    pub accounts: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct Key {
     pub account: String,
     pub id: String,
 }
+pub const MAIL_LINK_PREFIX: &str = "inbox://mail/";
+const MAX_MAIL_LINK: usize = 8192;
+
+fn link_part(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_MAIL_LINK && !id.chars().any(char::is_control)
+}
+
 impl Key {
+    /// A citation for this account's conversation or one exact message. The URL
+    /// carries only local IDs; it neither shares mail nor grants access to it.
+    pub fn mail_link(&self, message: Option<&str>) -> Option<String> {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut url = MAIL_LINK_PREFIX.to_owned();
+        for (i, part) in [self.account.as_str(), self.id.as_str()].into_iter().chain(message).enumerate() {
+            if !link_part(part) {
+                return None;
+            }
+            if i > 0 {
+                url.push('/');
+            }
+            URL_SAFE_NO_PAD.encode_string(part, &mut url);
+        }
+        (url.len() <= MAX_MAIL_LINK).then_some(url)
+    }
+
+    /// Read exactly two or three URL-safe path components. Reject trailing
+    /// segments, arguments, fragments and malformed IDs before looking up mail.
+    pub fn from_mail_link(url: &str) -> Option<(Self, Option<String>)> {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        if url.len() > MAX_MAIL_LINK || !url.get(..MAIL_LINK_PREFIX.len())?.eq_ignore_ascii_case(MAIL_LINK_PREFIX) {
+            return None;
+        }
+        let decode = |part: &str| {
+            let id = String::from_utf8(URL_SAFE_NO_PAD.decode(part).ok()?).ok()?;
+            link_part(&id).then_some(id)
+        };
+        let mut parts = url[MAIL_LINK_PREFIX.len()..].split('/');
+        let key = Self::new(decode(parts.next()?)?, decode(parts.next()?)?);
+        let message = match parts.next() {
+            Some(part) => Some(decode(part)?),
+            None => None,
+        };
+        parts.next().is_none().then_some((key, message))
+    }
+
     /// Opaque, stable identity shared by row selection and reveal targets.
     pub fn row_key(&self) -> String {
         let escape = |s: &str| {
@@ -176,6 +233,8 @@ pub struct Summary {
     /// Watched by the user: new replies always notify even when general notifications are muted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<crate::MailTask>,
 }
 /// What the engine read of a fresh sign-in message beyond the row's own words: its link (https,
 /// on the sender's own domain) and when it says it stops working.
@@ -216,8 +275,8 @@ pub struct Excerpt {
     pub text: String,
     pub ranges: Vec<(usize, usize)>,
 }
-/// An operator the search did not use, and why, so the app can say so ("before: needs a date
-/// like 2026-11-01"). Reasons: "badDate", "badAge", "unknownIs", "unknownHas", "noSuchMailbox".
+/// An invalid operator and the reason, so the app can say so ("before: needs a date
+/// like 2026-11-01"). Reasons: "badDate", "badAge", "unknownIs", "unknownHas", "unknownCategory", "unknownSort", "noSuchMailbox".
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rejected {
     pub token: String,
@@ -298,9 +357,10 @@ pub struct SearchPage {
     /// which list them again in their place. 0 on later pages.
     pub top: usize,
     pub hits: Vec<SearchHit>,
-    /// Every matching conversation in the scope, not just this page, counted up to 1,000.
+    /// Snapshot count, initially bounded at 1,000. Paging beyond it or explicit
+    /// selection expands the count without loading every display row.
     pub total: usize,
-    /// More than `total` match: say "more than 1,000".
+    /// More than `total` match.
     pub more: bool,
     pub next: Option<String>,
     /// Messages not yet in the search index (a new version indexing existing mail): results
@@ -432,6 +492,9 @@ pub struct Arrival {
     /// When it arrived here, and the message's own date (UTC ms).
     pub arrived_ms: i64,
     pub date_ms: i64,
+    /// The conversation's effective bundle, including sender and filing preferences.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
     /// The conversation is watched by the user: always post a notification.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watched: bool,
@@ -439,8 +502,11 @@ pub struct Arrival {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArrivalPage {
     pub items: Vec<Arrival>,
-    /// The newest seq there is: ask again with it.
+    /// The newest seq there is, including arrivals beyond this page.
     pub last: i64,
+    /// A full page can stop early. Continue here before advancing to `last`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<i64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Target {

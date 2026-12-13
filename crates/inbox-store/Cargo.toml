@@ -14,10 +14,16 @@ inbox-api = { path = "../inbox-api" }
 inbox-source = { path = "../inbox-source" }
 inbox-domain = { path = "../inbox-domain" }
 inbox-platform.workspace = true
-rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache", "fallible_uint"] }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache", "fallible_uint", "functions"] }
 thiserror = "=2.0.21"
 # What travels between servers is deflated (repl).
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+# Read just the text-bearing XML entries in downloaded office documents.
+zip = { version = "=9.5.0", default-features = false, features = ["deflate-flate2"] }
+roxmltree = "=0.21.2"
+# Local PDF text only, without rendering, external programs or optional image codecs.
+pdf-toolkit-core = { version = "=0.4.0", default-features = false }
+pdf-toolkit-text = { version = "=0.4.0", default-features = false }
 
 [features]
 # Test mode: test profiles and what they relax, loopback servers, file credentials, INBOX_TEST_*

@@ -128,6 +128,7 @@ async fn perform(
                     replacement: Some(k),
                 });
             }
+            s::MoveLocation::Both => return Ok(Settlement::new("move-in-both")),
             s::MoveLocation::Ambiguous => return Ok(Settlement::new("conflict")),
             s::MoveLocation::Original => (),
         }
@@ -221,9 +222,12 @@ async fn perform(
         if matches!(target.outcome, s::Outcome::Uncertain)
             && j.verb == "move"
             && let Some(w) = witness.as_ref().or(j.witness.as_ref())
-            && let s::MoveLocation::Destination(k) = src.locate_move(&j.entry, &j.dest, w).await?
         {
-            replacement = Some(k);
+            match src.locate_move(&j.entry, &j.dest, w).await? {
+                s::MoveLocation::Destination(k) => replacement = Some(k),
+                s::MoveLocation::Both => return Ok(Settlement::new("move-in-both")),
+                s::MoveLocation::Original | s::MoveLocation::Ambiguous => (),
+            }
         }
         let key = replacement.as_deref().unwrap_or(&j.entry);
         let Some(now) = inspect(src, key).await? else {

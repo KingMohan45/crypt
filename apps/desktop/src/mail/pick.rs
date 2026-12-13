@@ -20,6 +20,37 @@ pub enum Bulk {
     Remind(i64),
 }
 
+/// Toggles depend on the flags of the complete selection. An explicit
+/// "mark read" or "mark unread" must never turn into its opposite.
+#[derive(Clone, Debug)]
+pub(super) enum Pending {
+    Apply(Bulk),
+    ToggleStar,
+    ToggleRead,
+    MarkAllRead,
+}
+
+impl Bulk {
+    fn progress(&self, n: usize) -> String {
+        let doing = match self {
+            Bulk::Archive => "Marking done",
+            Bulk::Delete => "Deleting",
+            Bulk::Star(true) => "Starring",
+            Bulk::Star(false) => "Unstarring",
+            Bulk::Read(true) => "Marking read",
+            Bulk::Read(false) => "Marking unread",
+            Bulk::Label { apply: true, .. } => "Labeling",
+            Bulk::Label { apply: false, .. } => "Removing the label from",
+            Bulk::Move(_) => "Moving",
+            Bulk::Spam(true) => "Marking as spam",
+            Bulk::Spam(false) => "Moving to Inbox",
+            Bulk::Remind(_) => "",
+        };
+        let sep = if doing.contains(' ') { ": " } else { " " };
+        format!("{doing}{sep}{}…", dir::grouped(n))
+    }
+}
+
 /// What a move on an account with labels (no folders) takes off.
 enum Off {
     Inbox,
@@ -63,7 +94,7 @@ impl Mail {
     /// The picked conversations are in more than one account: a label or folder is one
     /// account's, so none is offered for all of them (7W1).
     pub fn picks_span_accounts(&self) -> bool {
-        if self.pick_all && !matches!(self.route.scope, MailScope::Mailbox(_)) && self.dir.accounts.len() > 1 {
+        if self.pick_all && self.dir.account_of(&self.route.scope).is_none() && self.dir.accounts.len() > 1 {
             return true;
         }
         let first = self.picked.first().map(|k| k.account.as_str());
@@ -78,18 +109,27 @@ impl Mail {
     /// Every conversation in view is picked and the mailbox holds more than are loaded: how
     /// many it holds in all (for "Select all 3,214 in Inbox").
     pub fn more_to_pick(&self) -> Option<usize> {
-        if self.pick_all || self.picked.is_empty() {
+        if self.pick_all || self.picked.is_empty() || self.feed_grouped() {
             return None;
         }
         // In search's results: every result loaded is picked and more are to come.
         if let Some(f) = self.finder.as_ref().filter(|f| !f.query.trim().is_empty()) {
-            let loaded = self.thread_keys();
-            return (!self.find_pick_all && f.next.is_some() && f.total > loaded.len() && loaded.iter().all(|k| self.is_picked(k))).then_some(f.total);
+            return (!self.selecting_matches() && self.picked.len() < f.total && f.next.is_some() && f.total > f.hits.len() && f.hits.iter().all(|h| self.is_picked(&h.row.key))).then_some(f.total);
         }
         // Conversations, not rows (rows count the day headings too: "Select all 405" of 401).
         let total = self.list.count.total;
-        let loaded: Vec<Key> = self.thread_keys();
-        (total > loaded.len() && loaded.iter().all(|k| self.is_picked(k))).then_some(total)
+        // The bar and its clearance are measured on each frame. Borrow the rows and
+        // stop at the first unpicked one instead of cloning the whole list of keys.
+        let mut loaded = 0;
+        for row in &self.list.held {
+            if let Row::Thread(s) | Row::Member { row: s, .. } = row {
+                if !self.is_picked(&s.key) {
+                    return None;
+                }
+                loaded += 1;
+            }
+        }
+        (total > loaded).then_some(total)
     }
 
     /// What picking the rest is called, in the band and in ⌘K alike: search's results by
@@ -97,8 +137,7 @@ impl Mail {
     pub fn more_to_pick_words(&self) -> Option<String> {
         let total = self.more_to_pick()?;
         Some(match self.finder.as_ref() {
-            // The engine gives up to 1,000 results: past that, say it's the first 1,000.
-            Some(f) if !f.query.trim().is_empty() && f.more => crate::words::plural_grouped(total, "Select the first {n} results", "Select the first {n} results"),
+            Some(f) if !f.query.trim().is_empty() && f.more => "Select all matching conversations".to_owned(),
             Some(f) if !f.query.trim().is_empty() => crate::words::plural_grouped(total, "Select all {n} results", "Select all {n} results"),
             _ => crate::words::fill("Select all {n} in {mailbox}", &[("n", &crate::mail::dir::grouped(total)), ("mailbox", &self.list_name())]),
         })
@@ -116,7 +155,9 @@ impl Mail {
 
     /// The conversations the cursor moves over (search's results while searching).
     pub(super) fn thread_keys(&self) -> Vec<Key> {
-        self.cursor_items()
+        // Explicit split-wide commands (Mark Feed as read) also cover folded conversations.
+        let items = if self.pick_all && self.feed_grouped() { self.list.items() } else { self.cursor_items() };
+        items
             .into_iter()
             .filter_map(|i| match i {
                 Item::Thread(k) => Some(k),
@@ -127,6 +168,9 @@ impl Mail {
 
     pub(super) fn picks_changed(&mut self) {
         self.pick_rev += 1;
+        if self.picked.is_empty() {
+            self.picked_set.get_mut().take();
+        }
         self.revs.list += 1;
         self.revs.reader += 1;
     }
@@ -170,6 +214,17 @@ impl Mail {
             self.pick_anchor = Some(from.clone());
             self.pick_base.clear();
         }
+        // Sender headers take keyboard focus but are never part of a selection range.
+        let delta = if self.feed_grouped() {
+            let items = self.cursor_items();
+            let Some(at) = items.iter().position(|i| i == &Item::Thread(from.clone())) else { return };
+            let thread = |i: &usize| matches!(items[*i], Item::Thread(_));
+            let next = if delta > 0 { (at + 1..items.len()).find(thread) } else { (0..at).rev().find(thread) };
+            let Some(next) = next else { return };
+            next as i32 - at as i32
+        } else {
+            delta
+        };
         self.move_cursor(delta, fx);
         if let Some(Item::Thread(to)) = self.cursor() {
             self.pick_range(to);
@@ -202,6 +257,116 @@ impl Mail {
         picked.extend(range.iter().cloned());
         self.picked = picked;
         self.picks_changed();
+    }
+
+    /// Pick a whole search without walking its display pages. A pending action
+    /// belongs to this selection only, not to later queries or a different scope.
+    pub(super) fn pick_search(&mut self, now: f64, fx: &mut Effects) {
+        let Some(f) = &self.finder else { return };
+        if self.selecting_matches() {
+            return;
+        }
+        let scope = self.find_scope();
+        let text = find::engine_text(&f.query);
+        if text != f.answered || scope != f.scope_answered || f.stale || f.indexing != 0 {
+            self.selection_failed(Fault::Stale, now, fx);
+            return;
+        }
+        if f.rejected || (f.more && f.next.is_none()) {
+            self.selection_failed(Fault::Invalid, now, fx);
+            return;
+        }
+        let after = f.next.clone().filter(|_| f.more || f.hits.len() < f.total);
+        self.clear_picks();
+        self.picked = self.thread_keys();
+        self.picks_changed();
+        if let Some(after) = after {
+            self.find_selecting = Some(self.pick_rev);
+            self.unsub_asks.push(Req::SearchSelection { text, scope, after, rev: self.pick_rev });
+        }
+    }
+
+    pub fn selecting_matches(&self) -> bool {
+        self.find_selecting.is_some()
+    }
+
+    fn selection_failed(&mut self, fault: Fault, now: f64, fx: &mut Effects) {
+        self.clear_picks();
+        let words = if fault == Fault::Stale {
+            if let Some(f) = &mut self.finder {
+                f.stale = true;
+            }
+            "Mail changed. Refresh the search to select all results."
+        } else {
+            "Couldn’t select every result. Narrow the search and try again."
+        };
+        self.show_notice_for(NoticeKind::Info, words.into(), None, UndoRef::None, 5.0, now, fx);
+    }
+
+    pub(super) fn search_picked(&mut self, rev: u64, text: &str, scope: &str, result: Result<Answer, Fault>, now: f64, fx: &mut Effects) {
+        if self.find_selecting != Some(rev) {
+            return;
+        }
+        self.find_selecting = None;
+        if self.pick_rev != rev || scope != self.find_scope() || !self.finder.as_ref().is_some_and(|f| f.answered == text && find::engine_text(&f.query) == text) {
+            self.bulk_when_held = None;
+            return;
+        }
+        if self.finder.as_ref().is_some_and(|f| f.stale || !f.gone.is_empty() || !f.gone_unloaded.is_empty()) {
+            self.selection_failed(Fault::Stale, now, fx);
+            return;
+        }
+        let Ok(Answer::SearchSelection(rows)) = result else {
+            self.selection_failed(result.err().unwrap_or(Fault::Invalid), now, fx);
+            return;
+        };
+        let Some(f) = &mut self.finder else { return };
+        let loaded: std::collections::HashSet<&Key> = f.hits.iter().map(|h| &h.row.key).collect();
+        self.picked.clear();
+        self.picked.reserve(rows.len());
+        f.unloaded.reserve(rows.len().saturating_sub(loaded.len()));
+        for (key, unread, starred) in rows {
+            if !loaded.contains(&key) {
+                f.unloaded.insert(key.clone(), (unread, starred));
+            }
+            self.picked.push(key);
+        }
+        f.total = self.picked.len();
+        f.more = false;
+        self.picks_changed();
+        self.apply_pending(now, fx);
+    }
+
+    fn apply_pending(&mut self, now: f64, fx: &mut Effects) {
+        let Some(pending) = self.bulk_when_held.take() else { return };
+        let clear = matches!(pending, Pending::MarkAllRead);
+        let action = match pending {
+            Pending::Apply(what) => what,
+            Pending::ToggleStar => self.bulk_toggle(true),
+            Pending::ToggleRead => self.bulk_toggle(false),
+            Pending::MarkAllRead => Bulk::Read(true),
+        };
+        self.bulk(action, now, fx);
+        if clear {
+            self.clear_picks();
+        }
+    }
+
+    fn pick_flags(&self, key: &Key) -> Option<(bool, bool)> {
+        self.finder.as_ref().and_then(|f| f.unloaded.get(key).copied())
+            .or_else(|| self.summary(key).map(|s| (s.facts.unread, s.facts.starred)))
+    }
+
+    pub fn all_picked_marked(&self, star: bool) -> bool {
+        // The tray asks on every frame. A uniform 100k selection would
+        // otherwise scan every key twice even while the list is idle.
+        let cache = &self.picked_marked[usize::from(star)];
+        if let Some((rev, all)) = cache.get() && rev == self.revs.list {
+            return all;
+        }
+        let all = self.picked.iter().all(|k| self.pick_flags(k).is_some_and(|(unread, starred)| if star { starred } else { !unread }));
+        cache.set(Some((self.revs.list, all)));
+        all
     }
 
     /// Cmd-A: every conversation in view.
@@ -274,21 +439,21 @@ impl Mail {
         if (self.pick_all || self.hold_all)
             && self.list.lo() == 0
             && self.list.end() >= self.list.total()
-            && let Some((what, clear)) = self.bulk_when_held.take()
+            && self.bulk_when_held.is_some()
         {
             self.hold_all = false;
-            self.bulk(what, now, fx);
-            if clear {
-                self.clear_picks();
-            }
+            self.apply_pending(now, fx);
         }
     }
 
     /// Escape: nothing picked.
     pub(super) fn clear_picks(&mut self) {
         // What was waiting on a selection goes with it, even where nothing is picked now.
+        self.find_selecting = None;
+        if let Some(f) = &mut self.finder {
+            f.unloaded.clear();
+        }
         self.hold_all = false;
-        self.find_pick_all = false;
         self.bulk_when_held = None;
         if self.picked.is_empty() && !self.pick_all {
             return;
@@ -300,7 +465,6 @@ impl Mail {
         self.pick_all = false;
         self.bulk_when_held = None;
         self.hold_all = false;
-        self.find_pick_all = false;
         self.picks_changed();
     }
 
@@ -309,6 +473,7 @@ impl Mail {
         Some(match event {
             Event::Archive => Bulk::Archive,
             Event::Delete => Bulk::Delete,
+            Event::MarkRead(read) => Bulk::Read(*read),
             Event::Label { collection, apply } => Bulk::Label { collection: collection.clone(), apply: *apply },
             Event::MoveTo(c) => Bulk::Move(c.clone()),
             Event::Spam(v) => Bulk::Spam(*v),
@@ -316,9 +481,9 @@ impl Mail {
         })
     }
 
-    /// S and Shift-U on several: all starred unless all are, all read unless all are.
+    /// Toggle on several: all starred unless all are, all read unless all are.
     pub(super) fn bulk_toggle(&self, star: bool) -> Bulk {
-        let all = self.picked.iter().filter_map(|k| self.summary(k)).all(|s| if star { s.facts.starred } else { !s.facts.unread });
+        let all = self.all_picked_marked(star);
         if star { Bulk::Star(!all) } else { Bulk::Read(!all) }
     }
 
@@ -326,7 +491,7 @@ impl Mail {
     /// and one Z takes them all back.
     pub(super) fn bulk(&mut self, what: Bulk, now: f64, fx: &mut Effects) {
         if std::env::var_os("INBOX_METRICS").is_some() {
-            eprintln!("inbox: bulk {what:?}: picked {} pick_all {} one_action {} finder {} rows {}..{} of {} (held_when {:?})", self.picked.len(), self.pick_all, self.one_action(), self.finder.is_some(), self.list.lo(), self.list.end(), self.list.total(), self.bulk_when_held.as_ref().map(|b| b.1));
+            eprintln!("inbox: bulk {what:?}: picked {} pick_all {} one_action {} finder {} rows {}..{} of {} (held_when {:?})", self.picked.len(), self.pick_all, self.one_action(), self.finder.is_some(), self.list.lo(), self.list.end(), self.list.total(), self.bulk_when_held.as_ref());
         }
         // Everything picked in an account's mailbox: one engine action for all of it.
         // A reminder is set on each (the engine's Snooze), and Reminders' own are let go of one by
@@ -346,13 +511,12 @@ impl Mail {
         // (SubmitMailKeys, round 6) in bulk_keys, recorded whole and at once with one Undo.
         // The demo, everything picked: it goes once every row is held (missing() asks for them).
         if self.pick_all && self.finder.is_none() && (self.list.lo() > 0 || self.list.end() < self.list.total()) {
-            let clear = self.bulk_when_held.as_ref().is_some_and(|b| b.1);
-            self.bulk_when_held = Some((what, clear));
+            self.bulk_when_held = Some(Pending::Apply(what));
             return;
         }
-        // Every search result still being picked: the action waits for the last page.
-        if self.find_pick_all {
-            self.bulk_when_held = Some((what, false));
+        // An action on a pending selection waits for all matching keys.
+        if self.selecting_matches() {
+            self.bulk_when_held = Some(Pending::Apply(what));
             return;
         }
         let keys = std::mem::take(&mut self.picked);
@@ -379,7 +543,7 @@ impl Mail {
             // view, once every row of it is held. Nothing stays picked after it.
             if here {
                 self.pick_everything();
-                self.bulk_when_held = Some((Bulk::Read(true), true));
+                self.bulk_when_held = Some(Pending::MarkAllRead);
                 self.bulk_if_held(now, fx);
             }
             return;
@@ -499,25 +663,10 @@ impl Mail {
         // has it recorded (its answer), it says "Archiving 2,218…" (5B2: nothing claims it's done
         // before it's kept).
         let sep = if verb.contains(' ') { ": " } else { " " };
-        let doing = match &what {
-            Bulk::Archive => "Marking done",
-            Bulk::Delete => "Deleting",
-            Bulk::Star(true) => "Starring",
-            Bulk::Star(false) => "Unstarring",
-            Bulk::Read(true) => "Marking read",
-            Bulk::Read(false) => "Marking unread",
-            Bulk::Label { apply: true, .. } => "Labeling",
-            Bulk::Label { apply: false, .. } => "Removing the label from",
-            Bulk::Move(_) => "Moving",
-            Bulk::Spam(true) => "Marking as spam",
-            Bulk::Spam(false) => "Moving to Inbox",
-            Bulk::Remind(_) => "",
-        };
         let small = match &what { Bulk::Archive => "mark done", Bulk::Delete => "delete", Bulk::Star(_) => "star", Bulk::Read(_) => "mark", Bulk::Label { .. } => "label", Bulk::Move(_) | Bulk::Spam(false) => "move", Bulk::Spam(true) => "mark", Bulk::Remind(_) => "change" };
-        let dsep = if doing.contains(' ') { ": " } else { " " };
         self.all_done.insert(id, format!("{verb}{sep}{}", dir::grouped(n)));
         self.all_words.insert(id, (String::new(), small));
-        self.show_notice(kind, format!("{doing}{dsep}{}…", dir::grouped(n)), None, UndoRef::Pending(id), now, fx);
+        self.show_notice(kind, what.progress(n), None, UndoRef::Pending(id), now, fx);
         if let Some(u) = self.history.last_mut() {
             u.again = None;
         }
@@ -540,7 +689,7 @@ impl Mail {
     pub(super) fn bulk_keys(&mut self, what: Bulk, keys: Vec<Key>, now: f64, fx: &mut Effects) {
         let before = self.selection.clone();
         // What was picked stays picked after a star or a read, the ones it didn't change too.
-        let asked = keys.clone();
+        let asked = keys;
         let edit = match &what {
             Bulk::Archive => Some(Edit::Archive),
             Bulk::Remind(_) => Some(Edit::Archive),
@@ -550,16 +699,17 @@ impl Mail {
             _ => None,
         };
         // What a place doesn't do is said, never nothing (they stay picked).
-        let held = keys.first().and_then(|k| self.held_here(&what, k));
-        let mut seen = std::collections::HashSet::new();
-        let keys: Vec<Key> = keys
-            .into_iter()
-            .filter(|k| seen.insert(k.clone()))
-            // Only what changes: a read one isn't marked read again (its "nothing changed" answer
-            // took the whole run's notice down when it came first), and the count says what moved.
-            .filter(|k| match (&what, self.summary(k)) {
-                (Bulk::Read(v), Some(s)) => s.facts.unread == *v,
-                (Bulk::Star(v), Some(s)) => s.facts.starred != *v,
+        let held = asked.first().and_then(|k| self.held_here(&what, k));
+        // Deduplicate by borrowed keys and reuse the same set to place the
+        // cursor. An exact large selection should not copy each ID twice.
+        let mut set = std::collections::HashSet::with_capacity(asked.len());
+        let keys: Vec<Key> = asked
+            .iter()
+            // Only what changes: a no-op first answer can otherwise dismiss
+            // the whole run's notice.
+            .filter(|k| match what {
+                Bulk::Read(v) => self.pick_flags(k).is_none_or(|(unread, _)| unread == v),
+                Bulk::Star(v) => self.pick_flags(k).is_none_or(|(_, starred)| starred != v),
                 _ => true,
             })
             .filter(|k| match (&what, edit) {
@@ -569,6 +719,8 @@ impl Mail {
                 (Bulk::Spam(v), None) => (self.in_spam(k) || (!*v && self.in_trash(k))) != *v && self.spam_action(k, *v).is_some(),
                 (_, None) => self.rights(k).move_to || self.rights(k).label,
             })
+            .filter(|k| set.insert(*k))
+            .cloned()
             .collect();
         if keys.is_empty() {
             let words = match (&what, held) {
@@ -588,7 +740,7 @@ impl Mail {
         // Starred, Sent, a search everywhere).
         let gmail_off = {
             use dir::Role;
-            let everywhere = self.finder.as_ref().is_some_and(|f| f.everywhere);
+            let everywhere = self.finder.as_ref().is_some_and(|f| f.wide());
             match &self.route.scope {
                 _ if everywhere => Off::Nothing,
                 MailScope::Inboxes => Off::Inbox,
@@ -612,7 +764,6 @@ impl Mail {
         let leaving = leaves(self, &what);
         // Where the cursor goes when its row leaves: the next row that stays.
         let cursor = self.cursor();
-        let set: std::collections::HashSet<&Key> = keys.iter().collect();
         let next = match &cursor {
             Some(Item::Thread(c)) if leaving && set.contains(c) => {
                 let items = self.cursor_items();
@@ -634,7 +785,7 @@ impl Mail {
         // A move across folder and label accounts at once goes one by one, as before.
         let mixed_move = matches!(what, Bulk::Move(_)) && keys.iter().any(|k| self.rights(k).move_to) && keys.iter().any(|k| !self.rights(k).move_to);
         let each = matches!(what, Bulk::Remind(_)) || (matches!(what, Bulk::Archive | Bulk::Delete) && keys.iter().any(|k| self.in_reminders(k)));
-        let subset = keys.len() > 1 && !mixed_move && !each && keys.iter().all(|k| self.mail_action(&Target::Thread(k.clone()), MailAction::Archive).is_some());
+        let subset = keys.len() > 1 && !mixed_move && !each && keys.iter().all(|k| self.dir.account(&k.account).is_some_and(|a| a.info.kind != "synthetic"));
         self.list.begin_batch();
         if subset {
             let actions: Vec<MailAction> = match (&what, edit) {
@@ -654,7 +805,7 @@ impl Mail {
                 (Bulk::Spam(v), None) => vec![MailAction::Spam(*v)],
                 _ => Vec::new(),
             };
-            let scope = if self.finder.as_ref().is_some_and(|f| f.everywhere) {
+            let scope = if self.finder.as_ref().is_some_and(|f| f.wide()) {
                 "@live".to_owned()
             } else {
                 match &self.route.scope {
@@ -677,7 +828,28 @@ impl Mail {
                 if n == 0
                     && let Some(e) = shown
                 {
+                    let hides = matches!(e, Edit::Trash) || (matches!(e, Edit::Archive) && leaving && self.finder.as_ref().is_some_and(|f| !f.wide()));
+                    if hides && let Some(f) = &mut self.finder {
+                        f.gone_unloaded.reserve(keys.len().min(f.unloaded.len()));
+                    }
                     for k in &keys {
+                        // The engine owns every target. Only held rows need a
+                        // local edit, otherwise a large search builds thousands
+                        // of invisible row patches and scans for each one.
+                        if let Some(f) = &mut self.finder && let Some(flags) = f.unloaded.get_mut(k) {
+                            match e {
+                                Edit::Read(v) => flags.0 = !v,
+                                Edit::Star(v) => flags.1 = v,
+                                _ if hides => {
+                                    if let Some((key, _)) = f.unloaded.remove_entry(k) {
+                                        f.gone_unloaded.insert(key);
+                                        f.total = f.total.saturating_sub(1);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
                         let target = Target::Thread(k.clone());
                         let stays = matches!(e, Edit::Archive) && self.archive_keeps_row(k);
                         if let Some(f) = &mut self.finder {
@@ -766,15 +938,19 @@ impl Mail {
             }
         } else {
             // A star or a read keeps them picked, for the next action.
-            let mut seen = std::collections::HashSet::new();
-            self.picked = asked.into_iter().filter(|k| seen.insert(k.clone())).collect();
+            self.picked = if set.len() == asked.len() {
+                asked
+            } else {
+                let mut seen = std::collections::HashSet::new();
+                asked.into_iter().filter(|k| seen.insert(k.clone())).collect()
+            };
         }
         let n = if subset { keys.len() } else { ids.len() };
         let name = |m: &Mail, id: &str| m.dir.boxes.iter().find(|b| b.id == id).map_or_else(|| "label".to_owned(), |b| b.leaf.clone());
         // One conversation reads as it always has ("Archived", "Moved to Work"); several say how
         // many. A move that takes nothing off says where it stays.
         let n = keys.len().min(n);
-        let many = |s: String, sep: &str| if n == 1 { s } else { format!("{s}{sep}{n}") };
+        let many = |s: String, sep: &str| if n == 1 { s } else { format!("{s}{sep}{}", dir::grouped(n)) };
         let stays = matches!(&what, Bulk::Move(_)) && !leaving;
         let (kind, text) = match &what {
             Bulk::Archive => (NoticeKind::Archived, many(crate::words::MARKED_DONE.into(), ": ")),
@@ -785,7 +961,7 @@ impl Mail {
             Bulk::Read(false) => (NoticeKind::Marked, many("Marked unread".into(), ": ")),
             Bulk::Label { collection, apply: true } => (NoticeKind::Labeled, many(format!("Labeled {}", name(self, collection)), ": ")),
             Bulk::Label { collection, apply: false } => (NoticeKind::Labeled, many(format!("Removed {}", name(self, collection)), ": ")),
-            Bulk::Move(c) if stays => (NoticeKind::Labeled, many(format!("Labeled {}", name(self, c)), ": ") + &format!(" · it stays in {}", if self.finder.as_ref().is_some_and(|f| f.everywhere) { "All mail".to_owned() } else { self.title() })),
+            Bulk::Move(c) if stays => (NoticeKind::Labeled, many(format!("Labeled {}", name(self, c)), ": ") + &format!(" · it stays in {}", if self.finder.as_ref().is_some_and(|f| f.wide()) { "All mail".to_owned() } else { self.title() })),
             Bulk::Move(c) => (NoticeKind::Moved, many(format!("Moved to {}", name(self, c)), ": ")),
             Bulk::Spam(true) => (NoticeKind::Archived, many(crate::words::MARKED_SPAM.into(), ": ")),
             Bulk::Spam(false) => (NoticeKind::Archived, many("Moved to Inbox".into(), ": ")),
@@ -797,6 +973,14 @@ impl Mail {
             let said = if matches!(what, Bulk::Remind(_)) { Some("Reminders") } else if text.starts_with("Marked") { text.split(':').next() } else { text.split([' ', ':']).next() }.unwrap_or("Changed").to_owned();
             self.bulk_run.push((said, keys.len(), owners, Vec::new(), None, ids[0]));
         }
+        // An exact selection can be as large as the mailbox. Show progress
+        // until the engine has recorded it, just as for a whole mailbox.
+        let text = if subset {
+            self.all_done.insert(ids[0], text);
+            what.progress(n)
+        } else {
+            text
+        };
         self.show_notice(kind, text, subject, UndoRef::Pending(ids[0]), now, fx);
         if let Some(u) = self.history.last_mut() {
             u.group = ids[1..].iter().map(|id| UndoRef::Pending(*id)).collect();
@@ -816,7 +1000,7 @@ impl Mail {
     /// when it leaves the view; the server makes the change. The act's ID, 0 if none.
     fn server_act(&mut self, key: &Key, action: MailAction, leaves: bool) -> u64 {
         let shown = if matches!(action, MailAction::Spam(true)) { Edit::Trash } else { Edit::Archive };
-        let Some(mail) = self.mail_action(&Target::Thread(key.clone()), action) else { return 0 };
+        let Some(mail) = self.mail_action(&Target::Thread(key.clone()), action, None) else { return 0 };
         if leaves {
             let id = self.edit(Target::Thread(key.clone()), shown);
             if let Some(a) = self.acts.iter_mut().find(|a| a.id == id) {

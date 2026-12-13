@@ -131,6 +131,8 @@ pub enum Answer {
     },
     Search(Vec<Summary>),
     SearchPage(SearchPage),
+    /// (key, unread, starred) for every result of a search, in snapshot order.
+    SearchSelection(Vec<(Key, bool, bool)>),
     /// Round 13: SearchServer's answer.
     ServerSearch(ServerSearch),
     MessageHits { messages: Vec<MessageHit>, indexing: usize, total: usize, rows: Vec<Summary> },
@@ -201,6 +203,9 @@ pub enum Answer {
     RuleMatches(crate::rules::RuleMatches),
     /// ReadRule's answer.
     RuleReading(crate::rules::Reading),
+    Agenda(crate::Agenda),
+    Task(Option<crate::MailTask>),
+    Tasks(Vec<crate::TaskRow>),
     /// A page of every file in some mail (Files).
     FilePage(crate::FilePage),
     /// Cleanup's groups, the most conversations first.

@@ -1,5 +1,5 @@
 //! Every file in some mail, for the attachment browser (Command::Files): the parts that are
-//! files, newest first, for a search's messages or one conversation's, paged by a cursor any
+//! files, newest first by default, for a search's messages or one conversation's, paged by a cursor any
 //! server reads. A partial index of those parts (files_by_entry) keeps the listing off the parts'
 //! bodies.
 use crate::search::{match_expr, Parsed};
@@ -22,6 +22,7 @@ impl Store {
         // left out for a problem it does not record.
         let problems = self.has_table("entry_problem")?;
         let cache = self.has_table("attachment_cache")?;
+        let filename = crate::attach::filename_sql("p", cache);
         let mut cond = vec![
             // The partial index's own condition, written as it is so SQLite walks the index.
             "p.filename IS NOT NULL".to_string(),
@@ -54,43 +55,22 @@ impl Store {
                 if p.filters.attachment == Some(false) {
                     return Ok(FilePage::default());
                 }
-                let f = &p.filters;
-                if let Some(b) = f.before_ms {
-                    args.push(Value::Integer(b));
-                    cond.push(format!("e.date_ms<?{}", args.len()));
+                // Use the same date, flag, waiting and mailbox predicates as mail search.
+                // The file index already proves attachment presence. For a single filename
+                // check the part directly; multiple names must all occur on the message.
+                let mut filters = p.filters.clone();
+                filters.attachment = None;
+                if filters.filename.len() == 1 {
+                    filters.filename.clear();
                 }
-                if let Some(b) = f.after_ms {
-                    args.push(Value::Integer(b));
-                    cond.push(format!("e.date_ms>=?{}", args.len()));
-                }
-                if let Some(u) = f.unread {
-                    cond.push(if u { "e.unread" } else { "NOT e.unread" }.to_string());
-                }
-                if let Some(s) = f.starred {
-                    cond.push(if s { "e.starred" } else { "NOT e.starred" }.to_string());
-                }
-                for v in &f.mailbox {
-                    let known: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM collections WHERE lower(name)=?1 OR lower(name) LIKE ?1||'/%')", [v], |r| r.get(0))?;
-                    let role = match v.as_str() {
-                        "inbox" => Some("inbox"),
-                        "sent" => Some("sent"),
-                        "drafts" | "draft" => Some("drafts"),
-                        "spam" | "junk" => Some("junk"),
-                        "trash" | "bin" => Some("trash"),
-                        "starred" => Some("flagged"),
-                        "archive" => Some("archive"),
-                        _ => None,
-                    };
-                    // An in: that names no mailbox and no role narrows nothing (as a search has it).
-                    if !known && role.is_none() {
-                        continue;
+                self.entry_filters(&filters, scope, inbox_api::LocalClock::now().now_ms, &mut args, &mut cond, &mut vec![])?;
+                if !p.filters.filename.is_empty() {
+                    let mut names = Vec::new();
+                    for v in &p.filters.filename {
+                        args.push(Value::Text(v.clone()));
+                        names.push(format!("inbox_contains_folded({filename},?{})", args.len()));
                     }
-                    args.push(Value::Text(v.clone()));
-                    let n = args.len();
-                    cond.push(format!(
-                        "EXISTS(SELECT 1 FROM memberships m2 JOIN collections b ON (b.a,b.id)=(m2.a,m2.box) WHERE (m2.a,m2.entry)=(e.a,e.id) AND (lower(b.name)=?{n} OR lower(b.name) LIKE ?{n}||'/%'{}))",
-                        role.map(|r| format!(" OR b.role='{r}'")).unwrap_or_default()
-                    ));
+                    cond.push(format!("({})", names.join(" OR ")));
                 }
                 // A list scope narrows to its conversations; "@everywhere" keeps spam and trash.
                 let scope = if let Some(id) = scope.strip_prefix(inbox_api::SPLIT_SCOPE) {
@@ -100,21 +80,28 @@ impl Store {
                 } else {
                     scope
                 };
+                let (account, scope) = crate::search::account_scope(scope);
+                if let Some(account) = account {
+                    args.push(Value::Text(account.to_owned()));
+                    cond.push(format!("e.a=?{}", args.len()));
+                }
                 if scope != "@everywhere" {
                     args.push(Value::Text(scope.to_string()));
-                    cond.push(format!("EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=(?{},e.a,e.conversation))", args.len()));
+                    cond.push(crate::search::entry_in_scope(scope, args.len()));
                 }
                 match match_expr(p) {
                     // Text: drive from the matches and look the entries up by row.
                     Some(x) => {
-                        args.push(Value::Text(x));
-                        (format!("WITH m AS MATERIALIZED (SELECT rowid id FROM mail_fts WHERE mail_fts MATCH ?{}) ", args.len()), "FROM m CROSS JOIN entries e ON e.row_id=m.id CROSS JOIN parts p ON (p.a,p.entry)=(e.a,e.id)")
+                        let rows = self.text_rows(p, &mut args, &x, false, true)?;
+                        (format!("WITH m AS MATERIALIZED ({rows}) "), "FROM m CROSS JOIN entries e ON e.row_id=m.id CROSS JOIN parts p ON (p.a,p.entry)=(e.a,e.id) AND (m.part IS NULL OR p.id=m.part)")
                     }
                     // No text: walk the files' own index, never the parts' bodies.
                     None => (String::new(), "FROM parts p INDEXED BY files_by_entry CROSS JOIN entries e ON (e.a,e.id)=(p.a,p.entry)"),
                 }
             }
         };
+        let oldest = conversation.is_none() && p.filters.sort == Some(inbox_api::DateOrder::Oldest);
+        let (direction, beyond) = if oldest { ("ASC", ">") } else { ("DESC", "<") };
         let mut total = 0;
         let mut capped = false;
         let mut unlisted = Vec::new();
@@ -123,7 +110,10 @@ impl Store {
             let counted: usize = self.db.query_row(&sql, params_from_iter(args.iter()), |r| r.get(0))?;
             capped = counted > FILES_TOTAL_CAP;
             total = counted.min(FILES_TOTAL_CAP);
-            unlisted = self.unlisted(&with, conversation.is_none() && match_expr(p).is_some(), &cond[parts_n..], &args)?;
+            // Messages without a known filename cannot match a filename search.
+            if conversation.is_some() || (p.filters.filename.is_empty() && p.filters.inside.is_empty()) {
+                unlisted = self.unlisted(&with, conversation.is_none() && match_expr(p).is_some(), &cond[parts_n..], &args, direction)?;
+            }
         }
         if let Some(c) = after {
             let (d, a, e, part) = serde_json::from_str::<(i64, String, String, String)>(c).map_err(|_| Error::Invalid("filesCursor"))?;
@@ -132,11 +122,11 @@ impl Store {
             args.push(Value::Text(a));
             args.push(Value::Text(e));
             args.push(Value::Text(part));
-            cond.push(format!("(e.date_ms<?{n} OR (e.date_ms=?{n} AND (e.a,e.id,p.id)>(?{},?{},?{})))", n + 1, n + 2, n + 3));
+            cond.push(format!("(e.date_ms{beyond}?{n} OR (e.date_ms=?{n} AND (e.a,e.id,p.id)>(?{},?{},?{})))", n + 1, n + 2, n + 3));
         }
         // The keys only, in order: one more than the page says whether there is another.
         args.push(Value::Integer(limit.saturating_add(1) as i64));
-        let sql = format!("{with}SELECT p.a,p.entry,p.id,e.date_ms {from} WHERE {} ORDER BY e.date_ms DESC,e.a,e.id,p.id LIMIT ?{}", cond.join(" AND "), args.len());
+        let sql = format!("{with}SELECT p.a,p.entry,p.id,e.date_ms {from} WHERE {} ORDER BY e.date_ms {direction},e.a,e.id,p.id LIMIT ?{}", cond.join(" AND "), args.len());
         let mut rows = self
             .db
             .prepare(&sql)?
@@ -149,7 +139,7 @@ impl Store {
         let own = self.every_own_address()?;
         // A fetched file's facts are exact; before that the part's are all there is.
         let facts = if cache { "(SELECT detected FROM attachment_cache k WHERE (k.a,k.entry,k.part)=(p.a,p.entry,p.id)),EXISTS(SELECT 1 FROM attachment_cache k WHERE (k.a,k.entry,k.part)=(p.a,p.entry,p.id)),coalesce((SELECT bytes FROM attachment_cache k WHERE (k.a,k.entry,k.part)=(p.a,p.entry,p.id)),p.size),EXISTS(SELECT 1 FROM part_size_estimate s WHERE (s.a,s.entry,s.part)=(p.a,p.entry,p.id))" } else { "NULL,0,p.size,EXISTS(SELECT 1 FROM part_size_estimate s WHERE (s.a,s.entry,s.part)=(p.a,p.entry,p.id))" };
-        let sql = format!("SELECT p.mime,p.filename,e.date_ms,e.author,e.endpoint,e.conversation,c.title,{facts} FROM parts p CROSS JOIN entries e ON (e.a,e.id)=(p.a,p.entry) CROSS JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) WHERE p.a=?1 AND p.entry=?2 AND p.id=?3");
+        let sql = format!("SELECT p.mime,{filename},e.date_ms,e.author,e.endpoint,e.conversation,c.title,{facts} FROM parts p CROSS JOIN entries e ON (e.a,e.id)=(p.a,p.entry) CROSS JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) WHERE p.a=?1 AND p.entry=?2 AND p.id=?3");
         let mut files = Vec::with_capacity(rows.len());
         if !rows.is_empty() {
             let mut q = self.db.prepare_cached(&sql)?;
@@ -196,7 +186,7 @@ impl Store {
     /// The messages the same words find that carry files nobody can list yet: Gmail's
     /// has:attachment (or a server's) says they have them, and no part of theirs with a file name
     /// is here (a metadata sync keeps the text's part alone).
-    fn unlisted(&self, with: &str, text: bool, cond: &[String], args: &[Value]) -> Result<Vec<(Key, String)>> {
+    fn unlisted(&self, with: &str, text: bool, cond: &[String], args: &[Value], direction: &str) -> Result<Vec<(Key, String)>> {
         let signals = self.has_table("mail_signals")?;
         let server = self.has_table("server_attachment")?;
         let mut flagged = Vec::new();
@@ -211,7 +201,7 @@ impl Store {
         }
         let from = if text { "FROM m CROSS JOIN entries e ON e.row_id=m.id" } else { "FROM entries e" };
         let sql = format!(
-            "{with}SELECT e.a,e.conversation,e.id {from} WHERE {} AND (e.a,e.id) IN ({}) AND NOT EXISTS(SELECT 1 FROM parts q WHERE (q.a,q.entry)=(e.a,e.id) AND q.filename IS NOT NULL) ORDER BY e.date_ms DESC LIMIT 50",
+            "{with}SELECT e.a,e.conversation,e.id {from} WHERE {} AND (e.a,e.id) IN ({}) AND NOT EXISTS(SELECT 1 FROM parts q WHERE (q.a,q.entry)=(e.a,e.id) AND q.filename IS NOT NULL) ORDER BY e.date_ms {direction},e.a,e.id LIMIT 50",
             cond.join(" AND "),
             flagged.join(" UNION ")
         );
@@ -223,7 +213,7 @@ impl Store {
     }
     /// Whether a table a profile may predate exists (an old profile has neither the attachment
     /// cache nor entry_problem until a writer opens it).
-    fn has_table(&self, name: &str) -> Result<bool> {
+    pub(crate) fn has_table(&self, name: &str) -> Result<bool> {
         Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)")?.query_row([name], |r| r.get(0))?)
     }
 }
@@ -453,9 +443,12 @@ mod tests {
         let page = store.files_page(&parse("in:Receipts is:read after:1970-01-01", 0, 0), "@everywhere", None, None, 10, true)?;
         let names: Vec<&str> = page.files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["in.pdf"]);
-        // An in: that names no mailbox narrows nothing; a filter nothing meets finds none.
-        let page = store.files_page(&parse("in:nosuchbox", 0, 0), "@everywhere", None, None, 10, true)?;
-        assert_eq!(page.files.len(), 2);
+        // A typo must never turn a folder or category search into every file.
+        for query in ["in:nosuchbox", "category:typo", "label:%", "sort:typo"] {
+            let page = store.files_page(&parse(query, 0, 0), "@everywhere", None, None, 10, true)?;
+            assert!(page.files.is_empty());
+            assert_eq!(page.total, 0);
+        }
         let page = store.files_page(&parse("is:unread", 0, 0), "@everywhere", None, None, 10, true)?;
         assert!(page.files.is_empty());
         assert_eq!(page.total, 0);

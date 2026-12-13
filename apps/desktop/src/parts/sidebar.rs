@@ -1,13 +1,14 @@
-//! The folders' drawer, over the list from the left: every place the person can go (the
+//! The folders' drawer and the optional docked sidebar: every place the person can go (the
 //! inbox, starred, the account's drafts, sent, archive, spam and trash, then its labels or
 //! folders, nested), with unread counts where they mean something; with several accounts,
 //! each account's inbox, the one in view opened to the rest. The account and Settings sit at
 //! its foot. Quiet text rows: the current one has a soft fill and heavier type.
 
-use inbox_core::{Hotkey, Key, MailScope};
+use inbox_core::MailScope;
 use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
+use crate::app::App;
 use crate::host::Host;
 use crate::mail::dir::Rights;
 use crate::mail::{Event, Glyph, Mail, SwitchEntry};
@@ -20,10 +21,12 @@ use crate::{icons, keys};
 pub const WIDTH: f32 = 300.0;
 
 thread_local! {
-    /// Where each entry's row is in the window (by its index in switcher_entries), as layout
+    /// Where each entry's row is in the window (by its index in the visible navigation), as layout
     /// last put it: rows dragged from the list find their target here (a handler can't read
     /// layout).
     static NAV_RECTS: std::cell::RefCell<std::collections::HashMap<usize, [f32; 4]>> = Default::default();
+    /// The dock's visible portion: scrolled-off entries aren't drop targets behind the footer.
+    static DOCK_CLIP: std::cell::Cell<Option<[f32; 4]>> = const { std::cell::Cell::new(None) };
     /// The sidebar is open in this frame (set where a layout draws it): with it closed, clipped
     /// to nothing or another layout's, its rows' last places are no targets.
     static SIDEBAR_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -44,7 +47,11 @@ pub fn entry_at(at: [f32; 2]) -> Option<usize> {
     if !SIDEBAR_SHOWN.with(std::cell::Cell::get) {
         return None;
     }
-    NAV_RECTS.with_borrow(|m| m.iter().find(|(_, [x, y, w, h])| at[0] >= *x && at[0] < x + w && at[1] >= *y && at[1] < y + h).map(|(n, _)| *n))
+    let inside = |[x, y, w, h]: [f32; 4]| at[0] >= x && at[0] < x + w && at[1] >= y && at[1] < y + h;
+    if DOCK_CLIP.get().is_some_and(|rect| !inside(rect)) {
+        return None;
+    }
+    NAV_RECTS.with_borrow(|m| m.iter().find(|(_, rect)| inside(**rect)).map(|(n, _)| *n))
 }
 
 /// A sidebar row's height.
@@ -123,25 +130,25 @@ fn in_scope(mail: &Mail, e: &SwitchEntry) -> bool {
     e.scope == MailScope::Inboxes && mail.directory().accounts.len() == 1 && matches!(here, MailScope::Mailbox(id) if mail.directory().inbox_of(&mail.directory().accounts[0].info.id).is_some_and(|b| b.id == id.as_str()))
 }
 
-fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: bool, chord: Option<&'static str>) -> El {
+fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: bool, chord: Option<&'static str>, docked: bool) -> El {
     let i = theme::ink(k.dark);
-    let active = matches!(mail.overlay(), crate::mail::Overlay::Switcher { active } if *active == n);
-    let current = is_here(mail, e);
-    // Labels and folders are words alone: thirty of the same glyph would only be noise.
+    let active = !docked && matches!(mail.overlay(), crate::mail::Overlay::Switcher { active } if *active == n);
+    let current = is_here(mail, e) && (!docked || mail.browse_place().is_none());
     let lead = match e.glyph {
+        Glyph::Account | Glyph::Label | Glyph::Folder if docked => icon(glyph(e.glyph), 14.0).color(if current { i.text } else { i.faint }),
         Glyph::Account | Glyph::Label | Glyph::Folder => el(),
         g => icon(glyph(g), 16.0).color(if current { i.text } else { i.muted }),
     };
     // No "Read-only" badge in normal use: it reads as something wrong. A refused change says
     // so, with Allow changes, where it happens; Settings has the account's state.
-    let trailing = (e.unread > 0).then(|| count(k, e.unread, e.strong));
+    let trailing = (e.unread > 0).then(|| if docked { docked_count(k, e.unread, e.strong, current) } else { count(k, e.unread, e.strong) });
     let label = if e.unread > 0 && e.strong { format!("{}, {} unread", e.label, e.unread) } else { e.label.clone() };
     // A label with labels under it: a chevron after its name opens them (closed until opened,
     // and kept as left).
     let disclose = e.kids.then(|| {
         let id = e.id.clone().unwrap_or_default();
         let b = row()
-            .key(format!("nav-open-{n}"))
+            .key(if docked { format!("left-open-{n}") } else { format!("nav-open-{n}") })
             .role("button")
             .label(crate::words::nested_in(e.glyph == Glyph::Folder, open, &e.label))
             .expanded(open)
@@ -160,7 +167,7 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
     // Its count, then the pair of keys that goes there, one under the other down the drawer: every
     // row keeps that column (a label's chevron stands in it), so the counts make one column too.
     // A phone has no keys, so its counts stand at the row's end.
-    let end = if theme::frame::touch() {
+    let end = if docked || theme::frame::touch() {
         disclose
     } else {
         // The keys start together ("G I" over "G S"); a chevron keeps to the column's end.
@@ -185,18 +192,48 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
         _ => None,
     };
     let menu_scope = e.scope.clone();
+    let space = e.scope.mailbox_id().starts_with(inbox_api::SPACE_SCOPE).then(|| e.label.clone());
+    let new_space = e.scope == MailScope::Inboxes && mail.directory().accounts.len() > 1;
     let pin = match &e.scope {
         MailScope::Mailbox(id) if mail.can_pin(id.as_str()) => Some((id.as_str().to_owned(), mail.is_pinned(id.as_str()))),
         _ => None,
     };
-    let r = nav_row(k, format!("nav-{n}"), lead, &e.label, current, trailing)
-        .label(label)
-        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + f32::from(e.depth) * NEST)
-        // As ↩ does: the drawer goes with the chosen place's rows (N8).
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SwitcherPick(n), tx))
-        .on_secondary_press(move |_s: &mut S, p, tx| {
-            use rune::{PopupItem, PopupMenu};
+    let r = if docked {
+        let scope = e.scope.clone();
+        let key = match &scope {
+            _ if space.is_some() => format!("left-space-{n}"),
+            MailScope::Mailbox(id) => format!("left-mailbox-{}", id.as_str()),
+            _ => format!("left-nav-{n}"),
+        };
+        let mut r = docked_row(k, key.clone(), lead, &e.label, current, trailing)
+            .label(label)
+            .pl(10.0 + f32::from(e.depth) * DOCKED_NEST)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                navigate(s, Event::SetScope(scope.clone()), tx);
+                tx.scroll_into_view_in("left-sidebar-scroll", key.clone());
+            });
+        if own && mail.directory().accounts.len() > 1 && mail.docked_account().is_none()
+            && let Some(a) = e.account.as_deref().and_then(|id| mail.directory().account(id))
+        {
+            r = r.help(format!("{} · {}", e.label, a.info.name));
+        }
+        r
+    } else {
+        nav_row(k, format!("nav-{n}"), lead, &e.label, current, trailing)
+            .label(label)
+            .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + f32::from(e.depth) * NEST)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SwitcherPick(n), tx))
+    };
+    let r = r
+        .on_secondary_press(move |s: &mut S, p, tx| {
+            use crate::popup::Menu as PopupMenu;
+            use rune::PopupItem;
             let mut menu = PopupMenu::new().item(PopupItem::new("read-all", crate::words::title(crate::words::MARK_ALL_READ, false)).enabled(can_read));
+            if space.is_some() {
+                menu = menu.item(PopupItem::new("edit-space", crate::words::title("Edit space", true)));
+            } else if new_space {
+                menu = menu.item(PopupItem::new("new-space", crate::words::title("New space", true)));
+            }
             if let Some((_, on)) = &pin {
                 menu = menu.item(PopupItem::new("pin", crate::words::title(if *on { crate::words::UNPIN } else { crate::words::PIN }, false)));
             }
@@ -208,15 +245,22 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
                     .item(PopupItem::new("delete", crate::words::title(crate::words::DELETE, true)));
             }
             let scope = menu_scope.clone();
+            let space = space.clone();
             let label = gmail_label.clone();
             let pin = pin.clone();
-            tx.popup_menu(menu, p, move |s: &mut S, picked, tx| match (picked, &label) {
+            s.popup_menu(tx, menu, p, move |s: &mut S, picked, tx| match (picked, &label) {
                 (Some("pin"), _) => {
                     if let Some((id, _)) = &pin {
                         s.send(Event::TogglePin(id.clone()), tx);
                     }
                 }
                 (Some("read-all"), _) => s.send(Event::MarkAllRead(scope.clone()), tx),
+                (Some("new-space"), _) => s.send(Event::Space(crate::mail::spaces::Act::New), tx),
+                (Some("edit-space"), _) => {
+                    if let Some(name) = &space {
+                        s.send(Event::Space(crate::mail::spaces::Act::Edit(name.clone())), tx);
+                    }
+                }
                 (Some("new"), Some((account, _, _))) => s.send(Event::LabelNew(account.clone()), tx),
                 (Some("rename"), Some((account, id, name))) => s.send(Event::LabelRenameAsk { account: account.clone(), label: id.clone(), name: name.clone() }, tx),
                 (Some("delete"), Some((account, id, name))) => s.send(Event::LabelDeleteAsk { account: account.clone(), label: id.clone(), name: name.clone() }, tx),
@@ -226,6 +270,11 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
     let r = if active { r.fill(i.selected) } else { r };
     // A chevron stands in the keys' column like the keys, at the same edge (on a phone, its end).
     let r = if e.kids && theme::frame::touch() { r.pr(4.0) } else { r };
+    // The modal drawer can open over the dock for keyboard navigation. It must not
+    // replace the dock's drop targets with its own.
+    if !docked && mail.left_sidebar_on() {
+        return r;
+    }
     let r = r.on_layout_tx(move |_s: &mut S, rect, tx: &mut Tx| {
         NAV_RECTS.with_borrow_mut(|m| m.insert(n, rect));
         tx.live_only();
@@ -253,13 +302,13 @@ enum Shown {
 
 /// The entries in sight, in order: what the drawer's arrows move over.
 pub fn visible(mail: &Mail) -> Vec<usize> {
-    shown(mail, &mail.switcher_entries()).into_iter().filter_map(|s| if let Shown::Entry(n, _) = s { Some(n) } else { None }).collect()
+    shown(mail, &mail.switcher_entries(), false).into_iter().filter_map(|s| if let Shown::Entry(n, _) = s { Some(n) } else { None }).collect()
 }
 
 /// Labels shown before the rest fold behind "More labels".
 const SHOWN: usize = 8;
 
-fn shown(mail: &Mail, entries: &[SwitchEntry]) -> Vec<Shown> {
+fn shown(mail: &Mail, entries: &[SwitchEntry], docked: bool) -> Vec<Shown> {
     let fold = mail.labels();
     let here = |e: &SwitchEntry| in_scope(mail, e);
     let mut out = Vec::new();
@@ -270,9 +319,12 @@ fn shown(mail: &Mail, entries: &[SwitchEntry]) -> Vec<Shown> {
             n += 1;
             continue;
         }
-        // One account's labels: entries[n..end].
+        // The drawer folds each account separately. The dock pools the accounts' labels
+        // in one section with a single More button.
         let mut end = n;
-        while end < entries.len() && entries[end].role == Some(crate::mail::dir::Role::Other) && entries[end].account == entries[n].account && (end == n || entries[end].group.is_none()) {
+        while end < entries.len() && entries[end].role == Some(crate::mail::dir::Role::Other)
+            && (docked || (entries[end].account == entries[n].account && (end == n || entries[end].group.is_none())))
+        {
             end += 1;
         }
         let run = &entries[n..end];
@@ -297,7 +349,7 @@ fn shown(mail: &Mail, entries: &[SwitchEntry]) -> Vec<Shown> {
         let tops: Vec<usize> = (0..run.len()).filter(|&j| parent_of(j).is_none()).collect();
         let folding = tops.len() > SHOWN + 1;
         let keep: std::collections::HashSet<usize> = if folding && !fold.all {
-            let mut by: Vec<usize> = tops.iter().copied().filter(|&j| used[j]).collect();
+            let mut by: Vec<usize> = tops.iter().copied().filter(|&j| docked || used[j]).collect();
             by.sort_by_key(|&j| (rank[j], j));
             by.into_iter().take(SHOWN).collect()
         } else {
@@ -333,7 +385,7 @@ fn shown(mail: &Mail, entries: &[SwitchEntry]) -> Vec<Shown> {
             }
         }
         if folding {
-            out.push(Shown::More { hidden, all: fold.all, folders: entries[n].glyph == Glyph::Folder });
+            out.push(Shown::More { hidden, all: fold.all, folders: run.iter().all(|e| e.glyph == Glyph::Folder) });
         }
         n = end;
     }
@@ -367,10 +419,13 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
     let mut body = col().key("nav-body").w_full().px(theme::frame::inset()).pb(16.0);
     let entries = mail.switcher_entries();
     let places = mail.go_places();
-    let seen = shown(mail, &entries);
+    let seen = shown(mail, &entries, false);
     // Rows folded away or gone since aren't targets.
     let seen_now: std::collections::HashSet<usize> = seen.iter().filter_map(|s| if let Shown::Entry(n, _) = s { Some(*n) } else { None }).collect();
-    NAV_RECTS.with_borrow_mut(|m| m.retain(|n, _| seen_now.contains(n)));
+    if !mail.left_sidebar_on() {
+        DOCK_CLIP.set(None);
+        NAV_RECTS.with_borrow_mut(|m| m.retain(|n, _| seen_now.contains(n)));
+    }
     let mut mores = 0;
     for show in seen {
         let (n, open) = match show {
@@ -388,7 +443,21 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
             body = body.child(el().h(14.0));
         }
         let chord = places.iter().find(|(_, p)| p.scope == e.scope).map(|(c, _)| crate::mail::commands::place_chord(*c));
-        body = body.child(entry_row::<S>(k, mail, n, e, open, chord));
+        body = body.child(entry_row::<S>(k, mail, n, e, open, chord, false));
+        if e.scope == MailScope::Inboxes {
+            for (key, glyph, title, active, chord) in [
+                ("nav-agenda", &icons::CALENDAR, "Agenda", mail.in_agenda(), 'c'),
+                ("nav-files", &glyphs::FILE, "Files", mail.browse_place().is_some() && !mail.in_agenda(), 'f'),
+            ] {
+                let hint = (!theme::frame::touch()).then(|| row().w(KEYS_W).center_y().child(keycap::words(k, crate::mail::commands::place_chord(chord))));
+                body = body.child(nav_row(k, key.into(), icon(glyph, 16.0).color(i.muted), title, active, hint)
+                    .on_press_tx(move |s: &mut S, tx| s.send(Event::Go(chord), tx)));
+            }
+        }
+        if e.scope == MailScope::Inboxes && mail.directory().accounts.len() > 1 {
+            body = body.child(nav_row(k, "nav-new-space".into(), icon(&icons::PLUS, 14.0).color(i.muted), "New space…", false, None)
+                .on_press_tx(|s: &mut S, tx| s.send(Event::Space(crate::mail::spaces::Act::New), tx)));
+        }
     }
     let scroll = col()
         .key("nav-scroll")
@@ -439,7 +508,7 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
 /// keeps the pointer).
 pub fn mount<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, top: f32, update: bool, layer: &mut Vec<El>) {
     let dragging = mail.row_drag().is_some();
-    if !dragging && !matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. }) {
+    if !(matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. }) || (dragging && !mail.left_sidebar_on())) {
         return;
     }
     shown_this_frame();
@@ -571,7 +640,7 @@ pub const DISK_FULL: &str = "The disk is full. Mail already here still reads; fr
 fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, width: f32) -> El {
     let i = theme::ink(k.dark);
     let dir = mail.directory();
-    let settings_keys = keys::label(&Hotkey::primary(Key::Char(',')));
+    let settings_keys = crate::keybindings::hint("settings");
     let mut foot = row().key("nav-foot").w_full().px(theme::frame::inset()).pt(8.0).pb(12.0).gap(4.0).center_y();
     // While the mail is the demo's, what it is and adding one's own sit at the foot, in sight.
     let demo = (dir.ready && dir.demo()).then(|| {
@@ -602,7 +671,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
     });
     // No account yet: the foot is Settings alone (the one action is in the pane).
     if dir.none() {
-        let settings = nav_row(k, "nav-settings".into(), icon(&icons::SLIDERS, 16.0).color(i.muted), "Settings", false, Some(keycap::words_for(k, &Hotkey::primary(Key::Char(',')))))
+        let settings = nav_row(k, "nav-settings".into(), icon(&icons::SLIDERS, 16.0).color(i.muted), "Settings", false, crate::keybindings::primary("settings").map(|key| keycap::words_for(k, &key)))
             .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx));
         return col().key("nav-foot-all").w_full().child(foot.child(settings));
     }
@@ -805,7 +874,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             }
         }
         _ => {
-            let settings = nav_row(k, "nav-settings".into(), icon(&icons::SLIDERS, 16.0).color(i.muted), "Settings", false, Some(keycap::words_for(k, &Hotkey::primary(Key::Char(',')))))
+            let settings = nav_row(k, "nav-settings".into(), icon(&icons::SLIDERS, 16.0).color(i.muted), "Settings", false, crate::keybindings::primary("settings").map(|key| keycap::words_for(k, &key)))
                 .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx));
             // Another account, from the sidebar as from Settings (not for the demo, which has
             // its own Add account above).
@@ -908,4 +977,358 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
         Some(d) => col().key("nav-foot-all").w_full().child(d).child(foot),
         None => col().key("nav-foot-all").w_full().child(foot),
     }
+}
+
+/// The dock occupies its own strip of canvas, one gutter from the tray.
+pub const DOCKED_WIDTH: f32 = 236.0;
+const DOCKED_FROM: f32 = 880.0;
+const DOCKED_ROW: f32 = 28.0;
+const DOCKED_NEST: f32 = 14.0;
+
+/// Whether the window is wide enough to dock the left sidebar without squeezing the mail tray.
+pub fn fits(width: f32) -> bool {
+    width >= DOCKED_FROM
+}
+
+/// The key stays in place when it moves between the band and the sidebar.
+pub fn show_button(s: &App, k: &Kit) -> Option<El> {
+    (!s.mail.left_sidebar_on() && fits(s.window_width.get()) && !theme::frame::touch() && !s.mail.directory().none()).then(|| toggle_button(k, false))
+}
+
+fn toggle_button(k: &Kit, open: bool) -> El {
+    let words = if open { crate::words::HIDE_SIDEBAR } else { crate::words::SHOW_SIDEBAR };
+    let sc = crate::keybindings::primary("sidebar").as_ref().map(keys::label);
+    crate::shell::places::glyph_button(k, "sidebar-toggle", &icons::SIDEBAR_LEFT, words, sc, open, Event::ToggleLeftSidebar).focus_selected(open)
+}
+
+/// A destination leaves the reader and search. Filters instead combine in the current
+/// search, or start a fresh search in the underlying mailbox from a saved split.
+fn navigate<S: Host>(s: &mut S, event: Event, tx: &mut Tx) {
+    if *s.mail().reply() != crate::mail::Reply::Closed {
+        s.send(Event::Back, tx);
+    }
+    if crate::shell::zen::reading(s.mail()) || s.mail().sender_overlay() {
+        s.send(Event::Back, tx);
+    }
+    if s.mail().finder().is_some() && (!matches!(event, Event::Filter(_)) || s.mail().split_shown().is_some()) {
+        s.send(Event::FindClose, tx);
+    }
+    if let Event::SetScope(scope) = &event
+        && *scope == s.mail().route().scope && s.mail().browse_place().is_none() && s.mail().route().stack.is_none()
+    {
+        tx.scroll_to_instant(crate::parts::list::KEY, 0.0, 0.0);
+    } else {
+        s.send(event, tx);
+    }
+}
+
+/// Section heading inside the docked left sidebar: quiet sentence-case label.
+fn docked_heading(k: &Kit, key: &str, title: &str) -> El {
+    let i = theme::ink(k.dark);
+    row()
+        .key(key.to_owned())
+        .role("heading")
+        .label(title.to_owned())
+        .w_full()
+        .h(24.0)
+        .pl(10.0)
+        .pr(8.0)
+        .items_end()
+        .pb(4.0)
+        .child(text(title.to_owned()).font(weight(ty::META, 520.0)).color(i.faint).truncate())
+}
+
+/// One clickable destination row inside the docked left sidebar (Tier 0 canvas).
+fn docked_row(k: &Kit, key: String, lead: El, label: &str, active: bool, trailing: Option<El>) -> El {
+    let i = theme::ink(k.dark);
+    let mut r = row()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .focus_ring(2.0, 0.0, i.accent)
+        .w_full()
+        .h(DOCKED_ROW)
+        .pl(10.0)
+        .pr(8.0)
+        .gap(9.0)
+        .center_y()
+        .radius(theme::craft::KEY)
+        .hover_group()
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(row().key("lead").size(16.0, 16.0).center().child(lead).a11y_hidden())
+        .child(
+            text(label.to_owned())
+                .key("label")
+                .font(if active { weight(ty::UI, 600.0) } else { ty::UI })
+                .color(if active { i.text } else { i.muted })
+                .group_color(i.text)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .a11y_hidden(),
+        )
+        .children(trailing);
+    if active {
+        r = theme::craft::lift(r, k.dark, i.selected).checked(true);
+    }
+    r
+}
+
+fn docked_count(k: &Kit, n: usize, strong: bool, active: bool) -> El {
+    let i = theme::ink(k.dark);
+    let color = if active || strong { i.muted } else { i.faint };
+    let font = if strong { weight(ty::META, 560.0) } else { ty::META };
+    text(crate::mail::dir::grouped(n)).key("count").font(font).color(color).a11y_hidden()
+}
+
+/// Compact docked footer: surfaces lasting status (disk full, sync trouble, update ready) plus
+/// Settings and Add account (for demo/multi-account).
+fn docked_foot(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, update: bool) -> El {
+    let i = theme::ink(k.dark);
+    let dir = mail.directory();
+    let mut c = col().key("left-foot").w_full().px(6.0).pt(6.0).pb(2.0).gap(2.0);
+
+    if dir.disk_full {
+        c = c.child(
+            row()
+                .key("left-disk-full")
+                .role("status")
+                .w_full()
+                .px(10.0)
+                .py(4.0)
+                .child(text(DISK_FULL).font(ty::META).color(i.muted).wrap().w_full()),
+        );
+    }
+    if update {
+        c = c.child(crate::parts::bar::update_line::<App>(k, "left-update", 10.0, 9.0));
+    }
+
+    // Account problems also have their actions in the folders drawer.
+    if !dir.demo() {
+        for a in &dir.accounts {
+            let reach = dir.reach(&a.info.id);
+            if reach == crate::mail::dir::Reach::Ok {
+                continue;
+            }
+            let problem = reach == crate::mail::dir::Reach::SignIn;
+            let words = a
+                .trouble
+                .as_ref()
+                .map(|t| crate::words::trouble(t, mail.clock(), crate::words::server_of(a)))
+                .unwrap_or_else(|| crate::parts::accounts::state_words(mail, a, accounts).0);
+            c = c.child(
+                row()
+                    .key(format!("left-trouble-{}", a.info.id))
+                    .role("button")
+                    .label(format!("{} · {words}", a.info.name))
+                    .focusable(true)
+                    .focus_ring(2.0, 0.0, i.accent)
+                    .w_full()
+                    .px(10.0)
+                    .py(4.0)
+                    .radius(theme::craft::KEY)
+                    .hover(i.hover)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(
+                        text(format!("{} · {words}", a.info.name))
+                            .font(ty::META)
+                            .color(if problem { k.c.danger.fg } else { i.muted })
+                            .truncate()
+                            .w_full(),
+                    )
+                    .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::OpenSettings, tx)),
+            );
+        }
+    }
+
+    if dir.ready && dir.demo() {
+        c = c.child(
+            docked_row(k, "left-add-account".into(), icon(&icons::PLUS, 14.0).color(i.muted), "Add account", false, None)
+                .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::AddAccount, tx)),
+        );
+    }
+    let settings_open = *mail.overlay() == crate::mail::Overlay::Settings;
+    let sc = crate::keybindings::primary("settings").filter(|_| !theme::frame::touch()).map(|key| keycap::words_for(k, &key));
+    c = c.child(
+        docked_row(k, "left-settings".into(), icon(&icons::SLIDERS, 14.0).color(if settings_open { i.text } else { i.muted }), "Settings", settings_open, sc)
+            .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::OpenSettings, tx)),
+    );
+    c
+}
+
+/// The optional collapsible left sidebar (Tier 0 canvas, beside the Tier 1 mail tray):
+/// mailboxes, splits, filters, accounts (when multiple), labels/folders, and quiet footer.
+pub fn docked(s: &App, k: &Kit, chrome: crate::shell::Chrome, update: bool) -> El {
+    let mail = &s.mail;
+    let i = theme::ink(k.dark);
+    shown_this_frame();
+
+    // Header: same height and horizontal origin as the band so `sidebar-toggle` stays put.
+    let (h, top) = crate::shell::zen::head(chrome.height);
+    let lead = if top < 20.0 { crate::shell::zen::lights_lead(chrome) } else { 0.0 };
+    let x = 14.0_f32.max(lead);
+    let compose = can_compose(mail).then(|| {
+        crate::shell::places::glyph_button(
+            k,
+            "sidebar-compose",
+            &icons::COMPOSE,
+            "New message",
+            Some("C".into()),
+            mail.composing_new(),
+            Event::Compose(crate::compose::Mode::New),
+        )
+    });
+    let header = row()
+        .key("left-sidebar-head")
+        .w_full()
+        .h(h)
+        .pt(top)
+        .pl(x)
+        .pr(6.0)
+        .center_y()
+        .window_drag()
+        .child(toggle_button(k, true))
+        .child(el().grow(1.0).min_w(0.0).a11y_hidden())
+        .children(compose);
+
+    let entries = mail.docked_entries();
+    let dir = mail.directory();
+    let many = dir.accounts.len() > 1;
+    let mut seen = std::collections::HashSet::new();
+    let section = |key: &str| col().key(key.to_owned()).w_full().gap(1.0);
+    let mut mailboxes = section("left-mailboxes");
+    let mut accounts = section("left-accounts");
+    let mut labels = section("left-labels");
+    let mut has_labels = false;
+    let mut folders = true;
+    for item in shown(mail, &entries, true) {
+        match item {
+            Shown::Entry(n, open) => {
+                let e = &entries[n];
+                seen.insert(n);
+                let r = entry_row::<App>(k, mail, n, e, open, None, true);
+                if e.role == Some(crate::mail::dir::Role::Other) {
+                    has_labels = true;
+                    folders &= e.glyph == Glyph::Folder;
+                    labels = labels.child(r);
+                } else if e.glyph == Glyph::Account || e.depth > 0 {
+                    accounts = accounts.child(r);
+                } else {
+                    mailboxes = mailboxes.child(r);
+                }
+            }
+            Shown::More { hidden, all, folders } => {
+                let words = crate::words::more_mailboxes(folders, hidden, all);
+                labels = labels.child(docked_row(k, "left-labels-more".into(), el(), &words, false, None)
+                    .expanded(all)
+                    .on_press_tx(|s: &mut App, tx| s.send(Event::ToggleAllLabels, tx)));
+            }
+        }
+    }
+    NAV_RECTS.with_borrow_mut(|m| m.retain(|n, _| seen.contains(n)));
+
+    if dir.ready {
+        let agenda = mail.in_agenda();
+        let lead = icon(&icons::CALENDAR, 14.0).color(if agenda { i.text } else { i.muted });
+        mailboxes = mailboxes.child(docked_row(k, "left-agenda".into(), lead, "Agenda", agenda, None)
+            .on_press_tx(|s: &mut App, tx| navigate(s, Event::Files(crate::mail::browse::Act::Agenda), tx)));
+        let active = mail.browse_place().is_some() && !agenda;
+        let lead = icon(&glyphs::FILE, 14.0).color(if active { i.text } else { i.muted });
+        mailboxes = mailboxes.child(docked_row(k, "left-files".into(), lead, "Files", active, None)
+            .on_press_tx(|s: &mut App, tx| navigate(s, Event::Files(crate::mail::browse::Act::All), tx)));
+    }
+    let mut body = col().key("left-sidebar-body").w_full().px(6.0).pt(2.0).pb(12.0).gap(1.0).child(mailboxes);
+    // Outside the inbox, the same rows take the person back to their splits. Pinned
+    // labels already have their own rows below. Bundles replace the inbox's splits.
+    if dir.ready && !mail.bundles() {
+        use crate::mail::strip::Tabbed;
+        let tabs = if mail.splits_here() {
+            mail.live_tabs()
+        } else {
+            let mut tabs: Vec<_> = inbox_core::PresetId::Splits.spec().sections.iter().map(|sec| Tabbed {
+                key: format!("split-{}", sec.id), name: sec.name.to_owned(), event: Event::SetTab(sec.id), active: false, unread: 0,
+            }).collect();
+            tabs.extend(mail.own_splits().iter().map(|saved| Tabbed {
+                key: format!("own-{}", saved.id), name: saved.name.clone(), event: Event::Split(crate::mail::splits::Act::Open(saved.id.clone())), active: false, unread: 0,
+            }));
+            tabs
+        };
+        let mut splits = section("left-splits");
+        let mut any = false;
+        for t in tabs.into_iter().filter(|t| !t.key.starts_with("pin-")) {
+            any = true;
+            let active = t.active && (mail.finder().is_none() || mail.split_shown().is_some()) && !mail.browsing();
+            let symbol = match t.key.as_str() {
+                "split-important" => &icons::TRAY,
+                "split-feed" => &icons::DRAFT,
+                "split-other" => &icons::ARCHIVE,
+                _ => &icons::TAG,
+            };
+            let lead = icon(symbol, 14.0).color(if active { i.text } else { i.faint });
+            let count = (t.unread > 0).then(|| docked_count(k, t.unread, true, active));
+            let r = docked_row(k, format!("left-{}", t.key), lead, &t.name, active, count)
+                .on_press_tx(move |s: &mut App, tx| navigate(s, t.event.clone(), tx));
+            splits = splits.child(r);
+        }
+        if any {
+            body = body.child(el().h(6.0)).child(docked_heading(k, "left-splits-head", "Splits")).child(splits);
+        }
+    }
+    if dir.ready {
+        let query = mail.finder().filter(|f| f.split.is_none()).map_or("", |f| f.query.as_str());
+        let mut filters = section("left-filters");
+        for (key, name, symbol, term) in [
+            ("left-filter-unread", "Unread", &icons::ENVELOPE, crate::mail::find::UNREAD),
+            ("left-filter-direct", "Just me", &icons::PERSON, crate::mail::find::DIRECT),
+            ("left-filter-attachment", "Has attachment", &icons::PAPERCLIP, "has:attachment"),
+        ] {
+            let active = crate::mail::find::has(query, term);
+            let lead = icon(symbol, 14.0).color(if active { i.text } else { i.muted });
+            filters = filters.child(docked_row(k, key.into(), lead, name, active, None)
+                .on_press_tx(move |s: &mut App, tx| navigate(s, Event::Filter(term), tx)));
+        }
+        body = body.child(el().h(6.0)).child(docked_heading(k, "left-filters-head", "Filters")).child(filters);
+    }
+    if many {
+        accounts = accounts.child(docked_row(k, "left-new-space".into(), icon(&icons::PLUS, 14.0).color(i.muted), "New space…", false, None)
+            .on_press_tx(|s: &mut App, tx| s.send(Event::Space(crate::mail::spaces::Act::New), tx)));
+        body = body.child(el().h(6.0)).child(docked_heading(k, "left-accounts-head", "Accounts")).child(accounts);
+    }
+    if has_labels {
+        let account = mail.docked_account().filter(|_| many).and_then(|id| dir.account(id)).map(|a| a.info.name.as_str());
+        let title = crate::words::mailboxes_group(folders, account);
+        body = body.child(el().h(6.0)).child(docked_heading(k, "left-labels-head", &title)).child(labels);
+    }
+
+    let scroll = col()
+        .key("left-sidebar-scroll")
+        .role("navigation")
+        .label("Mailboxes and filters")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .scroll_edge_fade(12.0)
+        .scroll_margin(16.0)
+        .on_layout_tx(|_: &mut App, rect, tx| {
+            DOCK_CLIP.set(Some(rect));
+            tx.live_only();
+        })
+        .child(body);
+
+    col()
+        .key("left-sidebar")
+        .w(DOCKED_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .transition(rune::Transition::none())
+        .instant_changes()
+        .child(header)
+        .child(k.scroll_bar(scroll))
+        .child(docked_foot(k, mail, &s.accounts, update))
 }

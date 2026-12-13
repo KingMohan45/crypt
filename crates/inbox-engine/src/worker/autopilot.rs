@@ -11,6 +11,15 @@ use serde_json::{Value, json};
 pub(super) const LABEL_FOR_RULE: u64 = (1 << 62) + 12;
 const ARRIVAL_BATCH: usize = 200;
 
+fn move_destination<'a>(catalog: &'a Catalog, account: &str, path: &str, folders: Option<&WriteRights>) -> Option<&'a BoxInfo> {
+    let b = rules::move_target(catalog.boxes.iter().filter(|b| b.account == account), path)?;
+    if folders.is_some_and(|r| r.trash.as_ref() == Some(&b.id)
+        || matches!(inbox_store::roles::suggest(&b.name), Some("trash" | "junk"))) {
+        return None;
+    }
+    Some(b)
+}
+
 fn undoable(run: &RunRow, now: i64) -> bool {
     !run.undone && now.saturating_sub(run.at_ms) < 86_400_000
 }
@@ -19,7 +28,26 @@ impl Worker {
     pub(super) fn autopilot_command(&mut self, id: u64, c: Command) -> Result<()> {
         let answer = match c {
             Command::Rules => Answer::Autopilot(self.autopilot()?),
+            Command::ImportRules { account, rules } => {
+                if rules.is_empty() || rules.len() > rules::IMPORT_LIMIT
+                    || (!self.store.synthetic_key(&account)? && self.account_id(&account)? != account)
+                    || rules.iter().any(|r| r.account.as_deref() != Some(&account)
+                        || r.on || !r.message_only || r.revision != 1 || !r.said.is_empty()
+                        || r.id.is_empty() || matches!(r.id.as_str(), rules::COLD_SALES_TEMPLATE_ID | rules::EXPIRED_OFFERS_ID)
+                        || r.then.contains(&Action::TrashExpired)
+                        || rules::problem(r, |_| false).is_some())
+                {
+                    return Err(Fault::Invalid);
+                }
+                self.store.import_rules(&account, &rules, &self.mesh.me, submission::now())?;
+                Answer::Autopilot(self.autopilot()?)
+            }
             Command::PutRule(mut rule) => {
+                if (rule.id == rules::EXPIRED_OFFERS_ID || rule.then.contains(&Action::TrashExpired))
+                    && !rule.expires_offers()
+                {
+                    return Err(Fault::Invalid);
+                }
                 if rule.on
                     && (rules::problem(&rule, |w| LocalClock::now().parse_when(w).is_some())
                         .is_some()
@@ -68,6 +96,9 @@ impl Worker {
                     .into_iter()
                     .find(|r| r.id == id)
                     .ok_or(Fault::Invalid)?;
+                if rules::problem(&rule, |w| LocalClock::now().parse_when(w).is_some()).is_some() {
+                    return Err(Fault::Invalid);
+                }
                 let (mails, _) = self.rule_matches(&rule)?;
                 let catalog = self.store.catalog()?;
                 let mut firing = 0;
@@ -110,8 +141,8 @@ impl Worker {
                         if first.is_none() {
                             first = Some(f);
                         }
-                    } else {
-                        self.store.rule_row_undone(row.seq)?;
+                    } else if self.store.finish_rule_undo(&row, now)? {
+                        self.changed(vec![row.key.account.clone()], vec![row.key], true, true, true, false)?;
                     }
                 }
                 if let Some(f) = first {
@@ -194,22 +225,104 @@ impl Worker {
     }
 
     fn rule_matches(&self, rule: &Rule) -> Result<(Vec<RuleMail>, usize)> {
+        // is:expired is the review surface. Never preview or apply a
+        // blanket "all promotions" match for this delayed template.
+        if rule.id == rules::EXPIRED_OFFERS_ID || rule.then.contains(&Action::TrashExpired) {
+            return Err(Fault::Invalid);
+        }
         let text = rule.when.iter().any(|c| matches!(c, Condition::Words(_) | Condition::Outreach));
-        let mut mails =
-            self.store
-                .rule_candidates(rule.account.as_deref(), rules::DRY_RUN_SCAN, text)?;
+        let mails = self.store.rule_candidates(rule.account.as_deref(), rules::DRY_RUN_SCAN, text)?;
         let scanned = mails.len();
-        mails.retain(|m| rules::matches(&rule.when, &m.facts));
-        Ok((mails, scanned))
+        let mut matches = Vec::new();
+        for mail in mails {
+            if self.store.matches_rule(rule, &mail)? {
+                matches.push(mail);
+            }
+        }
+        Ok((matches, scanned))
     }
 
     pub(super) fn autopilot_turn(&mut self) {
         crate::log::ok_or_note("rule arrivals not read", self.run_arrivals());
+        crate::log::ok_or_note("pending rules not read", self.resume_body_rules(None));
+    }
+
+    /// A late body arrives through the ordinary reader/download path. There
+    /// is no new network request and no replay of rules added after delivery.
+    pub(super) fn body_rules_ready(&mut self, account: &str, entry: &str) {
+        crate::log::ok_or_note("body rule delayed", self.resume_body_rules(Some((account, entry))));
+    }
+
+    fn resume_body_rules(&mut self, target: Option<(&str, &str)>) -> Result<()> {
+        let pending = self.store.ready_rule_bodies(target, submission::now())?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let rules = self.store.rules()?;
+        let catalog = self.store.catalog()?;
+        let mut firings = BTreeMap::new();
+        for (seq, id) in pending {
+            if let Some(rule) = rules.iter().find(|r| r.id == id && r.on)
+                && let Some(mail) = self.store.rule_arrival(seq)?
+                && self.fetches(&mail.account)
+                && rule.account.as_ref().is_none_or(|a| *a == mail.account)
+                && !self.store.rule_ran_on(&id, &mail.account, &mail.entry)?
+                && self.store.matches_rule(rule, &mail)?
+            {
+                let ids = self.store.scoped_targets(INBOXES, &mail.account, &mail.conversation)?;
+                if ids.contains(&mail.entry) {
+                    self.act_rule(rule, &mail, &ids, &catalog, "body", firings.entry(id.clone()).or_insert(0))?;
+                }
+            }
+            self.store.finish_rule_body(seq, &id)?;
+        }
+        Ok(())
+    }
+
+    /// Wait for an account's successful sync before considering deadlines:
+    /// a read, reply or move made elsewhere must win over a stale inbox.
+    pub(super) fn expire_offers(&mut self, a: &str) -> Result<()> {
+        if self.path == NetworkPath::Offline || !self.fetches(a) || self.mesh_starting() || !self.accounts.contains_key(a) {
+            return Ok(());
+        }
+        let clock = LocalClock::now();
+        let due = self.store.due_offers(a, clock)?;
+        if due.is_empty() || !self.store.rules()?.iter().any(|r| r.on && r.expires_offers()) {
+            return Ok(());
+        }
+        if self.require_mail_writes(a).is_err() || self.store.write_rights(a)?.trash.is_none() {
+            return Ok(());
+        }
+        let owners = self.store.own_addresses(a)?;
+        let mut firing = 0;
+        let mut keys = vec![];
+        for entry in due {
+            if let Some(run) = self.store.due_offer(a, &entry, clock, firing)?
+                && self.opened.as_ref() != Some(&run.key)
+                && crate::read::newest_impostor(&self.store, a, &run.key.id, &owners)?.is_none()
+            {
+                let key = run.key.clone();
+                if let Some(seq) = self.store.trash_expired_offer(run, submission::now())? {
+                    if firing == 0 {
+                        firing = seq;
+                    }
+                    keys.push(key);
+                    continue;
+                }
+            }
+            self.store.forget_offer(a, &entry)?;
+        }
+        if !keys.is_empty() {
+            self.changed(vec![a.to_owned()], keys, true, true, true, false)?;
+            self.schedule_mail(a)?;
+        }
+        Ok(())
     }
 
     fn run_arrivals(&mut self) -> Result<()> {
         let mut rules = self.store.rules()?;
         rules.retain(|r| r.on);
+        let clock = LocalClock::now();
         if rules.is_empty() {
             let (_, last) = self.store.rule_arrivals(1)?;
             self.store.rules_seen(last)?;
@@ -234,11 +347,15 @@ impl Worker {
                     .store
                     .scoped_targets(INBOXES, &mail.account, &mail.conversation)?;
                 for rule in &rules {
+                    if rule.expires_offers() {
+                        self.store.schedule_offer(mail, rule.changed_ms, clock)?;
+                        continue;
+                    }
                     if rule.account.as_ref().is_none_or(|a| *a == mail.account)
-                        && rules::matches(&rule.when, &mail.facts)
                         && !self
                             .store
                             .rule_ran_on(&rule.id, &mail.account, &mail.entry)?
+                        && self.store.matches_rule(rule, mail)?
                     {
                         let mut firing = firings.get(&rule.id).copied().unwrap_or(0);
                         let acted = crate::log::ok_or_note(
@@ -269,13 +386,24 @@ impl Worker {
     ) -> Result<()> {
         let a = &mail.account;
         let provider = self.accounts.contains_key(a);
-        if provider && let Err(f) = self.require_mail_writes(a) {
+        let provider_writes = provider && rule.then.iter().any(|a| !matches!(a, Action::Quiet | Action::Important));
+        if provider_writes && let Err(f) = self.require_mail_writes(a) {
             crate::log::note("rule can't change mail", f);
             return Ok(());
         }
         if ids.is_empty() {
             return Ok(());
         }
+        // Thunderbird filters target the arriving message, never its siblings.
+        // If this message has left the inbox there is no eligible target.
+        let ids = if rule.message_only {
+            if !ids.contains(&mail.entry) || rule.then.iter().any(|a| matches!(a, Action::Quiet | Action::Important | Action::Remind(_))) {
+                return Ok(());
+            }
+            std::slice::from_ref(&mail.entry)
+        } else {
+            ids
+        };
         let key = Key::new(a, &mail.conversation);
         let mut run = NewRun {
             rule: rule.id.clone(),
@@ -294,7 +422,7 @@ impl Worker {
             ops: vec![],
             firing: *firing,
         };
-        let folders = if provider
+        let folders = if provider_writes
             && !catalog
                 .accounts
                 .iter()
@@ -304,19 +432,40 @@ impl Worker {
         } else {
             None
         };
+        // A folder may have disappeared since review. Do not execute the
+        // remaining actions of an incomplete filter (e.g. mark read).
+        for action in &rule.then {
+            if let Action::Move(path) = action
+                && (!provider || move_destination(catalog, a, path, folders.as_ref()).is_none())
+            {
+                crate::log::note("rule skipped", "destination unavailable");
+                return Ok(());
+            }
+        }
         let local = if provider {
             vec![]
         } else {
             ids.iter().map(|id| (a.clone(), id.clone())).collect()
         };
         let mut moved = false;
+        let mut filing = None;
         for action in &rule.then {
-            let result = if matches!(action, Action::Quiet) {
-                self.store
-                    .set_filing_override(&run.key.account, &run.key.id, Some("Promotions"), submission::now())
-                    .map(|prev| Some(RunOp::Filing { prev }))
-                    .map_err(Fault::from)
-            } else if provider {
+            // Publish the split together with its history after the other
+            // actions. A local-only rule never enqueues a provider write.
+            if matches!(action, Action::Important | Action::Quiet) {
+                if filing.is_none() {
+                    filing = Some(if *action == Action::Important {
+                        "People"
+                    } else if rule.when.contains(&Condition::Outreach) {
+                        "Sales"
+                    } else {
+                        "Promotions"
+                    });
+                    run.did.push(action.clone());
+                }
+                continue;
+            }
+            let result = if provider {
                 if moved && matches!(action, Action::Done) {
                     continue;
                 }
@@ -326,7 +475,7 @@ impl Worker {
                     Action::Done => Edit::Archive,
                     Action::Star => Edit::Star(true),
                     Action::Read => Edit::Read(true),
-                    Action::Label(_) | Action::Remind(_) | Action::Quiet => continue,
+                    Action::Move(_) | Action::Label(_) | Action::Remind(_) | Action::Important | Action::Quiet | Action::TrashExpired => continue,
                 };
                 self.store
                     .local_edit(&local, INBOXES, edit)
@@ -335,8 +484,8 @@ impl Worker {
             };
             match result {
                 Ok(Some(op)) => {
-                    moved |=
-                        folders.is_some() && matches!(action, Action::Label(_) | Action::Remind(_));
+                    moved |= matches!(action, Action::Move(_))
+                        || folders.is_some() && matches!(action, Action::Label(_) | Action::Remind(_));
                     run.did.push(action.clone());
                     run.ops.push(op);
                 }
@@ -345,11 +494,14 @@ impl Worker {
             }
         }
         if !run.did.is_empty() {
-            let seq = self.store.note_rule_run(&run)?;
+            let seq = match filing {
+                Some(bundle) => self.store.note_filing_run(run, bundle)?,
+                None => self.store.note_rule_run(&run)?,
+            };
             if *firing == 0 {
                 *firing = seq;
             }
-            if provider {
+            if provider_writes {
                 self.schedule_mail(a)?;
             }
             self.changed(vec![a.clone()], vec![key], true, true, true, false)?;
@@ -374,7 +526,6 @@ impl Worker {
                         || matches!(inbox_store::roles::suggest(&b.name), Some("trash" | "junk"))
                 })
         };
-        let mut until = None;
         let change = match action {
             Action::Done => {
                 if let Some(rights) = folders
@@ -387,6 +538,14 @@ impl Worker {
             }
             Action::Read => MailAction::Read(true),
             Action::Star => MailAction::Star(true),
+            Action::Move(name) => {
+                // Never fall back to a similarly named leaf in another folder.
+                // Gmail applies the label and removes Inbox in a single job.
+                let Some(b) = move_destination(catalog, &key.account, name, folders) else {
+                    return Ok(None);
+                };
+                MailAction::Move { collection: b.id.clone() }
+            }
             Action::Label(name) => {
                 let dest = boxes()
                     .find(|b| b.name == *name)
@@ -406,7 +565,7 @@ impl Worker {
                     }
                 }
             }
-            Action::Quiet => return Ok(None),
+            Action::Important | Action::Quiet | Action::TrashExpired => return Ok(None),
             Action::Remind(words) => {
                 // An earlier rule in this pass may have taken it out of the inbox already: a
                 // reminder would bring it back when undone, so it is not set.
@@ -424,28 +583,13 @@ impl Worker {
                 let Some(b) = boxes().find(|b| b.name == SNOOZE_LABEL && safe(b)) else {
                     return Ok(None);
                 };
-                until = Some((when, &b.id));
-                MailAction::Move {
-                    collection: b.id.clone(),
-                }
+                let op = self.store.queue_snooze(&key.account, &key.id, ids, &b.id, when, submission::now())?;
+                return Ok(op.map(|_| RunOp::Snooze));
             }
         };
         let op = self
             .store
             .queue_mail(&key.account, &key.id, ids, &change, submission::now())?;
-        if let Some((when, label)) = until {
-            // The writes of snooze_now; all actions share the inbox targets, one schedule and one notice.
-            if let Err(e) = self
-                .store
-                .snooze_add(&key.account, &key.id, when, label, submission::now())
-            {
-                if let Some(op) = op {
-                    self.store.cancel_queued_group(op)?;
-                }
-                return Err(e.into());
-            }
-            return Ok(Some(RunOp::Snooze));
-        }
         Ok(op.map(RunOp::Mail))
     }
 
@@ -479,18 +623,8 @@ impl Worker {
                 Ok(_) | Err(Fault::Stale) => {}
                 Err(f) => return Err(f),
             },
-            RunOp::Filing { prev } => {
-                self.store
-                    .set_filing_override(&key.account, &key.id, prev.as_deref(), now)?;
-                self.changed(
-                    vec![key.account.clone()],
-                    vec![key.clone()],
-                    true,
-                    true,
-                    true,
-                    false,
-                )?;
-            }
+            // Restored atomically with marking the history row undone.
+            RunOp::Filing { .. } => {}
         }
         Ok(())
     }

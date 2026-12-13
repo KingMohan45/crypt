@@ -140,6 +140,9 @@ pub struct Hub {
 /// on: a full queue drops the signal, and the app and the engine go on.
 #[derive(Default)]
 pub struct Tap {
+    /// Only a wake-up. Consumers recover the actual changes from their own
+    /// filtered, durable cursors, even when several broadcasts coalesce.
+    mail: watch::Sender<()>,
     wanted: AtomicBool,
     to: Mutex<Option<tm::Sender<inbox_engine::hooks::Signal>>>,
 }
@@ -222,6 +225,10 @@ impl Hub {
     /// crate's stands in.
     pub fn set_version(&self, version: String) {
         *self.version.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(version);
+    }
+
+    pub(crate) fn mail_changes(&self) -> watch::Receiver<()> {
+        self.tap.mail.subscribe()
     }
 
     /// What finished commands did to mail, from now on: the hook worker's end of the tap. A second
@@ -1200,6 +1207,10 @@ impl HubThread {
     }
 
     fn broadcast(&self, message: ServerMessage) {
+        if matches!(message, ServerMessage::Notice { .. } | ServerMessage::Outgoing { .. } | ServerMessage::RefreshRequired { .. }) {
+            // No receivers is normal when no agent is subscribed.
+            let _idle = self.tap.mail.send(());
+        }
         let Some(text) = json(&message) else { return };
         for state in self.clients.values() {
             state.out.broadcast(&text);

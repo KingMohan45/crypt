@@ -19,6 +19,7 @@ pub struct ArrivalRow {
     pub endpoint: Option<String>,
     pub subject: String,
     pub preview: String,
+    pub category: String,
     pub watched: bool,
 }
 impl Store {
@@ -48,21 +49,31 @@ impl Store {
     /// The downloader also prepares inbox messages that were already marked read on delivery.
     pub fn inbox_arrivals(&self, after: i64, limit: usize, unread_only: bool) -> Result<(Vec<ArrivalRow>, i64)> {
         let last = self.newest_arrival()?;
-        let has_watched: bool = self
+        let (has_watched, projected): (bool, bool) = self
             .db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='watched_conversation')")?
-            .query_row([], |r| r.get(0))?;
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='watched_conversation'),
+                                    EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='scope_slot')")?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        // Match the list even when this conversation is far down it. The downloader
+        // can ask before the projection has been enabled or refreshed.
+        let category = if projected {
+            "coalesce((SELECT kind FROM scope_slot WHERE (scope,a,id)=('@live',e.a,e.conversation)),c.category)"
+        } else {
+            "c.category"
+        };
         let watched_expr = if has_watched {
             "EXISTS(SELECT 1 FROM watched_conversation wc WHERE (wc.a,wc.conversation)=(e.a,e.conversation))"
         } else {
             "0"
         };
+        // Marking read locally takes effect before the provider acknowledges it.
+        let pending_read = crate::projection::write_latest_expr("e.a", "e.id", "'unread'");
         let rows = self
             .db
             .prepare(&format!(
-                "SELECT v.seq,v.a,v.entry,v.conversation,v.at_ms,e.date_ms,e.author,e.endpoint,c.title,e.preview,{watched_expr} FROM arrival v
+                "SELECT v.seq,v.a,v.entry,v.conversation,v.at_ms,e.date_ms,e.author,e.endpoint,c.title,e.preview,{watched_expr},{category} FROM arrival v
                  JOIN entries e ON (e.a,e.id)=(v.a,v.entry) JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
-                 WHERE v.seq>?1 AND (NOT ?3 OR e.unread)
+                 WHERE v.seq>?1 AND (NOT ?3 OR (e.unread AND coalesce({pending_read},1)))
                    AND (
                      {watched_expr}
                      OR (
@@ -88,6 +99,7 @@ impl Store {
                     subject: r.get(8)?,
                     preview: r.get(9)?,
                     watched: r.get(10)?,
+                    category: r.get(11)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;

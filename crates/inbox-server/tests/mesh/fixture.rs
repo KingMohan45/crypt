@@ -775,6 +775,7 @@ impl Server {
             to: vec![ME.into()],
             cc: vec![],
             bcc: vec![],
+            request_read_receipt: false,
             subject: subject.into(),
             body: "hello".into(),
         };

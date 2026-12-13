@@ -47,8 +47,9 @@ pub struct File {
 pub struct Preview {
     pub files: Vec<File>,
     pub at: usize,
-    /// The current file as loaded: (its index, what it shows as).
+    /// Keep the previous file and its title together until the next picture is ready.
     shown: RefCell<Option<(usize, Shows)>>,
+    loading: RefCell<Option<(usize, rune::Image)>>,
 }
 
 impl Preview {
@@ -63,20 +64,15 @@ impl Preview {
             })
             .collect();
         let at = at.min(files.len().saturating_sub(1));
-        Preview { files, at, shown: RefCell::new(None) }
+        Preview { files, at, shown: RefCell::new(None), loading: RefCell::new(None) }
     }
     /// The file shown.
     pub fn current(&self) -> Option<&File> {
         self.files.get(self.at)
     }
-    /// The picture shown and whether it has finished decoding, or None when the file shown
-    /// isn't one. A different image is a change too: a picture that lands asks for its frame
-    /// even when the one before it was already ready.
+    /// Wake the preview when its pending picture finishes, or another takes its place.
     pub fn pictures_ready(&self) -> Option<([u8; 32], bool)> {
-        match self.shown.borrow().as_ref() {
-            Some((_, Shows::Picture(img))) => Some((img.id(), img.is_ready())),
-            _ => None,
-        }
+        self.loading.borrow().as_ref().map(|(_, img)| (img.id(), img.is_ready()))
     }
     /// Steps by `by` files, as far as there are. Whether it moved.
     pub fn step(&mut self, by: i32) -> bool {
@@ -96,18 +92,25 @@ impl Preview {
         let at = keep.and_then(|n| next.files.iter().position(|f| f.name == n)).unwrap_or(next.at);
         *self = Preview { at, ..next };
     }
-    /// What the current file shows as, loading it the first time it's asked for: a picture
-    /// decodes off the main thread (`Image::is_ready` says when), text is read now.
-    pub fn shows(&self) -> Option<Shows> {
+    /// The file to paint. Rune applies orientation and size limits on its worker;
+    /// only its finished pixels can tell us the panel's actual size.
+    pub fn shows(&self) -> Option<(usize, Shows)> {
         let file = self.current()?;
-        if let Some((i, s)) = self.shown.borrow().as_ref()
-            && *i == self.at
-        {
-            return Some(s.clone());
+        let mut loading = self.loading.borrow_mut();
+        let mut shown = self.shown.borrow_mut();
+        if shown.as_ref().is_some_and(|(at, _)| *at == self.at) {
+            *loading = None;
+            return shown.clone();
         }
-        let s = load(file);
-        *self.shown.borrow_mut() = Some((self.at, s.clone()));
-        Some(s)
+        let next = match loading.take() {
+            Some((at, img)) if at == self.at => Shows::Picture(img),
+            _ => load(file),
+        };
+        match next {
+            Shows::Picture(img) if !img.is_ready() => *loading = Some((self.at, img)),
+            ready => *shown = Some((self.at, ready)),
+        }
+        shown.clone()
     }
 }
 

@@ -68,7 +68,34 @@ impl Store {
             self.db
                 .execute_batch("ALTER TABLE google_budget ADD COLUMN full_ms INTEGER")?;
         }
-        self.repair_gmail_snippets()
+        self.repair_gmail_snippets()?;
+        self.repair_enclosed_mail()
+    }
+    /// Older Gmail manifests used the empty container body as the file. Drop
+    /// only those empty cache entries. A message consisting solely of that
+    /// placeholder needs its usual on-demand manifest read to recover the text.
+    fn repair_enclosed_mail(&self) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        if tx.execute("INSERT OR IGNORE INTO google_replica_migration VALUES('enclosed-mail-v1')", [])? == 0 {
+            return Ok(());
+        }
+        if tx.table_exists(Some(c"main"), c"attachment_cache")? {
+            tx.execute_batch(
+                "DELETE FROM attachment_cache AS c WHERE bytes=0 AND part GLOB 'gpart:*'
+                   AND EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry,p.id)=(c.a,c.entry,c.part)
+                     AND p.mime='message/rfc822' AND p.size=0 AND p.filename='unnamed part');
+                 UPDATE parts AS p SET id='gmail-complex',filename=NULL,downloadable=1
+                 WHERE p.mime='message/rfc822' AND p.size=0 AND p.filename='unnamed part' AND p.id GLOB 'gpart:*'
+                   AND p.original IS NULL AND p.a IN (SELECT a FROM google_accounts)
+                   AND NOT EXISTS(SELECT 1 FROM parts s WHERE (s.a,s.entry)=(p.a,p.entry) AND s.id!=p.id)
+                   AND NOT EXISTS(SELECT 1 FROM attachment_cache c WHERE (c.a,c.entry,c.part)=(p.a,p.entry,p.id));
+                 INSERT OR IGNORE INTO part_size_estimate
+                 SELECT a,entry,id FROM parts WHERE mime='message/rfc822' AND size=0 AND filename='unnamed part'
+                   AND id GLOB 'gpart:*' AND a IN (SELECT a FROM google_accounts);"
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
     fn repair_gmail_snippets(&self) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
@@ -436,6 +463,9 @@ impl Store {
                 ],
             )?;
             super::body::descriptor(&tx, a, entry, &p.part)?;
+            if p.part.size_estimated {
+                tx.execute("INSERT OR IGNORE INTO part_size_estimate VALUES(?1,?2,?3)", params![a, entry, p.part.key])?;
+            }
         }
         if tx.table_exists(Some(c"main"), c"search_dirty")? {
             tx.execute(

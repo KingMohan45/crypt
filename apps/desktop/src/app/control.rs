@@ -11,8 +11,8 @@ use super::*;
 use crate::host::Host;
 
 /// The choices the service keeps, by name. One the person never set is absent.
-const KEYS: [&str; 26] = [
-    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "auto_archive_signin_codes", "keybindings_preset", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion", "view_layout", "split_width",
+const KEYS: [&str; 28] = [
+    "appearance", "theme", "accent", "text_size", "density", "bundles", "sidebar", "group_feed", "done_after_copy", "auto_archive_signin_codes", "keybindings_preset", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion", "view_layout", "split_width",
 ];
 /// The built-in inbox tabs a choice can name (a split's tab isn't one of them).
 const TABS: [&str; 3] = ["important", "feed", "other"];
@@ -29,6 +29,7 @@ struct Known {
     values: BTreeMap<String, Value>,
     settings: u64,
     bundles: bool,
+    group_feed: bool,
     nav_hidden: bool,
     done_after_copy: bool,
     badge: crate::native::Badge,
@@ -51,6 +52,8 @@ impl Known {
         values.insert("text_size".to_owned(), json(settings.text_size));
         values.insert("density".to_owned(), json(s.mail.view().density));
         values.insert("bundles".to_owned(), json(s.mail.bundles()));
+        values.insert("sidebar".to_owned(), json(s.mail.left_sidebar()));
+        values.insert("group_feed".to_owned(), json(s.mail.group_feed()));
         values.insert("done_after_copy".to_owned(), json(crate::mail::smart::done_after_copy()));
         values.insert("auto_archive_signin_codes".to_owned(), json(settings.auto_archive_signin_codes));
         values.insert("keybindings_preset".to_owned(), json(crate::keybindings::preset()));
@@ -75,6 +78,7 @@ impl Known {
             values,
             settings: s.mail.revisions().settings,
             bundles: s.mail.bundles(),
+            group_feed: s.mail.group_feed(),
             nav_hidden: s.mail.nav_hidden(),
             done_after_copy: crate::mail::smart::done_after_copy(),
             badge: s.native.prefs.badge_choice(),
@@ -99,6 +103,7 @@ fn tab(s: &App) -> Option<&'static str> {
 fn differs(s: &App, known: &Known) -> bool {
     s.mail.revisions().settings != known.settings
         || s.mail.bundles() != known.bundles
+        || s.mail.group_feed() != known.group_feed
         || s.mail.nav_hidden() != known.nav_hidden
         || crate::mail::smart::done_after_copy() != known.done_after_copy
         || s.native.prefs.badge_choice() != known.badge
@@ -234,6 +239,20 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         s.send(Event::SetBundles(v), tx);
         changed = true;
     }
+    if !holds("sidebar")
+        && let Some(v) = values.get("sidebar").and_then(Value::as_bool)
+        && s.mail.left_sidebar() != v
+    {
+        s.send(Event::SetLeftSidebar(v), tx);
+        changed = true;
+    }
+    if !holds("group_feed")
+        && let Some(v) = values.get("group_feed").and_then(Value::as_bool)
+        && s.mail.group_feed() != v
+    {
+        s.send(Event::SetFeedGroups(v), tx);
+        changed = true;
+    }
     if !holds("nav_hidden")
         && let Some(v) = values.get("nav_hidden").and_then(Value::as_bool)
         && s.mail.nav_hidden() != v
@@ -255,14 +274,14 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         s.send(Event::SetAutoArchiveSignin(v), tx);
         changed = true;
     }
+    // Only migrate a preset stored before keys.json existed. A delayed
+    // preference answer must never write over a newer complete keymap.
     if !holds("keybindings_preset")
         && let Some(v) = values.get("keybindings_preset").and_then(|v| serde_json::from_value::<inbox_core::KeymapPreset>(v.clone()).ok())
         && crate::keybindings::preset() != v
+        && !inbox_core::keybindings::file_path(&s.profile.path).exists()
     {
-        crate::keybindings::reload();
-        if crate::keybindings::preset() != v {
-            s.send(Event::SetKeymapPreset(v), tx);
-        }
+        s.send(Event::SetKeymapPreset(v), tx);
         changed = true;
     }
     if !holds("notify")
@@ -530,14 +549,17 @@ fn answers(s: &mut App, tx: &mut rune::Tx) -> bool {
                 }
                 s.control.pending = pending;
                 let held: Vec<String> = s.control.pending.keys().cloned().collect();
-                if apply(s, tx, &reply.values, &held) {
+                // A single override can change without changing the preset. Refresh
+                // the rendered hints and the native menu along with dispatch.
+                let reloaded = s.control.revision != Some(reply.revision) && crate::keybindings::reload();
+                if reloaded {
+                    s.mail.shortcuts_changed();
+                }
+                if apply(s, tx, &reply.values, &held) || reloaded {
                     changed = true;
                     // What the app shows now is what the next frame compares against: applying
                     // the service's answer isn't a choice the person made.
                     s.control.known = Known::capture(s);
-                }
-                if s.control.revision != Some(reply.revision) {
-                    crate::keybindings::reload();
                 }
                 s.control.revision = Some(reply.revision);
                 s.control.attached = true;

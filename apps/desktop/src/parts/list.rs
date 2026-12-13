@@ -29,9 +29,10 @@ pub const ROWS_KEY: &str = "message-rows";
 /// offscreen after going back (Density changed and back left the list 22 pt taller); a new key
 /// starts the heights afresh.
 pub fn rows_key(mail: &Mail) -> String {
-    // Split view's rows are another height again.
+    // Split view's rows are another height again; grouped Feed gets its own clean height cache.
     let split = if mail.split_on() { "-split" } else { "" };
-    format!("{ROWS_KEY}-{:?}-{:?}{split}", mail.view().density, mail.settings().text_size)
+    let fg = if mail.feed_grouped() { "-fg" } else { "" };
+    format!("{ROWS_KEY}-{:?}-{:?}{split}{fg}", mail.view().density, mail.settings().text_size)
 }
 /// The row that stands in for an emptied list.
 const EMPTY_KEY: &str = "empty";
@@ -82,7 +83,6 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     let item = row_item(entry);
     let state = state_of(mail, item.as_ref());
     let key = list.vkey(i).to_owned();
-    let pressed = item.clone();
     column::set_keys_driving(mail.keys_driving());
     // Sent sets its rows differently ("To …", no unread): its rows aren't the inbox's.
     // The frame's own measures change with the width (a narrow window's edges and columns).
@@ -97,7 +97,7 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             return crate::shell::turn::slot(heading, None, i, first_in_sight(mail));
         }
         Row::Thread(t) | Row::Member { row: t, .. } => {
-            let facts = (t.facts.unread, t.facts.starred, t.facts.messages, t.facts.date, t.fresh, t.facts.preview.len(), mail.has_draft(&t.key), (t.facts.draft, t.facts.unread_count, t.facts.attachment, mail.is_picked(&t.key)), (mail.sending_in(&t.key), mail.back_at(&t.key), column::hold_words(mail, &t.key)));
+            let facts = (t.facts.unread, t.facts.starred, t.facts.messages, t.facts.date, t.fresh, (t.facts.preview.len(), t.facts.basis.as_str()), mail.has_draft(&t.key), (t.facts.draft, t.facts.unread_count, t.facts.attachment, mail.is_picked(&t.key)), (mail.sending_in(&t.key), mail.back_at(&t.key), column::hold_words(mail, &t.key)));
             let draft = mail.has_draft(&t.key);
             // An open bundle's conversations sit a step in under its row (Newsletters isn't
             // bundled: its rows are the list's own).
@@ -146,6 +146,12 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             memo(key, (n, unread, state, look.density, style), || column::more_row(k, n, unread, look.density, state))
         }
     };
+    interactive_row::<S>(mail, row, item, i, list.ordinal(i), list.count.total)
+}
+
+// Feed members and singles have the same keyboard, selection, menu and drag behavior as
+// every other conversation. Non-thread items only activate their own disclosure.
+fn interactive_row<S: Host>(mail: &Mail, row: El, item: Option<Item>, i: usize, ordinal: Option<usize>, total: usize) -> El {
     // Under an open conversation it sinks behind it, and slots back up into its place when the
     // conversation closes, the one just read first (shell/turn.rs slot): by its own offset and
     // opacity, never its layout.
@@ -161,8 +167,8 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     let row = row.focus_selected(picked || (cursor && !mail.picking()));
     // Its place among the conversations and how many the place holds, so a screen reader says
     // "3 of 401" (headings don't count: appearance 67).
-    let row = match list.ordinal(i) {
-        Some(n) => row.position_in_set(n, list.count.total.max(n)),
+    let row = match ordinal {
+        Some(n) => row.position_in_set(n, total.max(n)),
         None => row,
     };
     // The pointer moves the cursor as a key does, so the keys act on the row under it (Ryan,
@@ -185,7 +191,7 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         }
         _ => row,
     };
-    match pressed {
+    match item {
         Some(Item::Thread(key)) => {
             let item = Item::Thread(key.clone());
             let pick = key.clone();
@@ -214,12 +220,12 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
                 // picked it puts the cursor on its row and offers that row's actions.
                 let mail = s.mail();
                 if mail.picking() && mail.is_picked(&key) {
-                    open_picks_menu::<S>(mail, p.into(), tx);
+                    open_picks_menu::<S>(s, p.into(), tx);
                 } else if mail.picking() {
-                    open_alone_menu::<S>(mail, &key, p.into(), tx);
+                    open_alone_menu::<S>(s, &key, p.into(), tx);
                 } else {
                     s.send(Event::Point(Item::Thread(key.clone())), tx);
-                    open_menu::<S>(s.mail(), &key, p.into(), tx);
+                    open_menu::<S>(s, &key, p.into(), tx);
                 }
             });
             // A finger on a row scrolls the list.
@@ -253,6 +259,61 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     }
 }
 
+/// Builds one row of the opt-in sender-grouped Feed list (mail/feed_groups.rs).
+fn build_feed_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
+    use crate::mail::feed_groups::FeedRow;
+    let mail = s.mail();
+    let proj = mail.feed_projection();
+    let Some(entry) = proj.rows.get(i) else {
+        return col();
+    };
+    let item = entry.item();
+    let state = state_of(mail, item.as_ref());
+    let key = entry.vkey();
+    column::set_keys_driving(mail.keys_driving());
+    let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame::text_x().to_bits(), frame::sender().to_bits());
+    let row = match entry {
+        FeedRow::Summary { label } => {
+            let heading = memo(key, (label.clone(), look.density, style), || column::header_row(k, label, true, look.density));
+            return crate::shell::turn::slot(heading, None, i, first_in_sight(mail));
+        }
+        FeedRow::More(id) => {
+            let label = crate::mail::feed_groups::more_label(id);
+            memo(key, (state, look, style), || column::feed_more(k, label, estimate(look), state))
+        }
+        FeedRow::Group(g) => {
+            let room = (column::one_line_room() / 24.0).round() as i32;
+            let g_key = (g.id.clone(), g.total, g.unread, g.newest_ms, g.expanded, state, look, style, mail.directory().row_meta_rev, mail.list().version, room);
+            if look.split {
+                memo(key, g_key, || split_row::feed_group_row(k, mail, g, look, state))
+            } else {
+                memo(key, g_key, || column::feed_group_row(k, mail, g, look, state))
+            }
+        }
+        FeedRow::Member { key: tkey, .. } | FeedRow::Single(tkey) => {
+            let member = matches!(entry, FeedRow::Member { .. });
+            let Some(t) = mail.summary(tkey) else {
+                return placeholder(estimate(look));
+            };
+            let facts = (t.facts.unread, t.facts.starred, t.facts.messages, t.facts.date, t.fresh, (t.facts.preview.len(), t.facts.basis.as_str()), mail.has_draft(&t.key), (t.facts.draft, t.facts.unread_count, t.facts.attachment, mail.is_picked(&t.key)), (mail.sending_in(&t.key), mail.back_at(&t.key), column::hold_words(mail, &t.key)));
+            let draft = mail.has_draft(&t.key);
+            let room = (column::one_line_room() / 24.0).round() as i32;
+            let signin = mail.signin_row_state(&t.key);
+            if look.split {
+                let beside = mail.split_key() == Some(&t.key);
+                let r = memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin), || split_row::thread_row::<S>(k, mail, t, look, state, beside));
+                if member { col().w_full().pl(16.0).transition(rune::Transition::none()).child(r) } else { r }
+            } else if member {
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, mail.picking(), signin), || column::feed_member_row::<S>(k, mail, t, look, state))
+            } else {
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, mail.picking(), signin), || column::thread_row::<S>(k, mail, t, look, state).transition(rune::Transition::none()))
+            }
+        }
+    };
+    // The only non-option is the heading at index zero.
+    interactive_row::<S>(mail, row, item, i, Some(i), proj.rows.len() - 1)
+}
+
 /// The first row clear of the day's heading held over the list's top: scrolled at all, the
 /// first row in sight is (partly) under it.
 fn first_in_sight(mail: &Mail) -> usize {
@@ -267,40 +328,44 @@ fn heading_out() -> rune::Transition {
     rune::Transition::asymmetric(rune::Transition::none(), rune::Transition::opacity()).springs(rune::SpringPair::new(rune::Spring::NONE, out))
 }
 
-/// A conversation's actions as a native menu: what the keys and the buttons do, plus reply
+/// A conversation's actions as a menu: what the keys and the buttons do, plus reply
 /// all, forward, and the account's labels or folders. What the account refuses isn't there.
-pub fn conversation_menu(mail: &Mail, key: &inbox_api::Key) -> rune::PopupMenu {
-    use rune::{PopupItem, PopupMenu};
+pub fn conversation_menu(mail: &Mail, key: &inbox_api::Key) -> crate::popup::Menu {
+    use crate::popup::Menu as PopupMenu;
+    use rune::PopupItem;
     let mut menu = PopupMenu::new();
     let Some(t) = mail.summary(key) else { return menu };
     let rights = mail.rights(key);
     if mail.open_key() != Some(key) {
-        menu = menu.item(keyed(PopupItem::new("open", w::title(w::OPEN, false)), "enter")).separator();
+        menu = menu.bound(PopupItem::new("open", w::title(w::OPEN, false)), crate::keybindings::primary("open")).separator();
     }
     if crate::compose::can_compose(mail.directory(), &key.account) != crate::compose::Can::No {
-        menu = menu.item(keyed(PopupItem::new("reply", w::title(w::REPLY, false)), "r")).item(keyed(PopupItem::new("reply-all", w::title(w::REPLY_ALL, false)), "a")).item(keyed(PopupItem::new("forward", w::title(w::FORWARD, false)), "f")).separator();
+        menu = menu.bound(PopupItem::new("reply", w::title(w::REPLY, false)), crate::keybindings::primary("reply")).bound(PopupItem::new("reply-all", w::title(w::REPLY_ALL, false)), crate::keybindings::primary("reply_all")).bound(PopupItem::new("forward", w::title(w::FORWARD, false)), crate::keybindings::primary("forward")).separator();
     }
     if rights.archive {
-        menu = menu.item(keyed(PopupItem::new("archive", w::title(w::ARCHIVE, false)), "e"));
+        menu = menu.bound(PopupItem::new("archive", w::title(w::ARCHIVE, false)), crate::keybindings::primary("archive"));
     }
     // It acts on the cursor's conversation, which a right-click among picked ones doesn't move.
     if !mail.in_spam(key) && mail.can_unarchive(key) {
-        menu = menu.item(keyed(PopupItem::new("unarchive", w::title(w::UNARCHIVE, false)), "shift+e"));
+        menu = menu.bound(PopupItem::new("unarchive", w::title(w::UNARCHIVE, false)), crate::keybindings::primary("unarchive"));
+    }
+    if mail.task_allowed(key) {
+        menu = menu.item(PopupItem::new("task", if t.task.is_some() { "Edit Task…" } else { "Add Task…" }));
     }
     if !mail.picking() && mail.can_remind(key) {
-        menu = menu.item(keyed(PopupItem::new("remind", w::title(w::REMIND, true)), "h"));
+        menu = menu.bound(PopupItem::new("remind", w::title(w::REMIND, true)), crate::keybindings::primary("remind"));
     }
     if let Some(spam) = mail.can_spam(key) {
-        menu = menu.item(if spam { keyed(PopupItem::new("spam", w::title(w::SPAM, false)), "shift+1") } else { PopupItem::new("not-spam", w::title(w::NOT_SPAM, false)) });
+        menu = if spam { menu.bound(PopupItem::new("spam", w::title(w::SPAM, false)), crate::keybindings::primary("spam")) } else { menu.item(PopupItem::new("not-spam", w::title(w::NOT_SPAM, false))) };
     }
     if rights.trash {
-        menu = menu.item(keyed(PopupItem::new("delete", w::title(w::DELETE, false)), "backspace"));
+        menu = menu.bound(PopupItem::new("delete", w::title(w::DELETE, false)), crate::keybindings::primary("delete"));
     }
     if rights.star {
-        menu = menu.item(keyed(PopupItem::new("star", w::title(if t.facts.starred { w::UNSTAR } else { w::STAR }, false)), "s"));
+        menu = menu.bound(PopupItem::new("star", w::title(if t.facts.starred { w::UNSTAR } else { w::STAR }, false)), crate::keybindings::primary("star"));
     }
     if rights.read {
-        menu = menu.item(keyed(PopupItem::new("read", w::title(if t.facts.unread { w::MARK_READ } else { w::MARK_UNREAD }, false)), "u"));
+        menu = menu.bound(PopupItem::new("read", w::title(if t.facts.unread { w::MARK_READ } else { w::MARK_UNREAD }, false)), crate::keybindings::read_key(t.facts.unread));
     }
     // Label… and Move to… as the menu bar and the command menu have them: one name and one
     // shape, the picker with its labels (typing narrows it), not a submenu here and a picker there.
@@ -314,32 +379,24 @@ pub fn conversation_menu(mail: &Mail, key: &inbox_api::Key) -> rune::PopupMenu {
             menu = menu.separator();
         }
         if label {
-            menu = menu.item(keyed(PopupItem::new("label", w::title(w::LABEL, true)), "l"));
+            menu = menu.bound(PopupItem::new("label", w::title(w::LABEL, true)), crate::keybindings::primary("label"));
         }
         if move_to {
-            menu = menu.item(keyed(PopupItem::new("move", w::title(w::MOVE_TO, true)), "v"));
+            menu = menu.bound(PopupItem::new("move", w::title(w::MOVE_TO, true)), crate::keybindings::primary("move"));
         }
     }
+    menu = menu.separator().item(PopupItem::new("copy-conversation-link", "Copy Conversation Link"));
     // The open conversation's More: Print… (as ⌘P and the File menu).
     if mail.open_key() == Some(key) {
-        menu = menu.separator().item(keyed(PopupItem::new("print", w::title(w::PRINT, true)), "mod+p"));
+        menu = menu.separator().bound(PopupItem::new("print", w::title(w::PRINT, true)), Some(inbox_core::Hotkey::primary(inbox_core::Key::Char('p'))));
     }
     // Contributed commands (contributed.rs): a row's, or the open conversation's More's.
     let place: fn(crate::contributed::Shown) -> bool = if mail.open_key() == Some(key) { |at| at.reader } else { |at| at.row };
     contributed_items(menu, crate::contributed::offered(mail, 1, place))
 }
 
-/// A menu item with the key that does the same beside it, as the menu bar shows it: the mouse
-/// teaches the keys (Superhuman's "Next time, hit E"). A hint only; the keys stay the list's.
-fn keyed(item: rune::PopupItem, key: &str) -> rune::PopupItem {
-    match key.parse::<rune::Shortcut>() {
-        Ok(shortcut) => item.key_equivalent(shortcut),
-        Err(_) => item,
-    }
-}
-
 /// Contributed commands at a menu's end, after a separator.
-fn contributed_items(mut menu: rune::PopupMenu, entries: Vec<crate::contributed::Entry>) -> rune::PopupMenu {
+fn contributed_items(mut menu: crate::popup::Menu, entries: Vec<crate::contributed::Entry>) -> crate::popup::Menu {
     if !entries.is_empty() {
         menu = menu.separator();
     }
@@ -354,12 +411,14 @@ pub fn menu_event(id: &str) -> Option<Event> {
     use crate::compose::Mode;
     Some(match id {
         "open" => Event::OpenCursor,
+        "copy-conversation-link" => Event::Link(crate::mail::links::Act::CopyConversation),
         "reply" => Event::Compose(Mode::Reply),
         "reply-all" => Event::Compose(Mode::ReplyAll),
         "forward" => Event::Compose(Mode::Forward),
         "archive" => Event::Archive,
         "delete" => Event::Delete,
         "remind" => Event::CommandsWith(crate::mail::commands::REMIND_VERB.into()),
+        "task" => Event::Task(crate::mail::tasks::Act::Edit),
         "unarchive" => Event::Unarchive,
         "spam" => Event::Spam(true),
         "not-spam" => Event::Spam(false),
@@ -415,30 +474,30 @@ pub fn drag_badge(k: &Kit, mail: &Mail) -> Option<El> {
 
 /// The picks' actions as a native menu: "Archive 12", "Delete 12", Star or Remove Star, Mark
 /// as Read or Unread, Label…, Move to… (what the accounts allow), all of them on every pick.
-pub fn picks_menu(mail: &Mail) -> rune::PopupMenu {
-    use rune::{PopupItem, PopupMenu};
+pub fn picks_menu(mail: &Mail) -> crate::popup::Menu {
+    use crate::popup::Menu as PopupMenu;
+    use rune::PopupItem;
     let n = crate::mail::dir::grouped(mail.picked_count());
     let picked = mail.picked();
-    let summaries: Vec<_> = picked.iter().filter_map(|k| mail.summary(k)).collect();
-    let all_starred = !summaries.is_empty() && summaries.iter().all(|s| s.facts.starred);
-    let all_read = summaries.iter().all(|s| !s.facts.unread);
+    let all_starred = mail.all_picked_marked(true);
+    let all_read = mail.all_picked_marked(false);
     let can = |f: fn(&crate::mail::dir::Rights) -> bool| picked.iter().any(|k| f(&mail.rights(k)));
     let mut menu = PopupMenu::new();
     if can(|r| r.archive) {
-        menu = menu.item(keyed(PopupItem::new("archive", format!("{}: {n}", w::title(w::ARCHIVE, false))), "e"));
+        menu = menu.bound(PopupItem::new("archive", format!("{}: {n}", w::title(w::ARCHIVE, false))), crate::keybindings::primary("archive"));
     }
     if can(|r| r.trash) {
-        menu = menu.item(keyed(PopupItem::new("delete", format!("{} {n}", w::title(w::DELETE, false))), "backspace"));
+        menu = menu.bound(PopupItem::new("delete", format!("{} {n}", w::title(w::DELETE, false))), crate::keybindings::primary("delete"));
     }
     // One way for all of them: not where some are in Spam and some aren't.
     if let Some(spam) = picked.first().and_then(|k| mail.can_spam(k)).filter(|s| picked.iter().all(|k| mail.can_spam(k) == Some(*s))) {
         menu = menu.item(if spam { PopupItem::new("spam", format!("{}: {n}", w::title(w::SPAM, false))) } else { PopupItem::new("not-spam", format!("{}: {n}", w::title(w::NOT_SPAM, false))) });
     }
     if can(|r| r.star) {
-        menu = menu.item(keyed(PopupItem::new("star", w::title(if all_starred { "Remove star" } else { w::STAR }, false)), "s"));
+        menu = menu.bound(PopupItem::new("star", w::title(if all_starred { "Remove star" } else { w::STAR }, false)), crate::keybindings::primary("star"));
     }
     if can(|r| r.read) {
-        menu = menu.item(keyed(PopupItem::new("read", w::title(if all_read { w::MARK_UNREAD } else { w::MARK_READ }, false)), "shift+u"));
+        menu = menu.bound(PopupItem::new("read", w::title(if all_read { w::MARK_UNREAD } else { w::MARK_READ }, false)), crate::keybindings::read_key(!all_read));
     }
     let dir = mail.directory();
     let labels = picked.iter().any(|k| mail.rights(k).label && dir.account(&k.account).is_some_and(|a| !a.write_rights.labels.is_empty()));
@@ -451,18 +510,18 @@ pub fn picks_menu(mail: &Mail) -> rune::PopupMenu {
         menu = menu.separator();
     }
     if labels {
-        menu = menu.item(keyed(PopupItem::new("label", w::title(w::LABEL, true)), "l"));
+        menu = menu.bound(PopupItem::new("label", w::title(w::LABEL, true)), crate::keybindings::primary("label"));
     }
     if folders {
-        menu = menu.item(keyed(PopupItem::new("move", w::title(w::MOVE_TO, true)), "v"));
+        menu = menu.bound(PopupItem::new("move", w::title(w::MOVE_TO, true)), crate::keybindings::primary("move"));
     }
     let n = if mail.picking_everything() { 0 } else { mail.picked_count() };
     contributed_items(menu, crate::contributed::offered(mail, n, |at| at.row))
 }
 
 /// The picks' menu at `anchor`: its choices act on every pick (the picking events do).
-pub fn open_picks_menu<S: Host>(mail: &Mail, anchor: rune::PopupAnchor, tx: &mut rune::Tx) {
-    tx.popup_menu(picks_menu(mail), anchor, |s: &mut S, picked, tx| {
+pub fn open_picks_menu<S: Host>(s: &mut S, anchor: rune::PopupAnchor, tx: &mut rune::Tx) {
+    s.popup_menu(tx, picks_menu(s.mail()), anchor, |s: &mut S, picked, tx| {
         if let Some(e) = picked.and_then(menu_event) {
             s.send(e, tx);
         }
@@ -470,9 +529,9 @@ pub fn open_picks_menu<S: Host>(mail: &Mail, anchor: rune::PopupAnchor, tx: &mut
 }
 
 /// An unpicked row's menu while others are picked: its choices act on that row alone.
-pub fn open_alone_menu<S: Host>(mail: &Mail, key: &inbox_api::Key, anchor: rune::PopupAnchor, tx: &mut rune::Tx) {
+pub fn open_alone_menu<S: Host>(s: &mut S, key: &inbox_api::Key, anchor: rune::PopupAnchor, tx: &mut rune::Tx) {
     let one = key.clone();
-    tx.popup_menu(conversation_menu(mail, key), anchor, move |s: &mut S, picked, tx| {
+    s.popup_menu(tx, conversation_menu(s.mail(), key), anchor, move |s: &mut S, picked, tx| {
         match picked.and_then(menu_event) {
             // Opening it is opening it (the picks stay).
             Some(Event::OpenCursor) => s.send(Event::Activate(crate::mail::Item::Thread(one.clone())), tx),
@@ -490,11 +549,11 @@ pub fn open_alone_menu<S: Host>(mail: &Mail, key: &inbox_api::Key, anchor: rune:
 }
 
 /// Opens a conversation's menu at `anchor` (a point, or a control's key).
-pub fn open_menu<S: Host>(mail: &Mail, key: &inbox_api::Key, anchor: rune::PopupAnchor, tx: &mut rune::Tx) {
-    let menu = conversation_menu(mail, key);
+pub fn open_menu<S: Host>(s: &mut S, key: &inbox_api::Key, anchor: rune::PopupAnchor, tx: &mut rune::Tx) {
+    let menu = conversation_menu(s.mail(), key);
     // On the conversation it was opened on, wherever the cursor is by then.
     let key = key.clone();
-    tx.popup_menu(menu, anchor, move |s: &mut S, picked, tx| {
+    s.popup_menu(tx, menu, anchor, move |s: &mut S, picked, tx| {
         if let Some(e) = picked.and_then(menu_event) {
             s.send(Event::Bound(key.clone(), Box::new(e)), tx);
         }
@@ -767,6 +826,9 @@ fn held_days(mail: &Mail) -> Vec<usize> {
 /// rows, read where Rune mounts them; a held day whose heading isn't mounted (far above)
 /// starts at the column's top, and one whose next heading isn't (far below) ends with the rows.
 fn held_copies<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
+    if mail.feed_grouped() {
+        return Vec::new();
+    }
     let list = mail.list();
     let days = held_days(mail);
     let (Some(column), Some(rows)) = (rune::memo::layout_with("list-column", |r| r[1]), rune::memo::layout_with(&rows_key(mail), |r| r[1] + r[3])) else { return Vec::new() };
@@ -814,7 +876,8 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     // to a screen reader either (7N2).
     // The list and its empty line take each other's place in one frame.
     let empty = mail.ready() && mail.list().is_empty() && !(mail.in_drafts() && !mail.draft_rows().is_empty());
-    let count = mail.list().total() + usize::from(empty);
+    let grouped = mail.feed_grouped() && !empty;
+    let count = if grouped { mail.feed_projection().rows.len() } else { mail.list().total() + usize::from(empty) };
     let kit = k.clone();
     // A first inbox on its way says so first (its count never steps back between rounds).
     let coming = if empty { mail.first_coming_note() } else { None };
@@ -853,7 +916,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .transition(rune::Transition::none())
             .child(said)
             .on_key(step_tabs::<S>);
-        return col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(emptied));
+        return col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(emptied.animated_changes()).instant_changes());
     }
     let rows = col()
         .key(rows_key(mail))
@@ -865,24 +928,35 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             count,
             estimate(look),
             move |s: &S, i| {
-                let list = s.mail().list();
-                if list.is_empty() {
+                let mail = s.mail();
+                if mail.list().is_empty() {
                     return Cow::Borrowed(EMPTY_KEY);
                 }
+                if mail.feed_grouped() {
+                    let proj = mail.feed_projection();
+                    return proj.rows.get(i).map_or(Cow::Borrowed(EMPTY_KEY), |r| Cow::Owned(r.vkey()));
+                }
                 // Kept by the list, a page at a time: borrowed, never made here (scale).
-                Cow::Borrowed(list.vkey(i))
+                Cow::Borrowed(mail.list().vkey(i))
             },
             move |s: &S, i| {
-                if s.mail().list().is_empty() {
+                let mail = s.mail();
+                if mail.list().is_empty() {
                     return empty_row(&kit, layout, note.as_deref());
+                }
+                if mail.feed_grouped() {
+                    return build_feed_row(&kit, s, i, look);
                 }
                 build_row(&kit, s, i, look)
             },
         )
-        .virtual_rows_version((mail.list().version, look, (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits()), mail.directory().row_meta_rev, mail.pick_rev(), mail.snooze_rev(), mail.signins_rev(), crate::shell::turn::rows_version()))
+        .virtual_rows_version((mail.list().version, mail.feed_groups_rev(), mail.feed_grouped(), look, (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits()), mail.directory().row_meta_rev, mail.pick_rev(), mail.snooze_rev(), mail.signins_rev(), crate::shell::turn::rows_version()))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
             let before = s.mail().list().version;
             s.visible_rows(r);
+            if s.mail().feed_grouped() {
+                return s.mail().list().version != before;
+            }
             // The view runs again for the held headings only when the days about change.
             let days = held_days(s.mail());
             let mark = (days.first().copied(), days.last().copied(), days.len());
@@ -892,7 +966,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     // Room for a notice under the last row, always, not on the list's frame and not only while one
     // is up: a notice floats over the list and nothing it does moves or resizes it, and the last
     // row still scrolls clear of it.
-    let content = col().key("list-column").w_full().pt(4.0).pb(notice::LIST_ROOM).child(rows).children(held);
+    let content = col().key("list-column").w_full().pt(12.0).pb(notice::LIST_ROOM).child(rows).children(held);
     let viewport = col()
         .key(KEY)
         .transition(rune::Transition::none())
@@ -940,5 +1014,8 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .label(words);
         k.elevate(b, &k.elevation.overlay).pin(None, Some(y), Some(18.0), None)
     });
-    col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(viewport)).children(bubble)
+    // The thumb follows the scroll offset live. In the page's growth row Rune would also
+    // slide it from its last position on each keypress, adding the offset a second time.
+    // Land the overlay at once; the list keeps its own row motion.
+    col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(viewport.animated_changes()).instant_changes()).children(bubble)
 }

@@ -7,6 +7,7 @@ pub mod actions;
 pub mod answer;
 pub mod bar;
 pub mod brief;
+pub mod agenda;
 pub mod browse;
 pub mod commands;
 pub mod compose;

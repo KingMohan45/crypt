@@ -46,8 +46,14 @@ pub struct KeptAnswer {
 pub struct MessageHeaders {
     pub message_id_header: Option<String>,
     pub reply_to: Vec<String>,
+    /// A damaged stored list is not an instruction to reply to From instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply_to_unavailable: bool,
     pub list_unsubscribe: Option<String>,
     pub delivered_to: Option<Vec<String>>,
+    /// A request in the header, not a delivery or read confirmation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_receipt_requested: bool,
 }
 /// What the reader can show of a message's text, on or offline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +76,16 @@ pub struct TextCut {
     /// The part's declared size (for IMAP the encoded size).
     pub total_bytes: u64,
 }
+/// An unambiguous earlier message in this account, linked by its Message-ID.
+/// The provider's threads stay separate. No address is added to a reply.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReplyContext {
+    pub conversation: String,
+    pub message: String,
+    pub subject: String,
+    /// Earlier To/Cc addresses absent from this message's visible participants.
+    pub missing: Vec<String>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReaderMessage {
     /// The text is only the message's beginning (its text part is over the reader's 8 MB
@@ -80,6 +96,11 @@ pub struct ReaderMessage {
     pub from_raw: String,
     #[serde(default)]
     pub headers: MessageHeaders,
+    /// Explicit Bcc on this account's Sent or draft copy. Not search metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bcc: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_context: Option<ReplyContext>,
     pub text: TextState,
     pub from_me: bool,
     pub header: Header,

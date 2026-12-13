@@ -46,6 +46,9 @@ pub mod writing;
 pub mod autopilot;
 pub mod pins;
 pub mod files;
+mod agenda;
+mod offers;
+pub mod file_text;
 pub use imap::ImapAccount;
 mod query;
 mod impostor;
@@ -207,7 +210,7 @@ pub const TABLES: &[(&str, TableKind)] = {
         ("google_budget", State), ("google_cooldown", State), ("google_seen", State), ("google_replica_migration", State),
         ("server_scan", State), ("arrival_base", State), ("profile_repair", State), ("label_color", Mail), ("unsubscribed", Precious),
         ("correspondent", Derived), ("correspondent_term", Derived), ("correspondent_sent", Derived), ("people_version", Derived),
-        ("mail_fts", Derived), ("search_index", Derived), ("search_dirty", Derived), ("scope_slot", Derived),
+        ("mail_fts", Derived), ("calendar_event", Derived), ("mail_task", Precious), ("file_doc", Derived), ("file_fts", Derived), ("search_index", Derived), ("search_dirty", Derived), ("scope_slot", Derived),
         ("scope_tally", Derived), ("projection_dirty", Derived), ("projection_rev", Derived), ("projection_schema", Derived),
         ("projection_zone", Derived), ("current_scope", Derived), ("fresh_old", Derived), ("entry_tally", Derived),
         ("slot_change", Derived), ("imap_snippet", Derived), ("attachment_cache", Derived), ("part_size_estimate", Derived),
@@ -223,7 +226,7 @@ pub const TABLES: &[(&str, TableKind)] = {
         ("request_done", State), ("write_origin", Precious), ("handed_term", Precious), ("mesh_account", Precious), ("relay_origin", Precious),
         ("mail_verdict_held", State), ("opencode", State),
         ("followups", Precious), ("muted_conversation", Precious), ("blocked_sender", Precious), ("quiet_seen", State),
-        ("autopilot_rule", Precious), ("autopilot_run", State), ("autopilot_firing", State), ("autopilot_seen", State),
+        ("autopilot_rule", Precious), ("autopilot_run", State), ("autopilot_firing", State), ("autopilot_seen", State), ("autopilot_body", State), ("offer_schedule", State),
         ("sender_choice", Precious), ("screener", Precious), ("screened", Precious),
         ("sender_signal", Precious), ("conversation_viewed", State), ("adaptive_dismissal", Precious),
         ("pinned_conversation", Precious), ("pin_undo", State), ("watched_conversation", Precious),
@@ -238,7 +241,7 @@ pub const RETIRED: &[&str] = &["entry_fts", "entry_fts_data", "entry_fts_idx", "
 /// A table's kind: listed, or an FTS shadow of a listed one, else None (unknown).
 pub fn table_kind(name: &str) -> Option<TableKind> {
     // entry_fts: round 2's search index, dropped by round 3 (derived; its removal is no loss).
-    TABLES.iter().find(|(n, _)| *n == name).map(|(_, k)| *k).or_else(|| (name.starts_with("mail_fts_") || name == "entry_fts" || name.starts_with("entry_fts_")).then_some(TableKind::Derived))
+    TABLES.iter().find(|(n, _)| *n == name).map(|(_, k)| *k).or_else(|| (name.starts_with("mail_fts_") || name.starts_with("file_fts_") || name == "entry_fts" || name.starts_with("entry_fts_")).then_some(TableKind::Derived))
 }
 /// A profile's shape, read-only (no owner lock, nothing written): its version, oldest reader,
 /// and every table with its kind (None: unknown to this build) and row count.
@@ -251,17 +254,17 @@ pub fn schema_report(dir: &Path) -> Result<Option<(i32, Option<i32>, Vec<(String
     for n in names {
         let kind = table_kind(&n);
         // FTS shadow tables are counted with their table; the virtual table itself isn't counted.
-        let rows = if n == "mail_fts" { -1 } else { db.query_row(&format!("SELECT count(*) FROM \"{}\"", n.replace('"', "\"\"")), [], |r| r.get(0)).unwrap_or(-1) };
+        let rows = if matches!(n.as_str(), "mail_fts" | "file_fts") { -1 } else { db.query_row(&format!("SELECT count(*) FROM \"{}\"", n.replace('"', "\"\"")), [], |r| r.get(0)).unwrap_or(-1) };
         out.push((n, kind, rows));
     }
     Ok(Some((v, min, out)))
 }
 /// The oldest shape that can read each version (schema_compat.min_reader): 1: 1, 2: 2, 3: 3, 4: 3.
-pub const MIN_READERS: &[(i32, i32)] = &[(1, 1), (2, 2), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (10, 3), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3), (19, 3), (20, 3), (21, 3), (22, 3), (23, 3), (24, 24), (25, 24), (26, 24), (27, 24)];
+pub const MIN_READERS: &[(i32, i32)] = &[(1, 1), (2, 2), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (10, 3), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3), (19, 3), (20, 3), (21, 3), (22, 3), (23, 3), (24, 24), (25, 24), (26, 24), (27, 24), (28, 24), (29, 24), (30, 24), (31, 24), (32, 24), (33, 24), (34, 24)];
 /// Each schema version's table set, as a fingerprint of TABLES' names (shape_fingerprint).
 /// A build whose TABLES differ from its SCHEMA's entry refuses to start in debug builds: a
 /// table added or removed must raise SCHEMA and record the new shape here.
-pub const SHAPES: &[(i32, u64)] = &[(5, 0x7810_96f3_22a7_ad40), (6, 0xe1f8_9f92_3c97_82b3), (7, 0xb397_95c4_9f89_260f), (8, 0x478e_4950_21fd_e6e9), (9, 0x526c_06f0_298a_bbe6), (10, 0xd049_6202_c656_7b7b), (11, 0x0a10_15ac_58d8_0522), (12, 0xed63_fad8_6731_7e15), (13, 0x6c0c_4211_0a65_374f), (14, 0xab64_91e1_063f_816e), (15, 0xab64_91e1_063f_816e), (16, 0xa3fe_a29b_944e_e147), (17, 0xe27d_b621_7c7b_7c2a), (18, 0x0ee2_e595_9b78_d906), (19, 0xff78_01a1_014c_6e5a), (20, 0xeeb2_6e64_8a19_3f3a), (21, 0xeeb2_6e64_8a19_3f3a), (22, 0x5c39_efdc_a7a5_5c05), (23, 0xe133_d5b0_6ee2_d1da), (24, 0x77da_7980_d0df_ae29), (25, 0x7254_e4ca_c302_e70c), (26, 0x909d_374c_b89d_e120), (27, 0x08aa_182a_974c_41ed)];
+pub const SHAPES: &[(i32, u64)] = &[(5, 0x7810_96f3_22a7_ad40), (6, 0xe1f8_9f92_3c97_82b3), (7, 0xb397_95c4_9f89_260f), (8, 0x478e_4950_21fd_e6e9), (9, 0x526c_06f0_298a_bbe6), (10, 0xd049_6202_c656_7b7b), (11, 0x0a10_15ac_58d8_0522), (12, 0xed63_fad8_6731_7e15), (13, 0x6c0c_4211_0a65_374f), (14, 0xab64_91e1_063f_816e), (15, 0xab64_91e1_063f_816e), (16, 0xa3fe_a29b_944e_e147), (17, 0xe27d_b621_7c7b_7c2a), (18, 0x0ee2_e595_9b78_d906), (19, 0xff78_01a1_014c_6e5a), (20, 0xeeb2_6e64_8a19_3f3a), (21, 0xeeb2_6e64_8a19_3f3a), (22, 0x5c39_efdc_a7a5_5c05), (23, 0xe133_d5b0_6ee2_d1da), (24, 0x77da_7980_d0df_ae29), (25, 0x7254_e4ca_c302_e70c), (26, 0x909d_374c_b89d_e120), (27, 0x08aa_182a_974c_41ed), (28, 0x4696_7307_6cfc_5e30), (29, 0xcfc0_8adb_ce85_f52b), (30, 0x1798_5cfd_5a49_6c34), (31, 0x92c2_1f33_6b6d_ef52), (32, 0x92c2_1f33_6b6d_ef52), (33, 0x92c2_1f33_6b6d_ef52), (34, 0x1755_662d_f1ec_a87c)];
 /// FNV-1a over TABLES' names, sorted, one per line.
 pub fn shape_fingerprint() -> u64 {
     let mut names: Vec<&str> = TABLES.iter().map(|(n, _)| *n).collect();
@@ -329,7 +332,14 @@ pub fn space_probe(dir: &Path) -> bool {
 /// 25: durable watcher transitions and exact Delivered-To evidence (additive).
 /// 26: on-device adaptive sender triage tables (sender_signal, conversation_viewed, adaptive_dismissal; additive).
 /// 27: pinned conversations + undo, watched threads, expired sign-in auto-archive, and filing overrides (additive).
-pub const SCHEMA: i32 = 27;
+/// 28: derived per-attachment search index and its cache-bound work queue (additive).
+/// 29: the local agenda of parsed invitations, keyed to their messages (additive).
+/// 30: open tasks linked to conversations (additive).
+/// 31: pending opt-in promotion deadlines for newly delivered mail (additive).
+/// 32: a held unsubscribe's sender and list, and indexed sender history (additive).
+/// 33: requeue cached PDF attachments for local text search (same tables).
+/// 34: new arrivals awaiting downloaded text for explicit body rules (additive).
+pub const SCHEMA: i32 = 34;
 pub const MIN_READER: i32 = 24;
 /// A profile's schema version and the oldest version that can read it (None: no record, so
 /// only its own version can), read without taking ownership or changing it. None when the
@@ -411,6 +421,19 @@ fn stamp(db: &Connection) -> Result<()> {
           UPDATE accounts SET filing='labels' WHERE id IN (SELECT a FROM imap_accounts WHERE instr(' '||upper(server_caps)||' ', ' X-GM-EXT-1 ')>0);
           DELETE FROM checkpoints WHERE a IN (SELECT a FROM imap_accounts WHERE instr(' '||upper(server_caps)||' ', ' X-GM-EXT-1 ')>0);")?;
     }
+    if v < 33 && tx.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_doc'")?.exists([])? {
+        // Earlier extractors marked cached PDFs unsupported. Requeue just
+        // those files once, without touching downloaded bytes or mail FTS.
+        tx.execute(
+            "UPDATE file_doc AS d SET ready=0 WHERE ready=2 AND EXISTS(
+                 SELECT 1 FROM parts p JOIN attachment_cache c ON (c.a,c.entry,c.part)=(p.a,p.entry,p.id)
+                 WHERE (p.a,p.entry,p.id)=(d.a,d.entry,d.part) AND c.bytes BETWEEN 1 AND ?1
+                   AND (lower(substr(p.filename,-4))='.pdf' OR lower(trim(coalesce(c.detected,p.mime))) LIKE 'application/pdf%'))",
+            [file_text::MAX_FILE],
+        )?;
+    }
+    // The version and the durable body-rule queue must survive together.
+    tx.execute_batch(autopilot::TABLES_SQL)?;
     tx.execute_batch(&format!("CREATE TABLE IF NOT EXISTS schema_compat(min_reader INTEGER NOT NULL);
         DELETE FROM schema_compat; INSERT INTO schema_compat VALUES({MIN_READER}); PRAGMA user_version={SCHEMA};"))?;
     tx.commit()?;
@@ -495,6 +518,8 @@ impl Store {
         if db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))? != 0 {
             return Err(Error::Invalid("profile already initialized"));
         }
+        attach::register_names(&db)?;
+        offers::register(&db)?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -539,7 +564,9 @@ impl Store {
         store.init_followups()?;
         store.init_quiet()?;
         store.init_autopilot()?;
+        store.init_wishlist()?;
         store.init_files()?;
+        store.init_agenda()?;
         store.init_repairs()?;
         stamp(&store.db)?;
         Ok(store)
@@ -610,6 +637,8 @@ impl Store {
             db.set_prepared_statement_cache_capacity(96);
         }
         db.busy_timeout(Duration::from_secs(2))?;
+        attach::register_names(&db)?;
+        offers::register(&db)?;
         db.pragma_update(None, "foreign_keys", true)?;
         if write {
             db.pragma_update(None, "synchronous", "FULL")?;
@@ -666,6 +695,7 @@ impl Store {
             store.init_autopilot()?;
             store.init_wishlist()?;
             store.init_files()?;
+            store.init_agenda()?;
             store.init_repairs()?;
             if let Some(r) = repaired {
                 store.db.execute("INSERT OR REPLACE INTO profile_repair(at_ms,report) VALUES(?1,?2)", rusqlite::params![r.at_ms, serde_json::to_string(&r).map_err(|_| Error::Invalid("repair report"))?])?;
@@ -879,8 +909,14 @@ impl Store {
                     tx.execute("UPDATE entries SET size_estimate=?3 WHERE a=?1 AND id=?2 AND size_estimate IS NULL",params![a,entry,bytes])?;
                 }
                 s::Change::MailHeaders { entry, headers } => {
+                    // A provider can replace a draft with a new Sent entry. Its Bcc arrives
+                    // separately from the To and Cc recipients, and headers can be replayed.
+                    let first_bcc = !headers.bcc.is_empty() && !tx.prepare_cached("SELECT 1 FROM compose_headers WHERE a=?1 AND entry=?2 AND bcc IS NOT NULL AND bcc!='[]'")?.exists([a, &entry])?;
                     submission::headers(tx, a, &entry, &headers)?;
                     submission::reconcile_copy(tx, a, &entry, &headers.mid)?;
+                    if first_bcc {
+                        people::sent_blind(tx, a, &entry)?;
+                    }
                 }
                 s::Change::Entry(m) => insert_entry(tx, a, &m)?,
                 s::Change::Placements {

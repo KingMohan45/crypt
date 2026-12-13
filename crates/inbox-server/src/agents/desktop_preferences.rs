@@ -9,6 +9,7 @@ use axum::{
     response::Response,
 };
 use inbox_core::settings::{Badge, Theme};
+use inbox_core::KeybindingsConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -23,6 +24,7 @@ use tokio::sync::{Mutex, watch};
 const LIMIT: usize = 512 * 1024;
 const UNREADABLE: &str = "Crypt couldn't read its saved desktop preferences.";
 const UNSAVED: &str = "Crypt couldn't save its desktop preferences.";
+const KEYS_UNSAVED: &str = "Couldn’t save shortcuts.";
 const NO_THEME: &str = "No theme with that id; list_themes lists them.";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -44,6 +46,7 @@ impl Snapshot {
 }
 
 pub(crate) struct Preferences {
+    profile: PathBuf,
     file: PathBuf,
     /// The person's own theme files (`inbox_core::themes::folder`), which a chosen theme must name.
     themes: PathBuf,
@@ -54,13 +57,21 @@ pub(crate) struct Preferences {
 impl Preferences {
     pub(super) fn open(profile: &Path) -> Self {
         let file = profile.join("desktop-preferences.json");
-        let snapshot = match std::fs::read(&file) {
+        let mut snapshot = match std::fs::read(&file) {
             Ok(bytes) if bytes.len() <= LIMIT => serde_json::from_slice::<Snapshot>(&bytes).map_err(|_| UNREADABLE),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Snapshot::default()),
             _ => Err(UNREADABLE),
         };
+        // A local edit can finish while the service is offline. The complete
+        // file is authoritative over a stale projected preset on startup.
+        if let Ok(s) = &mut snapshot
+            && inbox_core::keybindings::file_path(profile).is_file()
+            && let Ok(cfg) = catalog::read_keybindings(profile)
+        {
+            s.values.insert("keybindings_preset".into(), json!(cfg.preset));
+        }
         let (revision, _) = watch::channel(snapshot.as_ref().map_or(0, |s| s.revision));
-        Self { file, themes: inbox_core::themes::folder(profile), revision, state: Mutex::new(snapshot) }
+        Self { profile: profile.to_path_buf(), file, themes: inbox_core::themes::folder(profile), revision, state: Mutex::new(snapshot) }
     }
 
     pub(super) fn themes(&self) -> &Path {
@@ -80,6 +91,14 @@ impl Preferences {
     }
 
     pub(super) async fn update(&self, patch: &Value, only_unset: bool) -> Result<Value, &'static str> {
+        self.update_inner(patch, only_unset, None).await
+    }
+
+    pub(super) async fn set_keybindings(&self, before: &KeybindingsConfig, after: &KeybindingsConfig) -> Result<Value, &'static str> {
+        self.update_inner(&json!({"keybindings_preset": after.preset}), false, Some((before, after))).await
+    }
+
+    async fn update_inner(&self, patch: &Value, only_unset: bool, requested: Option<(&KeybindingsConfig, &KeybindingsConfig)>) -> Result<Value, &'static str> {
         let fields = patch.as_object().ok_or("Expected an object of desktop preferences.")?;
         let mut locked = self.state.lock().await;
         let current = locked.as_mut().map_err(|e| *e)?;
@@ -129,7 +148,22 @@ impl Preferences {
             }
             next.values.insert(name.clone(), value.clone());
         }
-        if next.values == current.values {
+        // The desktop writes keys.json before notifying us. MCP's short preset
+        // setter and its full editor must commit through the same path. Never
+        // wake an open window with an old file behind the new revision.
+        let profile = &self.profile;
+        let preset_change;
+        let keys = if requested.is_some() || only_unset || !fields.contains_key("keybindings_preset") {
+            requested
+        } else {
+            let before = catalog::read_keybindings(profile).map_err(|_| KEYS_UNSAVED)?;
+            let mut after = before.clone();
+            after.preset = serde_json::from_value(next.values["keybindings_preset"].clone()).map_err(|_| "Invalid shortcut preset.")?;
+            preset_change = (before, after);
+            Some((&preset_change.0, &preset_change.1))
+        };
+        let keys = keys.filter(|(before, after)| before != after);
+        if next.values == current.values && keys.is_none() {
             return Ok(current.wire());
         }
         next.revision = current.revision.checked_add(1).ok_or(UNSAVED)?;
@@ -137,9 +171,25 @@ impl Preferences {
         if bytes.len() > LIMIT {
             return Err("The desktop preferences are too large.");
         }
+        // Hold the same writer lock through preference publication or rollback.
+        let _guard = if let Some((before, after)) = keys {
+            if after.conflict(before).is_some() {
+                return Err("A shortcut is already in use. Reset it or choose another preset.");
+            }
+            let guard = catalog::lock_keybindings(profile, before).map_err(|_| KEYS_UNSAVED)?;
+            catalog::save_keybindings(profile, after).map_err(|_| KEYS_UNSAVED)?;
+            Some(guard)
+        } else {
+            None
+        };
         // No await between replacement and publication: cancelling an HTTP request cannot
         // commit to disk while leaving the running process on an older revision.
-        save(&self.file, &bytes).map_err(|_| UNSAVED)?;
+        if save(&self.file, &bytes).is_err() {
+            if let Some((before, _)) = keys {
+                catalog::save_keybindings(profile, before).map_err(|_| KEYS_UNSAVED)?;
+            }
+            return Err(UNSAVED);
+        }
         *current = next;
         self.revision.send_replace(current.revision);
         Ok(current.wire())

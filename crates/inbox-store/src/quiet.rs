@@ -34,14 +34,20 @@ impl Store {
         Ok(())
     }
     pub fn mute_set(&mut self, a: &str, conversation: &str, on: bool, now: i64) -> Result<bool> {
-        if !on {
-            return Ok(self.db.execute("DELETE FROM muted_conversation WHERE a=?1 AND conversation=?2", params![a, conversation])? > 0);
-        }
+        let versioned = self.has_table("projection_rev")?;
         let tx = self.db.transaction()?;
-        Self::start_cursor(&tx)?;
-        tx.execute("INSERT OR REPLACE INTO muted_conversation(a,conversation,at_ms) VALUES(?1,?2,?3)", params![a, conversation, now])?;
+        let changed = if on {
+            Self::start_cursor(&tx)?;
+            tx.execute("INSERT OR REPLACE INTO muted_conversation(a,conversation,at_ms) VALUES(?1,?2,?3)", params![a, conversation, now])? > 0
+        } else {
+            tx.execute("DELETE FROM muted_conversation WHERE a=?1 AND conversation=?2", params![a, conversation])? > 0
+        };
+        // A pending select-all snapshot must not include a thread after unmuting.
+        if changed && versioned {
+            tx.execute("UPDATE projection_rev SET value=value+1", [])?;
+        }
         tx.commit()?;
-        Ok(true)
+        Ok(changed)
     }
     pub fn block_set(&mut self, address: &str, name: &str, on: bool, from: Option<(&str, &str)>, now: i64) -> Result<bool> {
         let address = address.trim().to_lowercase();

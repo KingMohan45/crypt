@@ -158,7 +158,7 @@ pub fn plan(dir: &Path) -> Result<Plan> {
     let here = tables(&db)?;
     let fresh = fresh_shape()?;
     let mut added: std::collections::BTreeSet<String> = fresh.iter().map(|(t, _)| t.clone()).chain(TABLES.iter().map(|(t, _)| (*t).to_owned())).filter(|t| !here.contains(t)).collect();
-    added.retain(|t| !t.starts_with("mail_fts_"));
+    added.retain(|t| !t.starts_with("mail_fts_") && !t.starts_with("file_fts_"));
     p.tables_added = added.into_iter().collect();
     for (t, cols) in &fresh {
         if here.contains(t) {

@@ -52,6 +52,7 @@ struct ClientsFile {
 pub struct Clients {
     path: PathBuf,
     state: Mutex<State>,
+    changed: tokio::sync::watch::Sender<()>,
 }
 
 struct State {
@@ -65,7 +66,7 @@ impl Clients {
     pub fn open(profile: &Path) -> Clients {
         let path = profile.join(FILE);
         let rows = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<ClientsFile>(&bytes).ok()).map_or_else(Vec::new, |file| file.clients);
-        Clients { path, state: Mutex::new(State { rows, saved_at: None }) }
+        Clients { path, state: Mutex::new(State { rows, saved_at: None }), changed: Default::default() }
     }
 
     /// A client connected (or asked something): its row, made on its first time.
@@ -87,6 +88,7 @@ impl Clients {
                 while state.rows.len() >= CLIENTS {
                     let Some((at, _)) = state.rows.iter().enumerate().min_by_key(|(_, c)| c.seen_ms) else { break };
                     state.rows.remove(at);
+                    self.changed.send_replace(());
                 }
                 let row = Client { id, name, send: false, manage: false, scope: Scope::default(), first_ms: now, seen_ms: now };
                 state.rows.push(row.clone());
@@ -100,6 +102,15 @@ impl Clients {
             let _ignored = self.save(&state.rows);
         }
         client
+    }
+
+    /// Subscription checks must never recreate a client the person forgot.
+    pub(super) fn get(&self, id: &str) -> Option<Client> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).rows.iter().find(|row| row.id == id).cloned()
+    }
+
+    pub(super) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
     }
 
     /// Whether the client may do what `tier` names.
@@ -152,6 +163,7 @@ impl Clients {
             state.rows[at].scope = before;
             return None;
         }
+        self.changed.send_replace(());
         state.rows.get(at).cloned()
     }
 
@@ -160,6 +172,7 @@ impl Clients {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(at) = state.rows.iter().position(|c| c.id == id) else { return false };
         state.rows.remove(at);
+        self.changed.send_replace(());
         state.saved_at = Some(Instant::now());
         // Best effort: one forgotten here stays forgotten whether or not this could be written.
         let _ignored = self.save(&state.rows);

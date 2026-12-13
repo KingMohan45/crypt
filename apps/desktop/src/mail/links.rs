@@ -4,10 +4,12 @@
 //! is where the link really goes, as the reader's foot shows it and a click opens it: a known
 //! redirector's link at the address it names (`trackers::unwrap`), nothing else changed.
 
+use inbox_api::{Answer, Fault, Key};
 use inbox_core::Group;
-use rune::{PopupItem, PopupMenu};
+use crate::popup::Menu as PopupMenu;
+use rune::PopupItem;
 
-use super::{Command, Effect, Effects, Event, Mail, NoticeKind, UndoRef};
+use super::{Arrive, Command, Effect, Effects, Event, Item, Mail, NoticeKind, Overlay, Reply, Req, UndoRef};
 
 /// What the command menu's links rows do.
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +20,11 @@ pub enum Act {
     /// Open the link as a click on it would (the address as the message wrote it): a link whose
     /// words name another address asks first.
     Open(String),
+    /// An inbound link the operating system handed to Crypt.
+    Follow(String),
+    /// A message in the open reader has an earlier conversation.
+    Earlier(String),
+    CopyConversation,
 }
 
 /// One of the message's links: where it goes (`destination`), as written, and its words.
@@ -209,7 +216,118 @@ pub fn here(html: &crate::html::Html, mail: &Mail, at: Option<&str>) -> Here {
     Here { at, all }
 }
 
+/// A citation is only a request to look up mail in this profile. Never open a
+/// conversation (and mark it read) on the strength of an external URL alone.
+#[derive(Clone, Debug)]
+pub(super) struct Pending {
+    key: Key,
+    message: Option<String>,
+    sent: bool,
+    trail: Vec<(Key, String)>,
+}
+
 impl Mail {
+    pub fn has_reply_source(&self) -> bool {
+        !self.reply_trail.is_empty()
+    }
+
+    pub(super) fn back_to_reply_source(&mut self) -> bool {
+        let Some((key, id)) = self.reply_trail.pop() else { return false };
+        self.pending_link = Some(Pending { key, message: Some(id), sent: false, trail: self.reply_trail.clone() });
+        true
+    }
+
+    pub(super) fn pump_link(&mut self, out: &mut Vec<Req>) {
+        if let Some(p) = &mut self.pending_link
+            && !p.sent && !self.dir_busy && !self.want_dir
+        {
+            p.sent = true;
+            out.push(Req::LocateMail { key: p.key.clone(), message: p.message.clone() });
+        }
+    }
+
+    pub(super) fn unsent_link(&mut self, key: Key, message: Option<String>) {
+        if let Some(p) = &mut self.pending_link
+            && (p.key == key && p.message == message)
+        {
+            p.sent = false;
+        }
+    }
+
+    pub(super) fn locate_link(&mut self, key: Key, message: Option<String>, now: f64, fx: &mut Effects) {
+        if !self.link_blocked(now, fx) {
+            self.pending_link = Some(Pending { key, message, sent: false, trail: Vec::new() });
+        }
+    }
+
+    fn link_blocked(&mut self, now: f64, fx: &mut Effects) -> bool {
+        if self.reply == Reply::Closed && self.overlay == Overlay::None && !self.picking() {
+            return false;
+        }
+        self.show_notice(NoticeKind::Info, "Return to your mail to open this link.".to_owned(), None, UndoRef::None, now, fx);
+        true
+    }
+
+    pub(super) fn answer_link(&mut self, key: Key, message: Option<String>, result: Result<Answer, Fault>, now: f64, fx: &mut Effects) {
+        // A newer link or a navigation superseded this lookup.
+        if !self.pending_link.as_ref().is_some_and(|p| p.key == key && p.message == message) {
+            return;
+        }
+        let Some(pending) = self.pending_link.take() else { return };
+        let row = match result {
+            Ok(Answer::Summaries(rows)) if self.dir.account(&key.account).is_some() => rows.into_iter().find(|row| row.key == key),
+            _ => None,
+        };
+        let Some(row) = row else {
+            self.show_notice(NoticeKind::Info, "This mail isn’t available in this profile.".to_owned(), None, UndoRef::None, now, fx);
+            return;
+        };
+        if self.link_blocked(now, fx) {
+            return;
+        }
+        fx.extend(self.step_inner(Event::Activate(Item::Thread(key.clone())), now));
+        if self.open_key() != Some(&key) {
+            return;
+        }
+        self.reply_trail = pending.trail;
+        self.reader.detached = self.list.summary(&key).is_none();
+        self.reader.summary = Some(row);
+        self.reader.arrive = Some(message.map_or(Arrive::Newest, Arrive::Message));
+        // A preview or a second link into the open thread already has a page.
+        if self.reader.page.is_some() {
+            self.reach_source(fx);
+        }
+    }
+
+    /// A link can point above the newest page, or into a folded run. Use the
+    /// reader's earlier-page cursor, never a search by subject or sender.
+    pub(super) fn reach_source(&mut self, fx: &mut Effects) -> bool {
+        let Some(arrive) = &self.reader.arrive else { return false };
+        let Some(page) = &self.reader.page else { return false };
+        if let Some(id) = self.arrival_target(page, arrive) {
+            let first = page.messages.first().is_some_and(|m| m.header.id == id);
+            if matches!(arrive, Arrive::Message(_)) {
+                self.reader.at = Some(id.clone());
+            }
+            self.reader.arrive = None;
+            self.folded.retain(|v| v != &id);
+            if !self.expanded.contains(&id) {
+                self.expanded.push(id.clone());
+            }
+            self.revs.reader += 1;
+            self.want_bodies();
+            fx.push(if first { Effect::ScrollReader(0.0) } else { Effect::RevealMessage(id) });
+            return true;
+        }
+        if matches!(arrive, Arrive::Message(_)) && !self.reader.asking_earlier
+            && let Some(before) = &self.reader.earlier
+        {
+            self.reader.asking_earlier = true;
+            self.reader.want_earlier = Some((page.key.clone(), before.clone()));
+            return true;
+        }
+        false
+    }
     /// The link at hand and the reader's message's links, as the app saw them as the command
     /// menu opened.
     pub fn set_links(&mut self, here: Here) {
@@ -224,6 +342,36 @@ impl Mail {
                 self.show_notice(NoticeKind::Info, format!("{what} copied"), None, UndoRef::None, now, &mut fx);
             }
             Act::Open(href) => fx.push(Effect::OpenMessageLink(href)),
+            Act::CopyConversation => {
+                if let Some(Item::Thread(key)) = self.alone_target().cloned().map(Item::Thread).or_else(|| self.cursor())
+                    && let Some(url) = key.mail_link(None)
+                {
+                    return self.link_step(Act::Copy(url, "Conversation link"), now);
+                }
+            }
+            Act::Earlier(id) => {
+                if !self.link_blocked(now, &mut fx)
+                    && let Some(page) = self.reader.page.as_ref().filter(|p| self.open_key() == Some(&p.key))
+                    && let Some(prior) = page.messages.iter().find(|m| m.header.id == id).and_then(|m| m.reply_context.as_ref())
+                    && prior.conversation != page.key.id
+                {
+                    let mut trail = self.reply_trail.clone();
+                    if trail.len() >= 16 { trail.remove(0); }
+                    trail.push((page.key.clone(), id));
+                    self.pending_link = Some(Pending {
+                        key: Key::new(&page.key.account, &prior.conversation),
+                        message: Some(prior.message.clone()), sent: false, trail,
+                    });
+                }
+            }
+            Act::Follow(url) => {
+                self.pending_link = None;
+                if let Some((key, message)) = Key::from_mail_link(&url) {
+                    self.locate_link(key, message, now, &mut fx);
+                } else {
+                    self.show_notice(NoticeKind::Info, "This Crypt link is invalid.".to_owned(), None, UndoRef::None, now, &mut fx);
+                }
+            }
         }
         fx
     }

@@ -3,6 +3,7 @@
 use super::*;
 use inbox_core::search_text;
 use inbox_store::search::{self, Hit};
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 struct SavedMatches<'a> {
@@ -17,22 +18,24 @@ struct Matches {
     more: bool,
 }
 
-fn search_keys(st: &Store, scope: &str, text: &str, clock: LocalClock) -> Result<Matches, Fault> {
+fn search_keys(st: &Store, scope: &str, text: &str, clock: LocalClock, complete: bool) -> Result<Matches, Fault> {
     if !search_text::readable(text) {
         return Ok(Matches::default());
     }
     let parsed = search::parse(text, clock.now_ms, i64::from(clock.offset_s) * 1000);
     let page = st.search_all(&parsed, scope, clock.now_ms)?;
-    Ok(Matches {
-        hits: page.hits,
-        more: page.capped,
-    })
+    // Only badges can stop at 1,000+. A saved tab's filter and page
+    // boundary must operate on its entire recent inbox membership.
+    if complete && page.capped {
+        return Ok(Matches { hits: st.inbox_search_keys(&parsed, scope, clock.now_ms)?, more: false });
+    }
+    Ok(Matches { hits: page.hits, more: page.capped })
 }
 
 impl SavedMatches<'_> {
-    fn unread(&self, st: &Store, scope: &str, clock: LocalClock) -> Result<Matches, Fault> {
+    fn unread(&self, st: &Store, scope: &str, clock: LocalClock, complete: bool) -> Result<Matches, Fault> {
         match search_text::unread_split_text(&self.tab.query, &self.text) {
-            Some(text) => search_keys(st, scope, &text, clock),
+            Some(text) => search_keys(st, scope, &text, clock, complete),
             None => Ok(Matches::default()),
         }
     }
@@ -43,6 +46,7 @@ fn membership(
     scope: p::ListScope<'_>,
     keys: &[Key],
     saved: &[SavedMatches<'_>],
+    clock: LocalClock,
 ) -> Result<Vec<SplitMember>, Fault> {
     let keys = keys
         .iter()
@@ -60,8 +64,19 @@ fn membership(
             },
         );
     }
+    // A row beyond the badge's cap still belongs to that tab. Expand
+    // other tabs one at a time rather than retaining every full key list.
+    let inbox = format!("{SPLIT_SCOPE}{}", scope.id);
     for s in saved {
-        for hit in &s.matches.hits {
+        let full;
+        let hits = if s.matches.more && !members.is_empty() {
+            let parsed = search::parse(&s.text, clock.now_ms, i64::from(clock.offset_s) * 1000);
+            full = st.inbox_search_keys(&parsed, &inbox, clock.now_ms)?;
+            &full
+        } else {
+            &s.matches.hits
+        };
+        for hit in hits {
             if let Some(m) = members.get_mut(&(hit.account.clone(), hit.conversation.clone())) {
                 m.saved.push(s.tab.id.clone());
             }
@@ -103,7 +118,8 @@ pub(crate) fn inspect(
             .collect::<Vec<_>>();
         for tab in tabs {
             let text = search_text::engine_text(&tab.query, &addresses);
-            let hits = search_keys(st, &scope, &text, clock)?;
+            let selected = matches!(&read, SplitRead::Page { split, .. } if split == &tab.id);
+            let hits = search_keys(st, &scope, &text, clock, selected)?;
             saved.push(SavedMatches {
                 tab,
                 text,
@@ -118,7 +134,7 @@ pub(crate) fn inspect(
         MailScope::Mailbox(MailboxId::new(mailbox))
     };
     match read {
-        SplitRead::Members(keys) => Ok(Answer::SplitMembers(membership(st, sc, &keys, &saved)?)),
+        SplitRead::Members(keys) => Ok(Answer::SplitMembers(membership(st, sc, &keys, &saved, clock)?)),
         SplitRead::Counts => {
             let mut counts: Vec<_> = groups(st, &q, sc)?
                 .groups
@@ -133,7 +149,7 @@ pub(crate) fn inspect(
                 })
                 .collect();
             for s in &saved {
-                let unread = s.unread(st, &scope, clock)?;
+                let unread = s.unread(st, &scope, clock, false)?;
                 counts.push(SplitCount {
                     id: s.tab.id.clone(),
                     name: s.tab.name.clone(),
@@ -193,46 +209,42 @@ pub(crate) fn inspect(
                     .collect::<Vec<_>>();
                 (rows, page.rows_total, false, page.next)
             } else {
-                let matches = if text.is_empty() {
-                    vec![]
+                let (mut matches, order) = if text.is_empty() {
+                    (vec![], None)
                 } else {
                     if !search_text::readable(&text) {
                         return Err(Fault::Invalid);
                     }
                     let p = search::parse(&text, clock.now_ms, i64::from(clock.offset_s) * 1000);
-                    st.inbox_search_keys(&p, &scope, clock.now_ms)?
+                    (st.inbox_search_keys(&p, &scope, clock.now_ms)?, p.filters.sort)
                 };
                 let found = if let Some(tab) = saved.iter().find(|s| s.tab.id == split) {
                     let mut found = if unread_only {
-                        tab.unread(st, &scope, clock)?
+                        tab.unread(st, &scope, clock, true)?
                     } else {
                         tab.matches.clone()
                     };
                     if !text.is_empty() {
-                        let keys: BTreeSet<_> = matches
-                            .into_iter()
-                            .map(|h| (h.account, h.conversation))
-                            .collect();
-                        found.hits.retain(|h| {
-                            keys.contains(&(h.account.clone(), h.conversation.clone()))
-                        });
+                        // Retain the saved tab's order unless the new query
+                        // explicitly orders its own matches.
+                        if order.is_some() {
+                            std::mem::swap(&mut matches, &mut found.hits);
+                        }
+                        let keys: HashSet<_> = matches.into_iter().collect();
+                        found.hits.retain(|h| keys.contains(h));
                     }
                     found
                 } else if q.route.tab.is_some() {
-                    let pairs: Vec<_> = matches
-                        .into_iter()
-                        .map(|h| (h.account, h.conversation))
-                        .collect();
-                    let mut hits = vec![];
+                    let pairs: Vec<_> = matches.iter().map(|h| (h.account.clone(), h.conversation.clone())).collect();
+                    let mut keep = HashSet::new();
                     for (key, facet, unread) in st.inbox_facets(sc, &pairs)? {
                         if builtin(&facet)? == split && (!unread_only || unread) {
-                            hits.push(Hit {
-                                account: key.account,
-                                conversation: key.id,
-                            });
+                            keep.insert(Hit { account: key.account, conversation: key.id });
                         }
                     }
-                    Matches { hits, more: false }
+                    // Facets come back in inbox order; the search owns the order here.
+                    matches.retain(|h| keep.contains(h));
+                    Matches { hits: matches, more: false }
                 } else {
                     return Err(Fault::Invalid);
                 };
@@ -249,7 +261,7 @@ pub(crate) fn inspect(
                 )
             };
             let keys = rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
-            let members = membership(st, sc, &keys, &saved)?;
+            let members = membership(st, sc, &keys, &saved, clock)?;
             Ok(Answer::SplitPage {
                 rows,
                 members,
@@ -282,7 +294,7 @@ pub(crate) fn message_scope(
             .flatten()
             .collect::<Vec<_>>();
         let text = search_text::engine_text(&tab.query, &addresses);
-        return Ok(search_keys(st, &scope, &text, clock)?
+        return Ok(search_keys(st, &scope, &text, clock, true)?
             .hits
             .into_iter()
             .map(|h| Key::new(h.account, h.conversation))

@@ -331,6 +331,16 @@ fn exact(mail: &Mail, t: i64) -> String {
     mail.clock().print_date(t)
 }
 
+/// Some servers report an encoded size; an expanded message has no size
+/// until the file is downloaded. Neither is evidence of an empty file.
+pub(crate) fn attachment_size(bytes: u64, estimated: bool) -> String {
+    match (bytes, estimated) {
+        (0, true) => "Size unknown".to_owned(),
+        (_, true) => format!("about {}", file_size(bytes)),
+        (_, false) => file_size(bytes),
+    }
+}
+
 /// A file's size as a person says it: "312 bytes", "86 KB", "2.0 MB", "4.0 GB", "Empty".
 pub(crate) fn file_size(bytes: u64) -> String {
     const K: f64 = 1024.0;
@@ -508,13 +518,12 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
         let unavailable = ready.is_none() && !a.cached && (offline || too_large);
         let opens = downloadable && busy.is_none() && !unavailable && failed.is_none_or(files::Why::retry);
         let n = here_bytes.unwrap_or(a.size);
-        // An IMAP size before fetching counts the encoding: "about".
-        let size = if n == 0 { "Empty".to_owned() } else if a.size_estimated && here_bytes.is_none() { format!("about {}", file_size(n)) } else { file_size(n) };
-        // Space on a web attachment: where it would open, said here and nowhere else.
+        let size = attachment_size(n, a.size_estimated && here_bytes.is_none());
+        // Web-like bytes can also belong to a file opened by another app.
         let noted = mail.file_note().is_some_and(|(nm, np)| *nm == id && *np == a.id);
         let meta = match (&busy, &why, &ready) {
             _ if noted && files::shortcut(&a.name, &a.mime) => "A shortcut to a web address: it doesn't open from mail. Save keeps it".to_owned(),
-            _ if noted => "Opens in your browser · Return opens it".to_owned(),
+            _ if noted => "No preview available · Return to open".to_owned(),
             (Some((got, Some(of))), _, _) if sized && *of > 0 && *got > 0 && got <= of => format!("Downloading {} of {}", file_size(*got), file_size(*of)),
             (Some((got, _)), _, _) if *got > 0 => format!("Downloading · {}", file_size(*got)),
             (Some(_), _, _) => "Downloading…".to_owned(),
@@ -1635,7 +1644,7 @@ fn paragraph<S: Host>(k: &Kit, s: &str, refs: &[(String, String)], font: TextSty
         t = t.link(Link::new(r.clone(), url.clone()).hover(LinkPaint::new().underline(i.accent)).help(shown.chars().take(120).collect::<String>()));
     }
     if !linked.links.is_empty() {
-        let menus = rune::popup_menu_supported();
+        let menus = !cfg!(target_arch = "wasm32");
         t = t.on_link(|s: &mut S, url: &str, tx: &mut Tx| s.html_event(HtmlViewEvent::OpenLink(url.to_owned()), tx));
         // A right-click on one (or the Menu key with the keys on it): the link's menu, with its words.
         if menus {
@@ -2116,7 +2125,7 @@ pub(super) fn drive_file_row<S: Host>(k: &Kit, spec: &str, idx: usize) -> El {
         .child(mark)
         .child(words)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.html_event(HtmlViewEvent::OpenLink(open_url.clone()), tx));
-    if rune::popup_menu_supported() {
+    if !cfg!(target_arch = "wasm32") {
         r = r.on_secondary_press(move |s: &mut S, p, tx| {
             s.html_event(HtmlViewEvent::Menu(inbox_html_rune::MenuAt { link: Some(menu_url.clone()), words: menu_words.clone(), selection: None, at: (p.x, p.y) }), tx);
         });
@@ -2458,7 +2467,7 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
     let when = mail.clock().list_date(h.date);
     // The actions fold into "More" before the sender's name would show fewer than ten
     // characters beside them and the date.
-    let buttons = 1 + if mail.directory().rights(&key.account).reply { 2 + usize::from(h.to.len() + h.cc.len() > 1) } else { 0 };
+    let buttons = 1 + if mail.directory().rights(&key.account).reply { 2 + usize::from(reply_group(m)) } else { 0 };
     let name_room = look.measure - 28.0 * buttons as f32 - 6.5 * when.chars().count() as f32 - 24.0;
     // In a narrow column a message's header is its sender, its time and one More (which holds
     // Reply, Reply all and Forward); the reply box below the conversation is where replying
@@ -2556,7 +2565,7 @@ fn sender_doubt(mail: &Mail, m: &ReaderMessage) -> Option<String> {
     None
 }
 
-/// The sender, every recipient with their address, and the exact time, under the header.
+/// The message's own headers, never the recipients inferred for a reply.
 fn details(k: &Kit, mail: &Mail, m: &ReaderMessage) -> El {
     let i = theme::ink(k.dark);
     let h = &m.header;
@@ -2566,15 +2575,22 @@ fn details(k: &Kit, mail: &Mail, m: &ReaderMessage) -> El {
         None => name.to_owned(),
     };
     let line = |label: &str, value: String| {
+        // Keep even a folded or malformed header in its own row.
+        let value = value.replace(['\r', '\n', '\t'], " ");
         row()
             .w_full()
-            .gap(12.0)
+            .gap(8.0)
             .items_start()
-            .child(text(label.to_owned()).font(ty::UI).color(i.faint).w(44.0).min_w(44.0))
-            .child(text(value).font(ty::UI).color(i.text).wrap().shrink().grow(1.0).selectable(true).selection_color(k.selection()))
+            .child(text(label.to_owned()).font(ty::UI).color(i.faint).w(84.0).min_w(84.0))
+            .child(text(value).font(ty::UI).color(i.text).wrap_anywhere().shrink().grow(1.0).selectable(true).selection_color(k.selection()))
     };
     let list = |ps: Vec<(&str, Option<&str>)>| ps.into_iter().map(|(n, a)| full(n, a)).collect::<Vec<_>>().join(", ");
     let mut c = col().key("details").w_full().gap(4.0).pt(2.0).selection_group(true).child(line("From", full(&h.from.name, h.from.address.as_deref())));
+    if m.headers.reply_to_unavailable {
+        c = c.child(line("Reply-To", "Unavailable".to_owned()));
+    } else if !m.headers.reply_to.is_empty() {
+        c = c.child(line("Reply-To", m.headers.reply_to.join(", ")));
+    }
     // Recipients that read as nothing aren't listed (as in the line above, `recipients`).
     let real = |name: &str, address: Option<&str>| !name.trim().is_empty() || address.is_some_and(|a| !a.trim().is_empty());
     let to: Vec<(&str, Option<&str>)> = h.to.iter().map(|p| (p.name.as_str(), p.address.as_deref())).filter(|(n, a)| real(n, *a)).collect();
@@ -2586,16 +2602,52 @@ fn details(k: &Kit, mail: &Mail, m: &ReaderMessage) -> El {
     if !cc.is_empty() {
         c = c.child(line("Cc", list(cc)));
     }
-    // No To or Cc with an address (a Bcc, undisclosed recipients): where it came, as the line
-    // above the details names it.
-    if let Some(at) = h.arrived_at.as_deref().map(str::trim).filter(|a| !a.is_empty() && fallback && !is_me(mail, m) && !is_draft(mail, m)) {
-        c = c.child(line("To", at.to_owned()));
+    if !m.bcc.is_empty() {
+        c = c.child(line("Bcc", m.bcc.join(", ")));
+    }
+    if let Some(delivered) = m.headers.delivered_to.as_ref().filter(|v| !v.is_empty()) {
+        c = c.child(line("Delivered-To", delivered.join(", ")));
+    } else if let Some(at) = h.arrived_at.as_deref().map(str::trim).filter(|a| !a.is_empty() && fallback && !is_me(mail, m) && !is_draft(mail, m)) {
+        // The receiving account needn't appear in any To or Cc header.
+        c = c.child(line("Received at", at.to_owned()));
+    }
+    c = c.child(line("Date", exact(mail, h.date)));
+    if m.headers.read_receipt_requested {
+        c = c.child(line("Read receipt", "Requested".to_owned()));
     }
     // Signed (an S/MIME or OpenPGP signature part): said, never "verified": Inbox doesn't check it.
     if let Some(kind) = h.attachments.iter().find_map(|f| files::signature_part(&f.name, &f.mime)) {
         c = c.child(line("Signed", format!("{kind} · not checked by Crypt")));
     }
-    c.child(line("Date", exact(mail, h.date)))
+    if let Some(id) = &m.headers.message_id_header {
+        c = c.child(line("Message-ID", id.clone()));
+    }
+    c
+}
+
+/// A provider may put a reply in a new conversation after a subject edit.
+/// The target is the earlier local message, never text from the email body.
+fn earlier_message<S: Host>(k: &Kit, key: &Key, m: &ReaderMessage) -> Option<El> {
+    let earlier = m.reply_context.as_ref().filter(|v| v.conversation != key.id)?;
+    let id = m.header.id.clone();
+    let i = theme::ink(k.dark);
+    let subject = title_of(&earlier.subject);
+    let label = format!("In reply to {subject}");
+    let b = row()
+        .key(format!("earlier-message-{id}"))
+        .role("link").label(label.clone()).help(label)
+        .min_h(28.0).px(6.0).ml(-6.0).gap(6.0).center_y().radius(6.0)
+        .min_w(0.0).shrink().focusable(true).focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text("In reply to").font(ty::META).color(i.muted).a11y_hidden())
+        .child(text(subject).font(ty::UI_MEDIUM).color(i.accent).truncate_fade().min_w(0.0).shrink().a11y_hidden())
+        .on_press_tx(move |s: &mut S, tx| s.send(Event::Link(crate::mail::links::Act::Earlier(id.clone())), tx));
+    Some(row().w_full().child(k.interactive(b)))
+}
+
+fn reply_group(m: &ReaderMessage) -> bool {
+    m.header.to.len() + m.header.cc.len() > 1 || m.reply_context.as_ref().is_some_and(|r| !r.missing.is_empty())
 }
 
 /// A message's own actions, always there for the keys and the eye but faint, darkening while
@@ -2605,7 +2657,7 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
     let i = theme::ink(k.dark);
     let id = m.header.id.clone();
     let can_reply = mail.directory().rights(&key.account).reply;
-    let group = m.header.to.len() + m.header.cc.len() > 1;
+    let group = reply_group(m);
     let html = mail.html_body(&id).is_some();
     let plain_label = if mail.is_plain(&id) || !in_html { w::SHOW_FORMATTED } else { w::SHOW_PLAIN };
     // Plain text with structure drawn (machine mail, Markdown) offers itself raw too.
@@ -2622,6 +2674,7 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
     // Everything a message offers, in one menu: what doesn't fit beside a narrow header, and
     // what's never shown there (the address, details, unsubscribing).
     let more = {
+        let conversation = key.clone();
         let target = id.clone();
         let unsub = mail.unsubscribe_of(&id).is_some() && mail.unsub_state(&id).is_none_or(|st| matches!(st, crate::mail::UnsubState::Failed(_)));
         let b = row()
@@ -2639,8 +2692,10 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
             .child(icon(&MORE, 14.0).color(i.faint).group_color(i.muted).a11y_hidden())
-            .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
-                use rune::{PopupItem, PopupMenu};
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                use crate::mail::browse::Act;
+                use crate::popup::Menu as PopupMenu;
+                use rune::PopupItem;
                 let mut menu = PopupMenu::new();
                 if folded && can_reply {
                     menu = menu.item(PopupItem::new("reply", w::REPLY));
@@ -2657,6 +2712,33 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
                     menu = menu.item(PopupItem::new("plain", w::title(structured_label, false))).separator();
                 }
                 menu = menu.item(PopupItem::new("details", w::title(w::MESSAGE_DETAILS, false))).item(PopupItem::new("copy", w::title(w::COPY_SENDER, false)));
+                let link = conversation.mail_link(Some(&target));
+                if link.is_some() {
+                    menu = menu.item(PopupItem::new("copy-message-link", "Copy Message Link"));
+                }
+                let mail = s.mail();
+                let mut files = None;
+                let mut from = None;
+                if *mail.reply() == Reply::Closed && !mail.composing_new() {
+                    if mail.summary(&conversation).is_some_and(|row| row.facts.attachment) {
+                        files = Some(Act::InConversation(conversation.clone()));
+                    }
+                    if let Some(message) = mail.reader().page.as_ref().and_then(|p| p.messages.iter().find(|m| m.header.id == target))
+                        && !is_me(mail, message)
+                        && let Some(address) = mail.sender_address(&target)
+                    {
+                        from = Some(Act::FromPerson { name: sender_name(mail, &conversation.account, message), address });
+                    }
+                }
+                if files.is_some() || from.is_some() {
+                    menu = menu.separator();
+                    if files.is_some() {
+                        menu = menu.item(PopupItem::new("files-here", "Files in this conversation"));
+                    }
+                    if from.is_some() {
+                        menu = menu.item(PopupItem::new("files-from", "Files from this sender"));
+                    }
+                }
                 if let Some((on, _)) = &trust {
                     menu = menu.item(PopupItem::new("trust", w::title(if *on { "Stop always showing images from this sender" } else { "Always show images from this sender" }, false)));
                 }
@@ -2665,7 +2747,7 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
                 }
                 let t = target.clone();
                 let trust = trust.clone();
-                tx.popup_menu(menu, "msg-more", move |s: &mut S, picked, tx| {
+                s.popup_menu(tx, menu, "msg-more", move |s: &mut S, picked, tx| {
                     let e = match picked.as_deref() {
                         Some("reply") => Event::ReplyTo(t.clone(), Mode::Reply),
                         Some("reply-all") => Event::ReplyTo(t.clone(), Mode::ReplyAll),
@@ -2674,6 +2756,12 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
                         Some("browser") => Event::OpenInBrowserOf(t.clone()),
                         Some("details") => Event::ToggleDetails(t.clone()),
                         Some("copy") => Event::CopySenderOf(t.clone()),
+                        Some("copy-message-link") => match &link {
+                            Some(url) => Event::Link(crate::mail::links::Act::Copy(url.clone(), "Message link")),
+                            None => return,
+                        },
+                        Some("files-here") if let Some(act) = &files => Event::Files(act.clone()),
+                        Some("files-from") if let Some(act) = &from => Event::Files(act.clone()),
                         Some("trust") => match &trust {
                             Some((on, _)) => Event::AllowImages(t.clone(), !on),
                             None => return,
@@ -2708,7 +2796,7 @@ fn message_actions<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, 
     }
     if mail.directory().rights(&key.account).reply {
         r = r.child(button("reply", &icons::REPLY, "Reply to this message".to_owned(), Event::ReplyTo(id.clone(), Mode::Reply)));
-        if m.header.to.len() + m.header.cc.len() > 1 {
+        if group {
             r = r.child(button("reply-all", &actions::REPLY_ALL, "Reply all to this message".to_owned(), Event::ReplyTo(id.clone(), Mode::ReplyAll)));
         }
         r = r.child(button("forward", &FORWARD, "Forward this message".to_owned(), Event::ReplyTo(id.clone(), Mode::Forward)));
@@ -2945,7 +3033,8 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
         (f.query.clone(), current, 0usize, find_ink(k))
     });
     FIND.with_borrow_mut(|f| *f = ctx);
-    let mut body = col().key("body-block").w_full().gap((look.body.line_height * 0.6).round());
+    let mut body = col().key("body-block").w_full().gap((look.body.line_height * 0.6).round())
+        .children(earlier_message::<S>(k, key, m));
     // An invitation's facts above its text (round 19); when they're the engine's whole reading,
     // the invitation's own page (Google's grid, Outlook's text) folds under them.
     let facts = mail.invitation(m);
@@ -3307,7 +3396,7 @@ fn reply_box<S: Host>(k: &Kit, to: &str, draft: Option<&str>, has_draft: bool, n
             (_, false, false, false) => format!("Reply to {to}"),
             (_, false, false, true) => format!("Reply to {to}, a no-reply address"),
         })
-        .shortcut_hint("R")
+        .shortcut_hint(crate::keybindings::hint("reply"))
         .w_full()
         .h(40.0)
         .px(INSET)
@@ -3353,7 +3442,7 @@ pub fn reaches_others(mail: &Mail, key: &Key) -> bool {
             let mut others: Vec<String> = std::iter::once(&h.from).chain(&h.to).chain(&h.cc).filter_map(|x| x.address.clone()).filter(|a| !mail.is_mine(a) && mail.own_account(a).is_none()).map(|a| a.to_ascii_lowercase()).collect();
             others.sort();
             others.dedup();
-            others.len() > 1
+            others.len() > 1 || m.reply_context.as_ref().is_some_and(|r| !r.missing.is_empty())
         })
     })
 }
@@ -3379,7 +3468,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     meta.extend(crate::parts::followup::byline(mail, key));
     meta.extend(crate::parts::quiet::byline(mail, key));
     let watched = mail.is_watched(key);
-    let mut byline = row().key("byline").gap(8.0).center_y();
+    let mut byline = row().key("byline").w_full().gap(8.0).center_y();
     let has_byline = !meta.is_empty() || watched;
     let mut spoken = meta.clone();
     if watched {
@@ -3387,7 +3476,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     }
     byline = byline.label(spoken.join(", "));
     if !meta.is_empty() {
-        byline = byline.child(text(meta.join("  ·  ")).font(ty::UI).color(i.muted).a11y_hidden());
+        byline = byline.child(text(meta.join("  ·  ")).font(ty::UI).color(i.muted).wrap().max_lines(2).shrink().min_w(0.0).a11y_hidden());
     }
     if watched {
         let pill = theme::craft::key(
@@ -3418,6 +3507,17 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     // whole subject under the pointer and in its heading's name.
     let title_font = if subject.chars().count() > 90 || (short && subject.chars().count() > 40) { reading::TITLE_NARROW } else { look.title };
     let heading = text(subject.clone()).font(title_font).color(i.text).wrap().max_lines(if short { 2 } else { 4 }).help(if short || subject.chars().count() > 160 { subject.clone() } else { String::new() }).selectable(true).role("heading").level(1).label(subject.clone());
+    let task = summary.and_then(|s| s.task.as_ref()).filter(|_| !short && mail.task_allowed(key)).map(|task| {
+        use crate::mail::tasks::Act;
+        let due = mail.clock().due_label(&task.due);
+        let label = if task.title == subject { format!("Task · {due}") } else { format!("{due} · {}", task.title) };
+        let edit = Event::Bound(key.clone(), Box::new(Event::Task(Act::Edit)));
+        let complete = Event::Task(Act::Complete(key.clone(), task.clone()));
+        row().key("reader-task").w_full().center_y().gap(4.0)
+            .child(text(label.clone()).font(ty::UI_MEDIUM).color(i.text).wrap().max_lines(2).grow(1.0).shrink().min_w(0.0).help(label))
+            .child(quiet_button::<S>(k, "reader-edit-task", "Edit", edit).label("Edit task"))
+            .child(quiet_button::<S>(k, "reader-done-task", "Done", complete).label("Complete task"))
+    });
     let title = col()
         .key("title")
         .w_full()
@@ -3427,7 +3527,8 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
         // Nothing to say under the title (one account, no reminder): no line. No gist or
         // overview under it ("Ana asks …", "Waiting on their answer since …"): the messages
         // say it themselves (Ryan, 2026-12-02).
-        .children((has_byline && !short).then_some(byline));
+        .children((has_byline && !short).then_some(byline))
+        .children(task);
     // A short window (split view, a laptop's half): the subject is one line in the action line
     // instead of a title block, so the message starts in the window's top third (74).
     let mut title = Some(title);
@@ -3734,13 +3835,22 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     let version = (crate::mail::key_str(key), mail.revisions().reader, facts, theme::look(), look.measure.to_bits(), look.body.size.to_bits(), shield::revision(), mail.directory().revision, html.revision, (mail.files().photos_ready(), crate::mail::faces::revision()));
     // (The reader's own revision covers its page, its focus and what's unfolded.)
     let open = matches!(mail.reply(), Reply::Open { thread } if thread == key);
-    let to = mail
-        .reader()
-        .page
-        .as_ref()
-        .filter(|p| p.key == *key)
-        .and_then(|p| p.messages.last())
+    let latest = mail.reader().page.as_ref().filter(|p| p.key == *key).and_then(|p| p.messages.last());
+    let (to, no_reply) = latest
         .map(|m| {
+            if m.headers.reply_to_unavailable {
+                return (String::new(), false);
+            }
+            // When the sender asks for replies elsewhere, show where a reply will actually go.
+            if !m.from_me && !m.headers.reply_to.is_empty() {
+                let sender = m.header.from.address.as_deref().unwrap_or_default();
+                let owned = crate::compose::own_addresses_of(mail.directory(), &key.account);
+                let (to, _) = inbox_api::reply_recipients(&owned, m.header.arrived_at.as_slice(), sender, &m.headers.reply_to, &[], &[], false);
+                let addresses = to.iter().map(|s| crate::compose::address_of(s)).collect::<Vec<_>>();
+                if !matches!(&addresses[..], [a] if a.eq_ignore_ascii_case(sender)) {
+                    return (addresses.join(", "), addresses.iter().any(|a| no_reply_address(a)));
+                }
+            }
             // Replying to one's own message goes to whoever it went to.
             // This account's own message (another of the person's accounts is someone to answer).
             let own = m.header.from.address.as_deref().and_then(|a| mail.own_account_for(a, &key.account)).is_some_and(|a| a.info.id == key.account);
@@ -3750,26 +3860,17 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
                 None => sender_name(mail, &key.account, m),
             });
             // A sender with neither name nor address: just "Reply".
-            if m.header.from.address.is_none() && m.header.from.name.trim().is_empty() && !own {
+            let label = if m.header.from.address.is_none() && m.header.from.name.trim().is_empty() && !own {
                 String::new()
             } else {
                 reply_name(&name, addr.as_deref())
-            }
+            };
+            (label, !is_me(mail, m) && addr.as_deref().is_some_and(no_reply_address))
         })
         .unwrap_or_default();
-    // A sender that takes no replies (no-reply@…) is said so in the box.
-    let no_reply = mail
-        .reader()
-        .page
-        .as_ref()
-        .filter(|p| p.key == *key)
-        .and_then(|p| p.messages.last())
-        .filter(|m| !is_me(mail, m))
-        .and_then(|m| m.header.from.address.as_deref())
-        .is_some_and(no_reply_address);
     // An account that can't send offers no reply box; nor does a conversation whose messages
     // aren't showing yet, or whose newest is the person's draft (pressing it carries on).
-    let last_draft = mail.reader().page.as_ref().filter(|p| p.key == *key).and_then(|p| p.messages.last()).is_some_and(|m| is_draft(mail, m));
+    let last_draft = latest.is_some_and(|m| is_draft(mail, m));
     let can_reply = mail.directory().rights(&key.account).reply;
     let composing = open && composer.draft.as_ref().is_some_and(|d| d.thread_key().as_ref() == Some(key));
     // The closed box waits for the messages and steps aside for a draft; the composer, once

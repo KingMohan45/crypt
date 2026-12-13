@@ -116,7 +116,11 @@ fn words(m: &Morning, clock: &inbox_core::LocalClock) -> (String, Vec<(Range<usi
         }
     }
     if !m.today.is_empty() {
-        let events: Vec<(String, String)> = m.today.iter().map(|n| (format!("{} at {}", if n.who.trim().is_empty() { crate::words::subject(&n.subject) } else { n.who.trim().to_owned() }, clock.time(n.at_ms)), id(n))).collect();
+        let events = m.today.iter().map(|n| {
+            let title = if n.who.trim().is_empty() { crate::words::subject(&n.subject) } else { n.who.trim().to_owned() };
+            let when = if n.all_day { title } else { format!("{title} at {}", clock.time(n.at_ms)) };
+            (when, id(n))
+        }).collect();
         sentence(&mut t, &mut links, "Today: ", events, ".");
     }
     if !m.back.is_empty() {
@@ -124,6 +128,14 @@ fn words(m: &Morning, clock: &inbox_core::LocalClock) -> (String, Vec<(Range<usi
         let when = joined(&m.back.iter().map(|n| clock.time(n.at_ms)).collect::<Vec<_>>());
         let verb = if back.len() == 1 { "comes" } else { "come" };
         sentence(&mut t, &mut links, "", back, &format!(" {verb} back at {when}."));
+    }
+    if !m.tasks.is_empty() {
+        let tasks = m.tasks.iter().map(|n| (crate::words::subject(&n.subject), id(n))).collect();
+        sentence(&mut t, &mut links, "Due: ", tasks, ".");
+    }
+    if !m.followups.is_empty() {
+        let followups = m.followups.iter().map(|n| (format!("{} at {}", crate::words::subject(&n.subject), clock.time(n.at_ms)), id(n))).collect();
+        sentence(&mut t, &mut links, "Follow up: ", followups, ".");
     }
     if m.waiting_total > 0 {
         // "Still waiting on your answer: Juliet, Grace, and 3 more." The phrase opens them all.
@@ -208,7 +220,7 @@ pub fn block(s: &App, k: &Kit) -> Option<El> {
     for (r, id) in &links {
         t = t.link(Link::new(r.clone(), id.clone()).hover(LinkPaint::new().underline(i.text)));
     }
-    let keys: Vec<(String, inbox_api::Key)> = m.overnight.iter().chain(&m.today).chain(&m.back).chain(&m.waiting).map(|n| (n.key.row_key(), n.key.clone())).collect();
+    let keys: Vec<(String, inbox_api::Key)> = m.items().map(|n| (n.key.row_key(), n.key.clone())).collect();
     t = t.on_link(move |s: &mut App, id: &str, tx: &mut Tx| {
         if id == WAITING {
             s.send(Event::FindWith("is:unanswered".to_owned()), tx);

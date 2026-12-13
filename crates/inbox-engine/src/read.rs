@@ -376,11 +376,22 @@ pub(super) fn run(
                         Answer::Body(st.html_original(&key.account, &key.id, &message)?)
                     }
                     Command::Locate(id) => Answer::Located(Key::new(st.thread_owner(&id)?, id)),
+                    Command::LocateMail { key, message } => {
+                        if let Some(id) = message
+                            && st.entry_conversation(&key.account, &id)?.as_ref() != Some(&key.id)
+                        {
+                            return Err(Fault::Invalid);
+                        }
+                        // The source need not be in the visible list. Bring its real
+                        // row for the reader's toolbar, including archived mail.
+                        let hit = inbox_store::search::Hit { account: key.account, conversation: key.id };
+                        Answer::Summaries(list::hit_rows(st, &[hit])?)
+                    }
                     Command::DraftRows { account, limit } => {
                         Answer::DraftRows(st.draft_rows(account.as_deref(), limit.clamp(1, 500))?)
                     }
                     Command::WatchEvents { after, limit, account, types } => {
-                        let (events, cursor, has_more) = st.watch_events(after, limit.clamp(1, 100), account.as_deref(), &types)?;
+                        let (events, cursor, has_more) = st.watch_events(after, limit.min(100), account.as_deref(), &types)?;
                         Answer::WatchEvents { events, cursor, has_more }
                     }
                     Command::SearchMessages { text, scope, remote_hits, after, limit, conversations, split, saved } => {
@@ -400,10 +411,16 @@ pub(super) fn run(
                         Answer::MessageHits { messages, total, rows, indexing: st.search_backlog()? }
                     }
                     Command::Search(q) => Answer::Search(list::search(st, &mut people, &q, LocalClock::now())?),
+                    Command::SearchSelection { text, scope, after } => snaps.selection(st, &text, &scope, &after, rev)?,
                     Command::SearchMail { text, scope, limit, after } => {
                         Answer::SearchPage(list::search_page(st, &mut snaps, &mut people, &text, &scope, limit, after.as_deref(), LocalClock::now(), rev)?)
                     }
                     Command::Know(k) => Answer::Know(crate::knowing::read(st, k)?),
+                    Command::Agenda { accounts, start_ms, end_ms } => {
+                        let clock = LocalClock::now();
+                        Answer::Agenda(st.agenda(&accounts, start_ms, end_ms, clock.at(0, 0, 0), |t| clock.resolve_wall(t))?)
+                    }
+                    Command::Tasks { account, after, limit } => Answer::Tasks(st.tasks(&account, after, limit)?),
                     Command::Files { text, scope, conversation, after, limit } => {
                         if text.len() > 1024 {
                             return Err(Fault::Invalid);
@@ -883,9 +900,16 @@ fn reader_page(
                 domain: f.domain,
             }).collect();
             let (header, from_raw, impostor) = guarded(store, &key.account, header, &owners);
-            let headers = store.message_headers(&key.account, &header.id)?;
+            let (headers, reference, bcc) = store.headers_and_reference(&key.account, &header.id)?;
+            let reply_context = match reference {
+                Some(mid) if impostor.is_none() && !inbox_store::text::relayed(&from_raw) =>
+                    store.reply_context(&key, &header, &mid, &owners)?,
+                _ => None,
+            };
             Ok(ReaderMessage {
                 headers,
+                bcc,
+                reply_context,
                 text,
                 from_me: !inbox_store::text::relayed(&from_raw)
                     && header
@@ -937,7 +961,7 @@ pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<ArrivalPa
     let mut cursor = after;
     let mut own: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut items = vec![];
-    let last = loop {
+    let (last, next_after) = loop {
         let remaining = limit - items.len();
         let (rows, newest) = st.arrivals(cursor, remaining)?;
         let complete = rows.len() < remaining || rows.last().is_none_or(|row| row.seq >= newest);
@@ -962,12 +986,13 @@ pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<ArrivalPa
                 preview: inbox_store::text::preview(&v.preview, 200),
                 arrived_ms: v.at_ms,
                 date_ms: v.date_ms,
+                category: v.category,
                 watched: v.watched,
             });
         }
         if complete || items.len() == limit {
-            break newest;
+            break (newest, (!complete).then_some(cursor));
         }
     };
-    Ok(ArrivalPage { items, last })
+    Ok(ArrivalPage { items, last, next_after })
 }

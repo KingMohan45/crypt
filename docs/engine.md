@@ -291,7 +291,9 @@ pub enum UnsubscribeHow { OneClick, Mail }
 
 ### Search
 - `SearchMail` pages from a snapshot taken on the first page (up to 1,000 conversations, `more` beyond): no page repeats or skips. Cursors are `search:<snapshot>:<offset>`; the 8 newest snapshots stay pageable, an older cursor answers `Stale` (search again). `SearchPage.changed`: mail changed since the first page (order kept, rows current, gone ones left out).
-- `SearchPage.rejected: [Rejected { token, reason }]`: `badDate`, `badAge`, `unknownIs`, `unknownHas`, `noSuchMailbox`. Those operators are left out of the query.
+- `SearchPage.rejected: [Rejected { token, reason }]`: `badDate`, `badAge`, `unknownIs`, `unknownHas` are left out of the query. A missing folder (`noSuchMailbox`), invalid Gmail category (`unknownCategory`) or invalid sort (`unknownSort`) matches nothing.
+- `sort:oldest` and `sort:newest` order local conversations by last activity before paging; messages and files use their message dates. Without an explicit order, text searches keep their usual ranking.
+- `category:primary|promotions|social|updates|forums` uses Gmail’s locally synced system labels. With `in:` or `label:`, a folder of that name takes precedence in its account.
 - `Matches.addresses: [AddressMatch { name, address, ranges }]` and `Matches.body: Option<Excerpt { text, ranges }>`.
 - The scope is applied in the query before the limit. The command menu's `Search` (six best, All mail) has no scope: "This mailbox" uses `SearchMail`.
 

@@ -44,7 +44,7 @@ pub(super) fn commands() -> Vec<Spec> {
     vec![
         spec(
             "read_message",
-            "Read one message without marking it read. Use account, conversation_id and message_id from search_messages, or a message id from read_conversation. Returns plain text, recipients, stored Message-ID, Reply-To, List-Unsubscribe and Delivered-To, file part IDs (including inline files), and optionally HTML.",
+            "Read one message without marking it read. Use account, conversation_id and message_id from search_messages, or a message id from read_conversation. Returns crypt_url (a local citation link), plain text, recipients, stored Message-ID, Reply-To, List-Unsubscribe and Delivered-To, file part IDs (including inline files), reply_context for an exact earlier message when available, and optionally HTML.",
             Tier::Read,
             object(read, &required),
             MailTool::Read,
@@ -209,7 +209,7 @@ impl MailTool {
         match self {
             Self::Read => {
                 let max = args["max_chars"].as_u64().unwrap_or(50_000) as usize;
-                let mut out = message(&item, max);
+                let mut out = message(&key, &item, max);
                 out["account"] = json!(key.account);
                 out["conversation"] = json!(key.id);
                 out["snippet"] = json!(item.header.preview);

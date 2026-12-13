@@ -101,7 +101,7 @@ fn sender(k: &Kit, t: &Summary, sent: bool) -> El {
     } else {
         (n > 1).then(|| text(n.to_string()).font(ty::META).color(i.faint))
     };
-    row().key("sender").gap(6.0).center_y().min_w(0.0).grow(1.0).shrink().child(name).children(count)
+    row().key("sender").gap(6.0).center_y().min_w(0.0).grow(1.0).shrink().child(name).children(count).children(super::filing_reason(k, t))
 }
 
 /// A conversation's row in Split view. `beside`: its conversation is the one the reader shows.
@@ -151,4 +151,56 @@ pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, sta
         .role("option")
         .label(thread_label(mail, t, look.marks))
         .description(super::thread_description(t))
+}
+
+/// A repeated-sender group row in Split view's two-line list column.
+pub fn feed_group_row(k: &Kit, mail: &Mail, g: &crate::mail::feed_groups::SenderGroup, look: RowLook, state: RowState) -> El {
+    let i = theme::ink(k.dark);
+    let unread = g.unread > 0;
+    let height = row_height(look.density);
+    let when = mail.clock().list_date(g.newest_ms);
+    let chevron = if g.expanded { &crate::icons::CHEVRON_DOWN } else { &crate::icons::CHEVRON_RIGHT };
+    let sender = row()
+        .key("sender")
+        .gap(6.0)
+        .center_y()
+        .min_w(0.0)
+        .grow(1.0)
+        .shrink()
+        .child(text(g.name.clone()).font(weight(ROW_TEXT, if unread { SENDER_UNREAD } else { SENDER_READ })).color(i.text).truncate().shrink().min_w(0.0))
+        .child(text(g.total.to_string()).font(ty::META).color(if g.expanded { i.muted } else { i.faint }))
+        .child(rune::icon(chevron, 12.0).color(if g.expanded { i.text } else { i.muted }));
+    let top = row()
+        .key("top")
+        .w_full()
+        .h(LINE)
+        .gap(10.0)
+        .center_y()
+        .child(sender)
+        .child(text(when.clone()).key("time").font(ty::META).color(i.faint).a11y_hidden());
+    let sub = if g.expanded {
+        if g.unread == g.total {
+            format!("{} unread", g.unread)
+        } else if g.unread > 0 {
+            format!("{} unread · {} total", g.unread, g.total)
+        } else {
+            format!("{} read", g.total)
+        }
+    } else {
+        g.latest_subject.clone()
+    };
+    let line = row()
+        .key("line")
+        .w_full()
+        .h(LINE)
+        .center_y()
+        .child(text(sub).key("subject").font(ROW_TEXT).color(if g.expanded { i.faint } else if unread { i.text } else { i.body }).truncate_fade().grow(1.0).shrink().min_w(0.0));
+    let words = col().key("text").grow(1.0).min_w(0.0).clip_rounded(0.0).gap(LINES_GAP).child(top).child(line);
+    let inner_h = height - 2.0 * FILL_INSET;
+    let content = row().key("body").w_full().h_full().pt(((inner_h - 2.0 * LINE - LINES_GAP) / 2.0).floor()).items_start().child(dot(k, unread, [f::dot(), LINE], 7.0)).child(words);
+    let inner = row().key("row").w_full().h(inner_h).pl(f::pad()).pr(f::end() - f::inset()).radius(theme::depth::row()).cursor(rune::Cursor::Pointer).child(content.a11y_hidden());
+    let inner = surface(k, inner, state, false);
+    let state_word = if g.expanded { "expanded" } else { "collapsed" };
+    let label = format!("{}, {} conversations, {} unread, {state_word}, newest {}, {when}", g.name, g.total, g.unread, g.latest_subject);
+    col().w_full().px(f::inset()).py(FILL_INSET).child(inner).arrives_whole().transition(rune::Transition::none()).role("option").label(label)
 }

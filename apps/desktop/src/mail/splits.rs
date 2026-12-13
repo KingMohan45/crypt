@@ -83,13 +83,19 @@ pub fn readable(query: &str) -> bool {
 /// operators' prefixes dropped, the quotes removed, the first letter capitalized, at most 24
 /// characters cut at a word ("from:stripe.com invoice" is "Stripe.com invoice").
 pub fn name_of(query: &str) -> String {
-    if let [t] = find::tokens(query).as_slice()
-        && matches!(t.op.as_deref(), Some("from" | "to"))
-        && let Some(org) = organisation(&t.value)
-    {
-        return cut(&capitalized(org), NAME_MAX);
+    let tokens = find::tokens(query);
+    if let [t] = tokens.as_slice() {
+        if let Some(choice) = t.op.as_deref().and_then(|op| inbox_api::RecipientFilter::of(op, &t.value)) {
+            return find::recipient_name(choice).to_owned();
+        }
+        if matches!(t.op.as_deref(), Some("from" | "to")) && let Some(org) = organisation(&t.value) {
+            return cut(&capitalized(org), NAME_MAX);
+        }
     }
-    let words: Vec<String> = find::tokens(query).into_iter().map(|t| t.value.trim().to_owned()).filter(|w| !w.is_empty()).collect();
+    let words: Vec<String> = tokens.into_iter().filter(|t| t.op.as_deref() != Some("sort")).map(|t| t.value.trim().to_owned()).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() && let Some(order) = find::active(query).sort {
+        return find::order_label(order).to_owned();
+    }
     let mut name = words.join(" ");
     if name.is_empty() {
         name = query.trim().replace('"', "");

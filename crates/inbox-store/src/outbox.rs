@@ -188,6 +188,36 @@ impl Store {
         act: &MailAction,
         now: i64,
     ) -> Result<Option<i64>> {
+        self.queue_one(a, thread, ids, act, now, |_, _| Ok(()))
+    }
+    /// Persist the wake-up and its move together: neither can survive a failed commit alone.
+    pub fn queue_snooze(
+        &mut self,
+        a: &str,
+        thread: &str,
+        ids: &[String],
+        label: &str,
+        until_ms: i64,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        let act = MailAction::Move { collection: label.to_owned() };
+        self.queue_one(a, thread, ids, &act, now, |tx, op| {
+            tx.execute(
+                "INSERT OR REPLACE INTO snoozes(a,conversation,until_ms,at_ms,label,op) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![a, thread, until_ms, now, label, op],
+            )?;
+            Ok(())
+        })
+    }
+    pub(super) fn queue_one(
+        &mut self,
+        a: &str,
+        thread: &str,
+        ids: &[String],
+        act: &MailAction,
+        now: i64,
+        record: impl FnOnce(&Transaction<'_>, i64) -> Result<()>,
+    ) -> Result<Option<i64>> {
         let rights = self.write_rights(a)?;
         let google = self.google_for_queue(a)?;
         let tx = self.db.transaction()?;
@@ -200,6 +230,7 @@ impl Store {
         if jobs == 0 {
             return refused.map_or(Ok(None), |why| Err(Error::Invalid(why)));
         }
+        record(&tx, op)?;
         dirty(&tx, a, thread)?;
         Self::publish(&tx, true)?;
         tx.commit()?;
@@ -344,7 +375,9 @@ impl Store {
         Ok(if v.is_empty() { vec![op] } else { v })
     }
     pub fn job(&self, id: i64) -> Result<Job> {
-        let mut j=self.db.query_row("SELECT j.j,g.id,g.a,j.entry,j.thread,j.verb,j.dest,j.state,j.inverse,(SELECT proof FROM move_witness WHERE move_witness.j=j.j),EXISTS(SELECT 1 FROM write_job k WHERE k.wait_for=j.j AND k.state='waiting'),j.reason FROM write_job j JOIN write_group g ON g.id=j.op WHERE j.j=?1",[id],|r|Ok(Job{detail:r.get::<_,Option<String>>(11)?.and_then(|v|v.strip_prefix("rejected:").map(str::to_owned)),reason:match r.get::<_,Option<String>>(11)?.as_deref(){Some(v) if v.starts_with("rejected")=>Some(ActionFailure::ServerRejected),Some("undo")=>Some(ActionFailure::UndoConflict),Some("state")=>Some(ActionFailure::StateConflict),_=>None},id:r.get(0)?,op:r.get(1)?,a:r.get(2)?,entry:r.get(3)?,thread:r.get(4)?,verb:r.get(5)?,dest:r.get(6)?,state:r.get(7)?,inverse:r.get(8)?,witness:r.get(9)?,undo_requested:r.get(10)?,patches:vec![]}))?;
+        // Only an inverse waiting for this particular write is an Undo.
+        // The Inbox step waiting for untrash belongs to the same restore.
+        let mut j=self.db.query_row("SELECT j.j,g.id,g.a,j.entry,j.thread,j.verb,j.dest,j.state,j.inverse,(SELECT proof FROM move_witness WHERE move_witness.j=j.j),EXISTS(SELECT 1 FROM write_job k WHERE k.wait_for=j.j AND k.inverse=j.j AND k.state='waiting'),j.reason FROM write_job j JOIN write_group g ON g.id=j.op WHERE j.j=?1",[id],|r|Ok(Job{detail:r.get::<_,Option<String>>(11)?.and_then(|v|v.strip_prefix("rejected:").map(str::to_owned)),reason:match r.get::<_,Option<String>>(11)?.as_deref(){Some(v) if v.starts_with("rejected")=>Some(ActionFailure::ServerRejected),Some("undo")=>Some(ActionFailure::UndoConflict),Some("state")=>Some(ActionFailure::StateConflict),_=>None},id:r.get(0)?,op:r.get(1)?,a:r.get(2)?,entry:r.get(3)?,thread:r.get(4)?,verb:r.get(5)?,dest:r.get(6)?,state:r.get(7)?,inverse:r.get(8)?,witness:r.get(9)?,undo_requested:r.get(10)?,patches:vec![]}))?;
         j.patches = self
             .db
             .prepare(
@@ -635,7 +668,11 @@ impl Store {
         // server's reason (round 9, the frame's note: it read as "changed on the server").
         // Round 13: a COPY the server didn't confirm (no MOVE, no COPYUID): refused, in the
         // person's words; the original stays where it was.
-        let (state, rejected) = if state == "copied-unconfirmed" { ("conflict", Some(COPY_UNCONFIRMED)) } else { (state, rejected) };
+        let (state, rejected) = match state {
+            "copied-unconfirmed" => ("conflict", Some(COPY_UNCONFIRMED)),
+            "move-in-both" => ("conflict", Some(inbox_api::mail::MOVE_IN_BOTH)),
+            _ => (state, rejected),
+        };
         let state = if state == "conflict" && rejected.is_some() { "rejected" } else { state };
         if !tx.query_row("SELECT EXISTS(SELECT 1 FROM write_job WHERE j=?1 AND state IN ('sending','uncertain','queued'))",[j.id],|r|r.get::<_,bool>(0))?{return Ok(false)}
         let e = if let Some(new) = replacement {
@@ -719,6 +756,7 @@ impl Store {
         )?;
         let inverse = tx.last_insert_rowid();
         let mut n = 0;
+        let mut reversed = false;
         for j in jobs.iter().rev() {
             // A later change the person has undone, and the undo that took it back, cancel out:
             // neither makes undoing this older change a conflict.
@@ -831,7 +869,16 @@ impl Store {
                 "satisfied" | "canceled" | "gone" | "conflict" | "rejected" => (),
                 _ => return Err(Error::Invalid("cannot undo dependent action")),
             }
+            reversed = true;
             dirty(&tx, a, &j.thread)?;
+        }
+        // A snooze always owns a single-thread group. A canceled queued move and a
+        // compensation both restore the inbox locally; a conflict alone restores nothing.
+        if reversed {
+            tx.execute(
+                "DELETE FROM snoozes WHERE a=?1 AND conversation=?2 AND op=?3 AND state='away'",
+                params![a, jobs[0].thread, op],
+            )?;
         }
         if n == 0 {
             tx.execute("DELETE FROM write_group WHERE id=?1", [inverse])?;
@@ -879,8 +926,7 @@ impl Store {
 pub(crate) const ARCHIVE_IN_TRASH: &str = "archive in trash";
 pub(crate) const ARCHIVE_IN_SPAM: &str = "archive in spam";
 pub(crate) const ALREADY_IN_TRASH: &str = "already in trash";
-/// Round 13: ServerRejected's detail for a COPY the server didn't confirm (no MOVE, no COPYUID).
-pub const COPY_UNCONFIRMED: &str = "Copied, but this server couldn't confirm it, so the original was left where it was";
+pub use inbox_api::mail::COPY_UNCONFIRMED;
 #[allow(clippy::too_many_arguments, reason = "a write job's columns, in one transaction")]
 fn insert(
     tx: &rusqlite::Connection,

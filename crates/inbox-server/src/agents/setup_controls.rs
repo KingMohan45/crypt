@@ -35,7 +35,7 @@ pub(super) fn commands() -> Vec<Spec> {
             description: "What a rule's conditions match in the inboxes now, without doing anything: up to 50 conversation keys, the total matched, and how many were looked at.",
             tier: Tier::Read,
             confirm: false,
-            schema: rule_args(),
+            schema: object(json!({ "rule": rule() }), &["rule"]),
             action: Action::Engine(|a| json!({ "DryRunRule": a["rule"] })),
         },
         Spec {
@@ -44,7 +44,7 @@ pub(super) fn commands() -> Vec<Spec> {
             description: "Keeps a rule: made under its id when new, replaced when revision is not older than the kept one. A rule that is on must have readable conditions and actions, and problems are refused.",
             tier: Tier::Manage,
             confirm: false,
-            schema: rule_args(),
+            schema: object(json!({ "rule": saved_rule() }), &["rule"]),
             action: Action::Engine(|a| json!({ "PutRule": a["rule"] })),
         },
         Spec {
@@ -313,12 +313,22 @@ pub(super) fn commands() -> Vec<Spec> {
     ]
 }
 
-/// One rule, exactly as `inbox_api::rules::Rule` travels.
+/// A rule the custom editor can create or preview.
 fn rule() -> Value {
+    let mut id = rule_id();
+    id["not"] = json!({ "const": inbox_api::rules::EXPIRED_OFFERS_ID });
     let condition = json!({ "oneOf": [
+        { "type": "object", "properties": { "is": { "const": "header" }, "value": {
+            "type": "object", "properties": {
+                "field": { "enum": ["from", "to", "cc", "toOrCc", "subject"] },
+                "test": { "enum": ["contains", "is", "begins", "ends"] },
+                "value": { "type": "string" }
+            }, "required": ["field", "test", "value"], "additionalProperties": false
+        } }, "required": ["is", "value"], "additionalProperties": false },
         { "type": "object", "properties": { "is": { "const": "from" }, "value": { "type": "string" } }, "required": ["is", "value"], "additionalProperties": false },
         { "type": "object", "properties": { "is": { "const": "to" }, "value": { "type": "string" } }, "required": ["is", "value"], "additionalProperties": false },
         { "type": "object", "properties": { "is": { "const": "subject" }, "value": { "type": "string" } }, "required": ["is", "value"], "additionalProperties": false },
+        { "type": "object", "properties": { "is": { "const": "body" }, "value": { "type": "string", "description": "Text in the first 128,000 characters of the downloaded message body, ignoring case. Excludes the subject and attachments." } }, "required": ["is", "value"], "additionalProperties": false },
         { "type": "object", "properties": { "is": { "const": "words" }, "value": { "type": "string" } }, "required": ["is", "value"], "additionalProperties": false },
         { "type": "object", "properties": { "is": { "const": "kind" }, "value": { "enum": ["person", "receipt", "delivery", "newsletter", "notification", "promotion", "social"] } }, "required": ["is", "value"], "additionalProperties": false },
         { "type": "object", "properties": { "is": { "const": "list" } }, "required": ["is"], "additionalProperties": false },
@@ -326,17 +336,21 @@ fn rule() -> Value {
         { "type": "object", "properties": { "is": { "const": "outreach" } }, "required": ["is"], "additionalProperties": false }
     ] });
     let action = json!({ "oneOf": [
+        { "type": "object", "properties": { "do": { "const": "move" }, "value": { "type": "string", "description": "Exact path of an existing custom folder or label." } }, "required": ["do", "value"], "additionalProperties": false },
         { "type": "object", "properties": { "do": { "const": "label" }, "value": { "type": "string" } }, "required": ["do", "value"], "additionalProperties": false },
         { "type": "object", "properties": { "do": { "const": "done" } }, "required": ["do"], "additionalProperties": false },
         { "type": "object", "properties": { "do": { "const": "star" } }, "required": ["do"], "additionalProperties": false },
         { "type": "object", "properties": { "do": { "const": "read" } }, "required": ["do"], "additionalProperties": false },
         { "type": "object", "properties": { "do": { "const": "remind" }, "value": { "type": "string" } }, "required": ["do", "value"], "additionalProperties": false },
+        { "type": "object", "properties": { "do": { "const": "important", "description": "Move to the Important split locally, without starring the message. Cannot be combined with quiet." } }, "required": ["do"], "additionalProperties": false },
         { "type": "object", "properties": { "do": { "const": "quiet" } }, "required": ["do"], "additionalProperties": false }
     ] });
     json!({
         "type": "object",
         "properties": {
-            "id": rule_id(),
+            "id": id,
+            "name": { "type": "string" },
+            "message_only": { "type": "boolean", "description": "Change only the matching message instead of its conversation. Not available for reminders, important or quiet." },
             "said": { "type": "string" },
             "when": { "type": "array", "items": condition },
             "then": { "type": "array", "items": action },
@@ -350,12 +364,25 @@ fn rule() -> Value {
     })
 }
 
-/// The argument a rule tool takes: `{"rule": …}`.
-fn rule_args() -> Value {
-    object(json!({ "rule": rule() }), &["rule"])
+/// Expiry is a fixed Settings switch, never a general action or a preview
+/// of every promotion. Keep its wire shape in sync with the engine template.
+fn saved_rule() -> Value {
+    let custom = rule();
+    let mut fixed = custom.clone();
+    let preset = inbox_api::rules::expired_offers(false);
+    fixed["description"] = json!("Move new unopened offers to Trash after a full grace day past their explicit last day. Turning this off cancels pending deadlines. Review with is:expired.");
+    let fields = &mut fixed["properties"];
+    fields["id"] = json!({ "const": preset.id });
+    fields["when"] = json!({ "const": preset.when });
+    fields["then"] = json!({ "const": preset.then });
+    fields["account"] = json!({ "const": null });
+    fields["said"] = json!({ "const": "" });
+    fields["name"] = json!({ "const": "" });
+    fields["message_only"] = json!({ "const": false });
+    json!({ "oneOf": [custom, fixed] })
 }
 
-/// A rule's id, as the app makes it: a uuid.
+/// A rule's id, as the app makes it: a UUID with an optional import index.
 fn rule_id() -> Value {
     json!({ "type": "string", "minLength": 1, "maxLength": 128, "pattern": RULE })
 }

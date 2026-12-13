@@ -68,8 +68,8 @@ impl Store {
             .optional()?;
         let Some(mut u) = row.and_then(|(h, p)| h.and_then(|h| parse(&h, p))) else { return Ok(None) };
         let kept: bool = self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='unsubscribed')")?.query_row([], |r| r.get(0))?;
-        if kept && let Some(sender) = self.db.prepare_cached("SELECT lower(endpoint) FROM entries WHERE a=?1 AND id=?2")?.query_row([a, entry], |r| r.get::<_, Option<String>>(0)).optional()?.flatten()
-            && let Some((at, how)) = self.db.prepare_cached("SELECT at_ms,how FROM unsubscribed WHERE a=?1 AND sender=?2 AND list=?3")?.query_row([a, &sender, &list_key(&u)], |r| Ok((r.get(0)?, r.get(1)?))).optional()? {
+        if kept && let Some((sender, list)) = self.unsubscribe_target(a, entry, &u)?
+            && let Some((at, how)) = self.db.prepare_cached("SELECT at_ms,how FROM unsubscribed WHERE a=?1 AND sender=?2 AND list=?3")?.query_row([a, &sender, &list], |r| Ok((r.get(0)?, r.get(1)?))).optional()? {
                 u.done_ms = Some(at);
                 u.done_how = Some(how);
             }
@@ -79,11 +79,26 @@ impl Store {
         self.db.execute_batch("CREATE TABLE IF NOT EXISTS unsubscribed(a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,sender TEXT NOT NULL,list TEXT NOT NULL,at_ms INTEGER NOT NULL,how TEXT NOT NULL,PRIMARY KEY(a,sender,list)) WITHOUT ROWID")?;
         Ok(())
     }
+    /// A held message isn't a completed unsubscribe. Don't offer a second
+    /// request while the first is waiting for a definite outcome.
+    pub fn unsubscribe_pending(&self, a: &str, sender: &str, list: &str) -> Result<bool> {
+        if !self.db.prepare_cached("SELECT 1 FROM pragma_table_info('submission') WHERE name='unsubscribe_sender'")?.exists([])? {
+            return Ok(false);
+        }
+        Ok(self.db.prepare_cached("SELECT 1 FROM submission WHERE a=?1 AND unsubscribe_sender=?2
+            AND unsubscribe_list=?3 AND state IN ('held','submitting','uncertain','unconfirmed')")?
+            .exists([a, sender, list])?)
+    }
+    pub fn unsubscribe_target(&self, a: &str, entry: &str, u: &Unsubscribe) -> Result<Option<(String, String)>> {
+        let sender = self.db.prepare_cached("SELECT lower(trim(endpoint)) FROM entries WHERE a=?1 AND id=?2")?
+            .query_row([a, entry], |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
+        Ok(sender.map(|s| (s, list_key(u))))
+    }
     /// A finished unsubscribe, remembered for the sender and list across relaunches.
     pub fn unsubscribed(&self, a: &str, entry: &str, how: &str, now: i64) -> Result<()> {
         let Some(u) = self.unsubscribe(a, entry)? else { return Ok(()) };
-        let Some(sender) = self.db.query_row("SELECT lower(endpoint) FROM entries WHERE a=?1 AND id=?2", [a, entry], |r| r.get::<_, Option<String>>(0)).optional()?.flatten() else { return Ok(()) };
-        self.db.execute("INSERT OR REPLACE INTO unsubscribed VALUES(?1,?2,?3,?4,?5)", rusqlite::params![a, sender, list_key(&u), now, how])?;
+        let Some((sender, list)) = self.unsubscribe_target(a, entry, &u)? else { return Ok(()) };
+        self.db.execute("INSERT OR REPLACE INTO unsubscribed VALUES(?1,?2,?3,?4,?5)", rusqlite::params![a, sender, list, now, how])?;
         Ok(())
     }
 }

@@ -13,6 +13,8 @@ use crate::mail::{Event, Mail};
 
 pub trait Host: 'static {
     fn mail(&self) -> &Mail;
+    /// A picker or context menu, native where supported and a Rune menu otherwise.
+    fn popup_menu(&mut self, tx: &mut Tx, menu: crate::popup::Menu, anchor: impl Into<rune::PopupAnchor>, pick: impl FnOnce(&mut Self, Option<&str>, &mut Tx) + 'static) where Self: Sized;
     /// Steps the mail and runs the effects it returns.
     fn send(&mut self, event: Event, tx: &mut Tx);
     /// The same, from a handler that has no `Tx` (a dialog's close); effects that need one wait.

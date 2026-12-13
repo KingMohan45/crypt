@@ -4,7 +4,7 @@
 use std::sync::RwLock;
 
 use inbox_core::keybindings::{self, KeybindingsConfig, KeymapPreset};
-use inbox_core::{Hotkey, Key};
+use inbox_core::Hotkey;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ static STATE: RwLock<State> = RwLock::new(State {
 /// Load `<profile>/keys.json` at app startup.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn start(profile: &Path) {
-    let loaded = load_from(profile);
+    let loaded = inbox_server::agents::read_keybindings(profile).unwrap_or_default();
     if let Ok(mut guard) = STATE.write() {
         guard.profile = Some(profile.to_path_buf());
         guard.config = loaded;
@@ -37,21 +37,16 @@ pub fn start(profile: &Path) {
 
 /// Reload `<profile>/keys.json` after a remote/MCP preference change.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn reload() {
-    let profile = STATE
-        .read()
-        .ok()
-        .and_then(|g| g.profile.clone());
-    if let Some(dir) = profile {
-        let loaded = load_from(&dir);
-        if let Ok(mut guard) = STATE.write() {
-            guard.config = loaded;
-        }
+pub fn reload() -> bool {
+    let Ok(mut guard) = STATE.write() else { return false };
+    let Some(dir) = &guard.profile else { return false };
+    let Ok(loaded) = inbox_server::agents::read_keybindings(dir) else { return false };
+    if loaded == guard.config {
+        return false;
     }
+    guard.config = loaded;
+    true
 }
-
-#[cfg(target_arch = "wasm32")]
-pub fn reload() {}
 
 pub fn current() -> KeybindingsConfig {
     STATE
@@ -74,133 +69,143 @@ pub fn keys_for(id: &str) -> Vec<Hotkey> {
         .unwrap_or_else(|_| KeybindingsConfig::default().keys_for(id))
 }
 
-pub fn primary_key(id: &str, fallback: Hotkey) -> Hotkey {
-    keys_for(id).into_iter().next().unwrap_or(fallback)
+pub fn primary(id: &str) -> Option<Hotkey> {
+    keys_for(id).into_iter().next()
+}
+
+/// Gmail assigns distinct keys to the two directions. An explicit override
+/// replaces that pair with the person's ordinary toggle shortcut(s).
+pub fn gmail_read_keys() -> Option<[Hotkey; 2]> {
+    let state = STATE.read().ok()?;
+    let cfg = &state.config;
+    if cfg.preset != KeymapPreset::Gmail || cfg.overrides.contains_key("read") {
+        return None;
+    }
+    cfg.keys_for("read").try_into().ok()
+}
+
+pub fn read_key(read: bool) -> Option<Hotkey> {
+    gmail_read_keys().map(|pair| pair[usize::from(read)]).or_else(|| primary("read"))
+}
+
+pub fn hint(id: &str) -> String {
+    primary(id).as_ref().map(crate::keys::label).unwrap_or_default()
+}
+
+pub fn matches(id: &str, key: Hotkey) -> bool {
+    STATE.read().is_ok_and(|g| g.config.matches(id, key))
+}
+
+/// A custom app chord must not act on the row behind a text field. Settings
+/// remains reachable there, just as it is with its standard shortcut.
+pub fn custom_mail_key(key: Hotkey) -> bool {
+    STATE.read().is_ok_and(|s| s.config.overrides.keys().any(|id| id != "settings" && s.config.matches(id, key)))
 }
 
 pub fn is_letter_command(key: Hotkey) -> bool {
-    STATE
-        .read()
-        .map(|g| g.config.is_letter_command(key))
-        .unwrap_or(false)
+    STATE.read().is_ok_and(|g| g.config.is_letter_command(key))
 }
 
-pub fn set_preset(preset: KeymapPreset) {
-    let snapshot = if let Ok(mut guard) = STATE.write() {
-        guard.config.preset = preset;
-        Some((
-            guard.config.clone(),
-            #[cfg(not(target_arch = "wasm32"))]
-            guard.profile.clone(),
-        ))
-    } else {
-        None
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some((cfg, Some(dir))) = snapshot {
-        let _saved = save_to(&dir, &cfg);
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _unused = snapshot;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Group {
+    #[default]
+    Actions,
+    Reader,
+    Mailbox,
 }
 
-pub fn set_override(id: &str, keys: Option<Vec<String>>) -> bool {
-    let snapshot = if let Ok(mut guard) = STATE.write() {
-        if !guard.config.set_override(id, keys) {
-            return false;
+impl Group {
+    pub fn includes(self, category: &str) -> bool {
+        self == match category {
+            "Actions" => Self::Actions,
+            "Reader" | "Conversation" => Self::Reader,
+            _ => Self::Mailbox,
         }
-        Some((
-            guard.config.clone(),
-            #[cfg(not(target_arch = "wasm32"))]
-            guard.profile.clone(),
-        ))
-    } else {
-        return false;
-    };
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Actions => "Actions",
+            Self::Reader => "Reader",
+            Self::Mailbox => "Mailbox",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edit {
+    Group(Group),
+    Record(&'static str),
+    Cancel,
+    Bind(Option<Hotkey>),
+    Disable,
+    Restore,
+    Preset(KeymapPreset),
+    Reset,
+}
+
+#[derive(Default)]
+pub struct Editor {
+    pub group: Group,
+    pub recording: Option<&'static str>,
+    pub issue: Option<String>,
+}
+
+impl Editor {
+    pub fn apply(&mut self, edit: Edit) {
+        self.issue = None;
+        match edit {
+            Edit::Record(id) => self.recording = Some(id),
+            Edit::Cancel => self.recording = None,
+            Edit::Group(group) => {
+                self.recording = None;
+                self.group = group;
+            }
+            _ => match change(self.recording, edit) {
+                Ok(()) => self.recording = None,
+                Err(why) => self.issue = Some(why),
+            },
+        }
+    }
+}
+
+/// Commit to the profile before publishing. A failed change must leave both the
+/// shortcuts and the displayed preset as they were.
+fn change(recording: Option<&str>, edit: Edit) -> Result<(), String> {
+    let failure = "Couldn’t save shortcuts.";
+    let mut state = STATE.write().map_err(|_| failure)?;
+    let mut next = state.config.clone();
+    match edit {
+        Edit::Preset(p) => next.preset = p,
+        Edit::Reset => next.overrides.clear(),
+        _ => {
+            let Some(id) = recording else { return Ok(()) };
+            let value = match edit {
+                Edit::Restore => None,
+                Edit::Disable => Some(Vec::new()),
+                Edit::Bind(Some(key)) => {
+                    if next.matches(id, key) {
+                        return Ok(());
+                    }
+                    if crate::contributed::is_key(key) {
+                        return Err(format!("{} is reserved.", crate::keys::label(&key)));
+                    }
+                    Some(vec![keybindings::format_hotkey(key)])
+                }
+                _ => return Err("Try a letter, number or symbol.".into()),
+            };
+            if !next.set_override(id, value) {
+                return Err("Try a letter, number or symbol.".into());
+            }
+        }
+    }
+    if let Some(problem) = next.conflict(&state.config) {
+        return Err(problem.describe(|key| crate::keys::label(&key)));
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((cfg, Some(dir))) = snapshot {
-        let _saved = save_to(&dir, &cfg);
+    if let Some(dir) = &state.profile {
+        inbox_server::agents::replace_keybindings(dir, &state.config, &next).map_err(|_| failure)?;
     }
-    #[cfg(target_arch = "wasm32")]
-    let _unused = snapshot;
-    true
-}
-
-pub fn reset_overrides() {
-    let snapshot = if let Ok(mut guard) = STATE.write() {
-        guard.config.overrides.clear();
-        Some((
-            guard.config.clone(),
-            #[cfg(not(target_arch = "wasm32"))]
-            guard.profile.clone(),
-        ))
-    } else {
-        None
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some((cfg, Some(dir))) = snapshot {
-        let _saved = save_to(&dir, &cfg);
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _unused = snapshot;
-}
-
-/// Format a command's resolved first hotkey as human-readable keycaps string (or "Unbound").
-pub fn display_primary(id: &str) -> String {
-    match keys_for(id).first() {
-        Some(h) => crate::keys::label(h),
-        None => "Off".to_owned(),
-    }
-}
-
-/// Cycle through preset-safe alternative shortcuts for Settings › Keyboard quick editing.
-pub fn cycle_override(id: &str) {
-    let candidates: &[&str] = match id {
-        "pin" => &["p", "shift+p", "cmd+shift+p"],
-        "watch" => &["w", "shift+w", "cmd+shift+w"],
-        "archive" => &["e", "y", "cmd+e"],
-        "remind" => &["h", "b", "shift+h"],
-        "read" => &["u", "shift+u", "m"],
-        "mute" => &["shift+m", "m", "cmd+shift+m"],
-        "star" => &["s", "shift+s", "cmd+s"],
-        "delete" => &["#", "delete", "cmd+backspace"],
-        _ => return,
-    };
-    let current = keys_for(id)
-        .first()
-        .map(|h| keybindings::format_hotkey(*h))
-        .unwrap_or_default();
-    let idx = candidates
-        .iter()
-        .position(|c| *c == current)
-        .map_or(0, |i| (i + 1) % candidates.len());
-    let next = candidates[idx];
-    let _ok = set_override(id, Some(vec![next.to_owned()]));
-}
-
-/// Convenience shortcut for plain key fallback.
-pub const fn ch(c: char) -> Hotkey {
-    Hotkey::plain(Key::Char(c))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn load_from(profile: &Path) -> KeybindingsConfig {
-    let path = keybindings::file_path(profile);
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<KeybindingsConfig>(&bytes)
-            .map(keybindings::into_clean)
-            .unwrap_or_default(),
-        Err(_) => KeybindingsConfig::default(),
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn save_to(profile: &Path, cfg: &KeybindingsConfig) -> std::io::Result<()> {
-    std::fs::create_dir_all(profile)?;
-    let path = keybindings::file_path(profile);
-    let tmp = profile.join(format!(".{}.tmp", keybindings::FILE_NAME));
-    let bytes = serde_json::to_vec_pretty(cfg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, bytes)?;
-    inbox_platform::atomic_replace(&tmp, &path)
+    state.config = next;
+    Ok(())
 }

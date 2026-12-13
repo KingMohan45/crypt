@@ -996,8 +996,13 @@ impl Worker {
             crate::log::ok_or_note("looked after a pause", self.looked(&a));
         }
         // The history followed to its end (not only the newest looked at): the provider is read.
-        if self.peers.is_some() && !head.behind && result.as_ref().is_ok_and(|d| d.complete) {
-            self.read_to_its_end(&a);
+        if !head.behind && result.as_ref().is_ok_and(|d| d.complete) {
+            if self.peers.is_some() {
+                self.read_to_its_end(&a);
+            }
+            if self.google_clients.contains_key(&a) {
+                crate::log::ok_or_note("expired offers", self.expire_offers(&a));
+            }
         }
         let result = result.and_then(|d| {
             self.store

@@ -197,6 +197,8 @@ install -m 644 "$root/apps/desktop/assets/Inbox-192.png" "$pkg/usr/share/icons/h
 install -m 644 "$desktop_deb" "$pkg/usr/share/applications/ly.anoma.inbox.desktop"
 mkdir -p "$pkg/usr/share/crypt"
 cp -R "$web" "$pkg/usr/share/crypt/web"
+# winit loads the X11 keyboard bridge at runtime, so ldd and automatic RPM
+# dependency discovery miss it. libxkbcommon alone only covers Wayland.
 cat > "$pkg/DEBIAN/control" <<EOF
 Package: inbox
 Version: $version
@@ -204,7 +206,7 @@ Section: mail
 Priority: optional
 Architecture: $deb_arch
 Maintainer: Crypt <inbox@anoma.ly>
-Depends: libc6, libfontconfig1, libvulkan1 | libgl1, libxkbcommon0, xdg-utils
+Depends: libc6, libfontconfig1, libvulkan1 | libgl1, libxkbcommon0, libxkbcommon-x11-0, xdg-utils
 Description: Crypt desktop email client
 EOF
 cat > "$pkg/DEBIAN/postinst" <<'EOF'
@@ -545,7 +547,7 @@ Version: %{inbox_version}
 Release: 1
 Summary: Crypt desktop email client
 License: MIT
-Requires: glibc, fontconfig, (vulkan-loader or libglvnd-glx), libxkbcommon, xdg-utils
+Requires: glibc, fontconfig, (vulkan-loader or libglvnd-glx), libxkbcommon, libxkbcommon-x11, xdg-utils
 %description
 Crypt desktop email client.
 %install

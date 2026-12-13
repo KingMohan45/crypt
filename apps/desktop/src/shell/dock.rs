@@ -51,7 +51,11 @@ pub fn shown(mail: &Mail) -> bool {
 /// How far the bar and the room round it reach up from the window's foot, for what else stands
 /// there (the notice) to keep clear of it.
 pub fn reach(mail: &Mail) -> f32 {
-    if shown(mail) { HEIGHT + FOOT } else { 0.0 }
+    if !shown(mail) {
+        return 0.0;
+    }
+    let extra = mail.picking() && mail.more_to_pick().is_some() && (mail.split_on() || f::width() < 720.0 + 2.0 * (INSET + RADIUS));
+    HEIGHT + FOOT + if extra { f::target() + 4.0 } else { 0.0 }
 }
 
 /// The bar, centred over `region` (left edge, width) at the window's foot, for the window's top
@@ -71,18 +75,25 @@ pub fn layer(s: &App, region: (f32, f32)) -> Option<El> {
     // the dark look's in a light window.
     let kit = crate::parts::commands::look_kit();
     let k = &kit;
-    let content = match super::places::selection_bar(s, k) {
+    let (x, w) = region;
+    // Keep a gutter inside the list even with the divider pulled all the way in.
+    let room = w - 2.0 * (INSET + RADIUS);
+    let content = match super::places::selection_bar(s, k, room) {
         Some(picks) => picks,
         None => {
             let update = crate::native::update_state(s) == crate::native::Update::Ready;
-            row().key("dock-rest").gap(4.0).center_y().transition(fade()).child(ask(k)).children(agents(k, mail)).children(update.then(|| restart(k)))
+            let mut rest = row().key("dock-rest").gap(4.0).center_y().transition(fade());
+            if mail.split_on() {
+                rest = rest.max_w(room);
+            }
+            rest.child(ask(k)).children(agents(k, mail)).children(update.then(|| restart(k)))
         }
     };
     let bar = row()
         .key("dock")
         .role("toolbar")
         .label("Actions")
-        .h(HEIGHT)
+        .min_h(HEIGHT)
         .padding(INSET)
         .center_y()
         .animated_changes()
@@ -92,7 +103,6 @@ pub fn layer(s: &App, region: (f32, f32)) -> Option<El> {
         .transition(rune::Transition::none())
         .child(content);
     let bar = theme::depth::float(bar, k.dark, RADIUS).transition(fade());
-    let (x, w) = region;
     // The layer itself takes no presses: only the bar in it does.
     let layer = col().key("dock-layer").w_full().h_full().justify_end().items_center().pb(FOOT + f::safe()[2]).transition(rune::Transition::none()).instant_changes().child(bar);
     let room = super::turn::dock_fade(col().key("dock-room").absolute(x, 0.0).w(w).h_full().transition(rune::Transition::none()).child(layer), covered);
@@ -119,6 +129,8 @@ fn ask(k: &Kit) -> El {
         .shortcut_hint(crate::keys::label(&hotkey))
         .h(HEIGHT - 2.0 * INSET)
         .w(if f::phone() { 220.0 } else { 300.0 })
+        .shrink()
+        .min_w(32.0)
         .pl(11.0)
         .pr(6.0)
         .gap(9.0)

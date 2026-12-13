@@ -192,19 +192,13 @@ impl Store {
         // A message that went: the person's own address in From, an alias, or placed in Sent;
         // and not a draft, which wins over Sent.
         let wrote = format!("((coalesce(ac.endpoint=e.endpoint COLLATE NOCASE,0){aliases}) OR EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='sent')) AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='drafts')");
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='correspondent')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            let version = tx.query_row("SELECT coalesce((SELECT max(v) FROM people_version),0)", [], |r| r.get::<_, i64>(0))?;
-            // Round 4: folded terms, written-to counts, the person's own addresses out. Rebuilt
-            // once from the mail here (correspondents only; seconds at 100,000 messages).
-            if version < 2 {
-                tx.execute_batch("DELETE FROM correspondent_term; DELETE FROM correspondent_sent; DELETE FROM correspondent; DROP INDEX IF EXISTS correspondent_rank; DROP INDEX IF EXISTS correspondent_match; DROP TABLE correspondent_term; DROP TABLE correspondent_sent; DROP TABLE correspondent;")?;
-                tx.commit()?;
-                return self.init_people();
-            }
+        let existing = tx.prepare("SELECT 1 FROM sqlite_master WHERE name='correspondent'")?.exists([])?;
+        let version = tx.query_row("SELECT coalesce(max(v),0) FROM people_version", [], |r| r.get::<_, i64>(0))?;
+        if existing && version < 2 {
+            // Keep the old index until its replacement commits, even on a failed rebuild.
+            tx.execute_batch("DROP TABLE correspondent_term; DROP TABLE correspondent_sent; DROP TABLE correspondent;")?;
+        }
+        if existing && version >= 2 {
             // A draft is never a message that went. Clear a row a draft alone marked written, and
             // only when every writing it remembers is one of those drafts' days: a real send whose
             // message is gone on another day, or a Bcc'd one (kept with the message), keeps it. A
@@ -221,34 +215,13 @@ impl Store {
                 tx.execute(&format!("INSERT INTO draft_recipient {drafts}"), [])?;
                 tx.execute(&format!("INSERT INTO draft_day {days}"), [])?;
                 tx.execute(&format!("INSERT INTO went_recipient {went} AND (e.a,lower(r.endpoint)) IN (SELECT a,address FROM draft_recipient)"), [])?;
-                // A Bcc is not in recipients: the message's kept Bcc and the accepted submission
-                // say who it reached.
-                if tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('compose_headers') WHERE name='bcc')", [], |r| r.get::<_, bool>(0))? {
-                    let mut bcc = tx.prepare("SELECT h.a,h.bcc FROM compose_headers h WHERE h.bcc IS NOT NULL AND EXISTS(SELECT 1 FROM memberships m JOIN collections c ON (c.a,c.id)=(m.a,m.box) WHERE (m.a,m.entry)=(h.a,h.entry) AND c.role='sent') AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON (c.a,c.id)=(m.a,m.box) WHERE (m.a,m.entry)=(h.a,h.entry) AND c.role='drafts')")?;
-                    let mut rows = bcc.query([])?;
-                    while let Some(r) = rows.next()? {
-                        let (Some(a), Some(raw)) = (text(r.get_ref(0)?), text(r.get_ref(1)?)) else { continue };
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                            for value in json_strings(&v) {
-                                mark_went(&tx, &a, &value)?;
-                            }
-                        }
+                // A Bcc is not in recipients. Both stored Sent copies and accepted drafts count.
+                historical_blind(&tx, |a, _, copies| {
+                    for copy in copies {
+                        mark_went(&tx, a, copy)?;
                     }
-                }
-                if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='submission')", [], |r| r.get::<_, bool>(0))? {
-                    let mut bcc = tx.prepare("SELECT s.a,s.draft FROM submission s WHERE s.state='accepted'")?;
-                    let mut rows = bcc.query([])?;
-                    while let Some(r) = rows.next()? {
-                        let (Some(a), Some(raw)) = (text(r.get_ref(0)?), text(r.get_ref(1)?)) else { continue };
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-                            && let Some(bcc) = v.pointer("/fields/bcc")
-                        {
-                            for value in json_strings(bcc) {
-                                mark_went(&tx, &a, &value)?;
-                            }
-                        }
-                    }
-                }
+                    Ok(())
+                })?;
                 tx.execute("DELETE FROM draft_recipient WHERE (a,address) IN (SELECT a,address FROM went_recipient)", [])?;
                 tx.execute("DELETE FROM draft_recipient WHERE (a,address) NOT IN (SELECT a,address FROM correspondent_sent)", [])?;
                 tx.execute("DELETE FROM draft_recipient WHERE EXISTS (SELECT 1 FROM correspondent_sent s WHERE s.a=draft_recipient.a AND s.address=draft_recipient.address AND NOT EXISTS (SELECT 1 FROM draft_day d WHERE d.a=s.a AND d.address=s.address AND d.day=s.day))", [])?;
@@ -294,20 +267,7 @@ impl Store {
                 add.execute(params![r.get::<_, String>(0)?, r.get::<_, String>(1)?, t.div_euclid(86_400_000)])?;
             }
         }
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='submission')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            let mut stmt=tx.prepare("SELECT a,due,v.value FROM submission,json_each(draft,'$.fields.bcc') v WHERE state='accepted'")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let recipient: String = r.get(2)?;
-                if let Some((name, addr)) = inbox_mail::actor(&recipient) {
-                    index(&tx, &r.get::<_, String>(0)?, &name, &addr, r.get(1)?, true)?;
-                }
-            }
-        }
+        historical_blind(&tx, |a, at, copies| blind(&tx, a, copies, at))?;
         tx.commit()?;
         Ok(())
     }
@@ -409,6 +369,64 @@ pub(super) fn sent(tx: &Transaction, a: &str, m: &str, at: i64) -> Result<()> {
     for r in rows.query_map(params![a, m], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (name, addr) = r?;
         index(tx, a, &name, &addr, at, true)?;
+    }
+    sent_blind(tx, a, m)
+}
+
+// Only an actual Sent copy supplies blind recipients. A draft takes precedence even if
+// the provider has already added Sent. A local submission was counted at acceptance.
+const SENT_BLIND: &str = "SELECT h.a,e.date_ms,h.bcc FROM compose_headers h JOIN entries e ON (e.a,e.id)=(h.a,h.entry)
+    WHERE h.bcc IS NOT NULL AND h.bcc!='[]'
+      AND EXISTS(SELECT 1 FROM memberships m JOIN collections c ON (c.a,c.id)=(m.a,m.box) WHERE (m.a,m.entry)=(h.a,h.entry) AND c.role='sent')
+      AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON (c.a,c.id)=(m.a,m.box) WHERE (m.a,m.entry)=(h.a,h.entry) AND c.role='drafts')";
+const NOT_ACCEPTED: &str = " AND NOT EXISTS(SELECT 1 FROM submission s WHERE s.mid=h.mid AND s.a=h.a AND s.state='accepted')";
+
+pub(super) fn sent_blind(tx: &Transaction, a: &str, entry: &str) -> Result<()> {
+    let sql = format!("{SENT_BLIND} AND h.a=?1 AND h.entry=?2{NOT_ACCEPTED}
+        AND NOT EXISTS(SELECT 1 FROM submission WHERE a=?1 AND state='accepted' AND (remote_entry=?2 OR local_entry=?2))");
+    let mut st = tx.prepare_cached(&sql)?;
+    let mut rows = st.query([a, entry])?;
+    if let Some(row) = rows.next()?
+        && let Some(raw) = text(row.get_ref(2)?)
+        && let Ok(v) = serde_json::from_str(&raw)
+    {
+        blind(tx, a, &json_strings(&v), row.get(1)?)?;
+    }
+    Ok(())
+}
+
+/// Older profiles may lack either source. A damaged draft or a non-string in its Bcc
+/// must not prevent opening the mailbox or hide the other recipients.
+fn historical_blind(tx: &Transaction, mut visit: impl FnMut(&str, i64, &[String]) -> Result<()>) -> Result<()> {
+    let submissions = tx.prepare("SELECT 1 FROM sqlite_master WHERE name='submission'")?.exists([])?;
+    let stored = tx.prepare("SELECT 1 FROM pragma_table_info('compose_headers') WHERE name='bcc'")?.exists([])?;
+    // A provider may replace Message-ID. Read its bindings once for the whole rebuild.
+    let copies = if submissions {
+        // Only suppress a stored copy if the accepted record can supply its Bcc.
+        format!("WITH recorded AS MATERIALIZED (
+            SELECT a,mid,remote_entry,local_entry FROM submission WHERE state='accepted'
+            AND CASE WHEN typeof(draft)='text' AND json_valid(draft) THEN json_array_length(draft,'$.fields.bcc')>0 ELSE 0 END
+        ) {SENT_BLIND} AND (h.a,h.mid) NOT IN (SELECT a,mid FROM recorded)
+          AND (h.a,h.entry) NOT IN (
+            SELECT a,remote_entry FROM recorded WHERE remote_entry IS NOT NULL
+            UNION ALL SELECT a,local_entry FROM recorded WHERE local_entry IS NOT NULL)")
+    } else {
+        SENT_BLIND.to_owned()
+    };
+    for (present, sql, field) in [(stored, copies.as_str(), ""), (submissions, "SELECT a,due,draft FROM submission WHERE state='accepted'", "/fields/bcc")] {
+        if !present {
+            continue;
+        }
+        let mut st = tx.prepare(sql)?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let (Some(a), ValueRef::Integer(at), Some(raw)) = (text(r.get_ref(0)?), r.get_ref(1)?, text(r.get_ref(2)?)) else { continue };
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(bcc) = v.pointer(field)
+            {
+                visit(&a, at, &json_strings(bcc))?;
+            }
+        }
     }
     Ok(())
 }

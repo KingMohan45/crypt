@@ -37,6 +37,8 @@ pub struct Suggest {
     /// Recommendation ids acted on or dismissed locally before the next refresh lands.
     gone: Vec<String>,
     point: Option<[f32; 2]>,
+    /// Keep the confirmation tied to the sender, message and method shown.
+    confirm: Option<(String, String, UnsubWay)>,
 }
 
 impl Mail {
@@ -59,7 +61,11 @@ impl Mail {
         self.suggest
             .items
             .iter()
-            .filter(|r| !self.suggest.gone.iter().any(|id| id == &r.id))
+            .filter(|r| !self.suggest.gone.contains(&r.id))
+            .filter(|r| self.find_accounts().any(|a| a.info.id == r.account))
+            .filter(|r| r.kind != RecommendationKind::UnsubscribeCandidate
+                || self.suggest_way(r).is_some()
+                || self.suggest_sending(r))
             .collect()
     }
 
@@ -69,7 +75,29 @@ impl Mail {
 
     pub fn suggest_way(&self, r: &Recommendation) -> Option<UnsubWay> {
         let (message, _, u) = r.unsubscribe.as_ref()?;
+        if matches!(self.unsub.get(message), Some(UnsubState::Sending | UnsubState::Mailing(_) | UnsubState::Done)) {
+            return None;
+        }
         self.unsub_way(&r.account, message, u)
+    }
+
+    pub fn suggest_sending(&self, r: &Recommendation) -> bool {
+        r.unsubscribe.as_ref().is_some_and(|(id, _, _)| self.unsub.get(id) == Some(&UnsubState::Sending))
+    }
+
+    fn suggestion_scope(&self) -> Option<String> {
+        match &self.route.scope {
+            MailScope::Mailbox(id) if id.as_str().starts_with(inbox_api::SPACE_SCOPE) => Some(id.as_str().to_owned()),
+            scope => self.dir.account_of(scope).map(|a| a.info.id.clone()),
+        }
+    }
+
+    fn suggestion_inbox(&self) -> bool {
+        match &self.route.scope {
+            MailScope::Inboxes => true,
+            MailScope::Mailbox(id) => self.dir.mailbox(id).is_some_and(|b| super::dir::Role::of(&b.role) == super::dir::Role::Inbox),
+            MailScope::Starred => false,
+        }
     }
 
     pub(super) fn suggest_has(&self, message_id: &str) -> bool {
@@ -82,7 +110,7 @@ impl Mail {
 
     /// Calm one-line inbox band prompt when suggestions are ready (longest first, then compact).
     pub fn suggestions_line(&self) -> Option<(Vec<String>, String)> {
-        if !matches!(self.route.scope, MailScope::Inboxes)
+        if !self.suggestion_inbox() || self.band_scope() != &self.route.scope
             || self.sender_overlay()
             || self.finder.is_some()
             || self.open_key().is_some()
@@ -93,17 +121,20 @@ impl Mail {
         let items = self.suggestions();
         let first = items.first()?;
         let named = if items.len() == 1 {
-            let dest = match first.suggested_split.as_str() {
-                "feed" => "Feed",
-                "other" => "Other",
-                _ => "Important",
-            };
-            vec![
-                format!("Move {} to {dest}?", first.name),
-                "1 triage suggestion".to_owned(),
-            ]
+            if first.kind == RecommendationKind::UnsubscribeCandidate {
+                vec![format!("Unsubscribe from {}?", first.name), "Unsubscribe?".to_owned()]
+            } else {
+                let dest = match first.suggested_split.as_str() {
+                    "feed" => "Feed",
+                    "other" => "Other",
+                    _ => "Important",
+                };
+                vec![format!("Move {} to {dest}?", first.name)]
+            }
+        } else if items.iter().all(|r| r.kind == RecommendationKind::UnsubscribeCandidate) {
+            vec![format!("Unsubscribe from {} lists?", super::dir::grouped(items.len()))]
         } else {
-            vec![format!("{} suggestions ready", super::dir::grouped(items.len()))]
+            vec![format!("{} suggestions", super::dir::grouped(items.len()))]
         };
         let compact = if items.len() == 1 {
             "1 suggestion".to_owned()
@@ -145,20 +176,34 @@ impl Mail {
         match act {
             Act::Open => {
                 self.browse_leave();
-                if !matches!(self.route.scope, MailScope::Inboxes) {
-                    fx.extend(self.step(Event::SetScope(MailScope::Inboxes), now));
+                let searched = self.finder.as_ref().and_then(|f| f.account.clone());
+                if self.finder.is_some() {
+                    self.close_finder(&mut fx);
                 }
+                if searched.is_some() || !self.suggestion_inbox() {
+                    let account = searched.or_else(|| self.dir.account_of(&self.route.scope).map(|a| a.info.id.clone()));
+                    let inbox = account.as_deref().and_then(|a| self.dir.inbox_of(a))
+                        .and_then(|b| self.scope_of_place(&b.id)).unwrap_or(MailScope::Inboxes);
+                    fx.extend(self.step(Event::SetScope(inbox), now));
+                }
+                if self.open_key().is_some() {
+                    self.set_selection(super::Selection::Empty);
+                }
+                self.suggest.confirm = None;
                 self.suggest.route = Some(self.route.clone());
                 self.suggest.at = 0;
-                self.suggest.gone.clear();
                 self.suggest_refresh();
             }
-            Act::Close => self.suggest.route = None,
+            Act::Close => {
+                self.suggest.route = None;
+                self.suggest.confirm = None;
+            }
             Act::Move(d) => {
                 let n = self.suggestions().len();
                 if n > 0 {
                     self.suggest.at =
                         (self.suggest.at as i64 + i64::from(d)).clamp(0, n as i64 - 1) as usize;
+                    fx.push(Effect::RevealKey(format!("suggest-row-{}", self.suggest.at), 0.5));
                 }
             }
             Act::At(n) => self.suggest.at = n,
@@ -202,13 +247,17 @@ impl Mail {
                 }
             }
             Act::Show => {
-                if let Some(sender) = self
-                    .suggestions()
-                    .get(self.suggest.at)
-                    .map(|r| r.sender.clone())
+                if let Some((sender, account)) = self.suggestions().get(self.suggest.at)
+                    .map(|r| (r.sender.clone(), r.account.clone()))
                 {
                     self.suggest.route = None;
-                    fx.extend(self.step(Event::FindWith(format!("from:{sender}")), now));
+                    fx.extend(self.step(Event::FindOpen, now));
+                    if let Some(f) = &mut self.finder {
+                        f.account = Some(account);
+                    }
+                    let query = format!("from:{} ", super::find::quote(&sender));
+                    fx.push(Effect::SetFind(query.clone()));
+                    self.find(query, &mut fx);
                 }
             }
         }
@@ -224,8 +273,10 @@ impl Mail {
         fx: &mut Effects,
     ) {
         if action == RecommendationAction::Unsubscribe {
+            if self.suggest_sending(&rec) { return; }
             match (self.suggest_way(&rec), &rec.unsubscribe) {
                 (Some(way), Some((message, _, _))) => {
+                    self.suggest.confirm = Some((rec.id.clone(), message.clone(), way.clone()));
                     fx.push(Effect::ConfirmUnsubscribe(message.clone(), way));
                     return;
                 }
@@ -297,72 +348,47 @@ impl Mail {
         &mut self,
         id: &str,
         page_instead: bool,
-        now: f64,
     ) -> Effects {
         let mut fx = Effects::new();
-        let Some(rec) = self
-            .suggestions()
-            .into_iter()
-            .find(|r| r.unsubscribe.as_ref().is_some_and(|(m, _, _)| m == id))
-            .cloned()
-        else {
+        let Some((rec_id, target, confirmed)) = self.suggest.confirm.take() else { return fx };
+        let Some(rec) = self.suggestions().into_iter().find(|r| r.id == rec_id).cloned() else { return fx };
+        let Some((message, conversation, _)) = &rec.unsubscribe else { return fx };
+        if message != id || target != id || self.suggest_way(&rec).as_ref() != Some(&confirmed) {
             return fx;
-        };
-        let (Some(way), Some((message, conversation, _))) =
-            (self.suggest_way(&rec), rec.unsubscribe.clone())
-        else {
-            return fx;
-        };
-        let key = Key::new(rec.account.clone(), conversation);
-        match way {
-            UnsubWay::Page(url) => fx.push(Effect::OpenUrl(url)),
-            UnsubWay::Agent(url) if page_instead => fx.push(Effect::OpenUrl(url)),
+        }
+        let how = match confirmed {
+            UnsubWay::Page(url) => return vec![Effect::OpenUrl(url)],
+            UnsubWay::Agent(url) if page_instead => return vec![Effect::OpenUrl(url)],
             UnsubWay::Agent(_) => {
-                self.unsub.insert(message.clone(), UnsubState::Sending);
-                self.unsub_asks.push(Req::Unsubscribe {
-                    key,
-                    message,
-                    how: inbox_api::UnsubscribeHow::Agent,
-                });
+                if !self.agent_unsub_ok() {
+                    self.set_agent_unsub_ok(true);
+                    fx.push(Effect::SavePanes);
+                }
+                inbox_api::UnsubscribeHow::Agent
             }
-            UnsubWay::OneClick => {
-                self.unsub.insert(message.clone(), UnsubState::Sending);
-                self.unsub_asks.push(Req::Unsubscribe {
-                    key,
-                    message,
-                    how: inbox_api::UnsubscribeHow::OneClick,
-                });
-            }
-            UnsubWay::Mail => {
-                self.unsub.insert(message.clone(), UnsubState::Sending);
-                self.unsub_asks.push(Req::Unsubscribe {
-                    key,
-                    message,
-                    how: inbox_api::UnsubscribeHow::Mail,
-                });
-            }
-        }
-        self.unsub_asks.push(Req::ApplyRecommendation {
-            id: rec.id.clone(),
-            action: RecommendationAction::MoveToOther,
+            UnsubWay::OneClick => inbox_api::UnsubscribeHow::OneClick,
+            UnsubWay::Mail => inbox_api::UnsubscribeHow::Mail,
+        };
+        self.unsub.insert(message.clone(), UnsubState::Sending);
+        self.unsub_asks.push(Req::Unsubscribe {
+            key: Key::new(rec.account, conversation.clone()), message: message.clone(), how,
         });
-        self.suggest.gone.push(rec.id);
-        let left = self.suggestions().len();
-        self.suggest.at = self.suggest.at.min(left.saturating_sub(1));
-        if left == 0 {
-            self.suggest.route = None;
-        }
-        self.show_notice_for(
-            NoticeKind::Info,
-            format!("Unsubscribed from {}. Future mail goes to Other.", rec.name),
-            None,
-            UndoRef::None,
-            4.0,
-            now,
-            &mut fx,
-        );
         self.revs.list += 1;
         fx
+    }
+
+    pub(super) fn suggest_route_changed(&mut self, scope_changed: bool) {
+        self.suggest.route = None;
+        self.suggest.confirm = None;
+        if scope_changed {
+            self.suggest.items.clear();
+            self.suggest_refresh();
+        }
+    }
+
+    pub(super) fn suggest_failed(&mut self, id: &str) {
+        self.suggest.gone.retain(|gone| gone != id);
+        self.revs.list += 1;
     }
 
     pub fn suggest_refresh(&mut self) {
@@ -370,7 +396,7 @@ impl Mail {
             self.suggest.again = true;
         } else {
             self.suggest.asking = true;
-            self.unsub_asks.push(Req::Recommendations);
+            self.unsub_asks.push(Req::Recommendations(self.suggestion_scope()));
         }
     }
 
@@ -380,8 +406,13 @@ impl Mail {
         }
     }
 
-    pub(super) fn suggest_answered(&mut self, answer: Option<Vec<Recommendation>>) {
+    pub(super) fn suggest_answered(&mut self, scope: Option<String>, answer: Option<Vec<Recommendation>>) {
         self.suggest.asking = false;
+        if scope != self.suggestion_scope() {
+            self.suggest.again = false;
+            self.suggest_refresh();
+            return;
+        }
         if std::mem::take(&mut self.suggest.again) {
             self.suggest_refresh();
         }
