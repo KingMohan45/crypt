@@ -95,9 +95,9 @@ jobs:
     if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.macos == 'true'
     needs: [plan, platforms]
     strategy:
-      matrix: &macs
+      matrix: &macs-untrusted
         include:
-          - {os: macos-15, arch: arm64}
+          - {os: blacksmith-6vcpu-macos-15, arch: arm64}
           - {os: macos-15-intel, arch: x64}
     runs-on: ${{ matrix.os }}
     env: &stamp
@@ -139,7 +139,11 @@ jobs:
     needs: [plan, build-mac]
     environment: release
     permissions: *sign
-    strategy: {matrix: *macs}
+    strategy:
+      matrix:
+        include:
+          - {os: macos-15, arch: arm64}
+          - {os: macos-15-intel, arch: x64}
     runs-on: ${{ matrix.os }}
     env: *stamp
     outputs: *matrix-ids
@@ -177,7 +181,7 @@ jobs:
   verify-mac:
     if: *dev
     needs: sign-mac
-    strategy: {matrix: *macs}
+    strategy: {matrix: *macs-untrusted}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: *checkout
