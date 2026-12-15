@@ -227,7 +227,7 @@ impl Staged {
             let lock = fs::File::open(root.parent().ok_or("no install directory")?)?;
             lock.try_lock()?;
             let installed = Command::new(&root).args(["--appimage-extract-and-run", "--version"]).output()?;
-            let running = format!("Inbox {}", super::super::version());
+            let running = format!("Crypt {}", super::super::version());
             if !installed.status.success() || std::str::from_utf8(&installed.stdout)?.lines().next() != Some(running.as_str()) {
                 return Err("installed Crypt changed; discarding the staged update".into());
             }
