@@ -51,10 +51,10 @@ if [[ -e "$root/Inbox.AppImage" || -L "$root/Inbox.AppImage" ]]; then
   # A fresh extraction queries the installed binary, even if its cached extraction is stale.
   version=$("$image" --appimage-extract-and-run --version)
   first_line=${version%%$'\n'*}
-  if [[ ! "$first_line" =~ ^Inbox[[:space:]][^[:space:]]+[[:space:]]\(([1-9][0-9]{0,15})\) ]]; then
+  if [[ ! "$first_line" =~ ^(Inbox|Crypt)[[:space:]][^[:space:]]+[[:space:]]\(([1-9][0-9]{0,15})\) ]]; then
     echo 'Cannot establish the installed Inbox build number; keeping it.' >&2; exit 1
   fi
-  current=${BASH_REMATCH[1]}
+  current=${BASH_REMATCH[2]}
   if (( build <= current )); then
     echo "Keeping installed build $current; signed $channel build $build is not newer."
     exit 0
