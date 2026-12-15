@@ -47,6 +47,7 @@ impl Worker {
         &mut self,
         d: &Draft,
         check: Option<(&str, bool)>,
+        unsubscribe: Option<(&str, &str)>,
     ) -> Result<Outgoing> {
         // No sign-in here: the server that has one checks what it is given.
         let elsewhere = check.is_none() && self.sends_elsewhere(&d.account);
@@ -74,7 +75,7 @@ impl Worker {
         // marker (freeze_at adds none).
         let f = inbox_mail::freeze_at(d, &name, &addr, clock.now_ms, clock.offset_s, &files).ok_or(Fault::Invalid)?;
         self.check_raw(&d.account, f.raw.len())?;
-        let id = self.store.hold(d, f, &name, &addr, now(), check, 10_000)?;
+        let id = self.store.hold(d, f, &name, &addr, now(), check, 10_000, unsubscribe)?;
         if check.is_none()
             && matches!(d.mode, ComposeMode::Reply | ComposeMode::ReplyAll)
             && let Some(thread) = d.thread.as_deref()
@@ -802,7 +803,7 @@ impl Worker {
                 to: vec![ba.clone()],
                 cc: vec![],
                 subject: CHECK_SUBJECT.into(),
-                text: CHECK_BODY.into(),
+                text: Some(CHECK_BODY.into()),
             })
         } else {
             None
@@ -845,7 +846,7 @@ impl Worker {
         } else {
             draft.fields.body = CHECK_BODY.into();
         }
-        self.freeze_submission(&draft, Some((recipient, reply)))
+        self.freeze_submission(&draft, Some((recipient, reply)), None)
     }
     pub(super) fn confirm_send_check(&mut self, id: u64, op: i64) -> Result<()> {
         let p = self.store.payload(op)?;

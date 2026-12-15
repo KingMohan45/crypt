@@ -3,7 +3,9 @@
 //! The current revision (2026-07-28) is stateless: each request carries its version, client and
 //! method in its own `_meta` and headers, and each answer says what served it. The earlier ones
 //! begin with `initialize` and a session, kept here in memory; a restart ends them, and the client
-//! initializes again. No SSE: one JSON-RPC message in, one answer out.
+//! initializes again. Only subscriptions use SSE; other requests keep their JSON answer.
+
+mod subscriptions;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -50,6 +52,7 @@ struct Legacy {
     client: String,
     version: String,
     used: Instant,
+    events: subscriptions::Subscription,
 }
 
 /// The earlier revisions' sessions, in memory: a restart ends them (the client initializes again).
@@ -79,7 +82,7 @@ impl Sessions {
     /// Keeps a session; past the number kept, the least recently used goes.
     fn keep(&self, id: &str, client: &str, version: &str) {
         let mut sessions = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.insert(id.to_owned(), Legacy { client: client.to_owned(), version: version.to_owned(), used: Instant::now() });
+        sessions.insert(id.to_owned(), Legacy { client: client.to_owned(), version: version.to_owned(), used: Instant::now(), events: Default::default() });
         while sessions.len() > KEPT {
             let Some(oldest) = sessions.iter().min_by_key(|(_, session)| session.used).map(|(id, _)| id.clone()) else {
                 return;
@@ -89,26 +92,34 @@ impl Sessions {
     }
 
     /// Ends a session; false when it wasn't kept.
-    fn end(&self, id: &str) -> bool {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).remove(id).is_some()
+    fn end(&self, id: &str, client: &str) -> bool {
+        let mut sessions = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get(id).is_some_and(|row| row.client == client) && sessions.remove(id).is_some()
     }
+}
+
+fn identity(headers: &HeaderMap) -> Option<&str> {
+    headers.get(BRIDGE_CLIENT).and_then(|h| h.to_str().ok()).filter(|id| super::clients::id_of(id) == *id)
+}
+
+/// Session and stream requests have the same local-only boundary as tools.
+async fn local(served: &Served, method: &Method, headers: &HeaderMap, at: &Arrival) -> Result<crate::guard::Standing, Response> {
+    let standing = http::let_in(served, method, headers, at, false).await?;
+    if !standing.principal().is_local() {
+        return Err(empty(StatusCode::FORBIDDEN));
+    }
+    if headers.contains_key(header::ORIGIN) {
+        return Err(failure(StatusCode::FORBIDDEN, &Value::Null, -32600, "Crypt's MCP server takes no requests from web pages."));
+    }
+    Ok(standing)
 }
 
 /// POST /mcp: one JSON-RPC message.
 pub(crate) async fn post(State(served): State<Arc<Served>>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>, body: Body) -> Response {
-    if let Err(response) = http::allow_local(&served, &method, &headers, &at).await {
-        return response;
-    }
-    // A page must never reach this, whatever it names: no Origin at all (DNS rebinding).
-    if headers.contains_key(header::ORIGIN) {
-        return json(
-            StatusCode::FORBIDDEN,
-            &serde_json::json!({
-                "jsonrpc": "2.0",
-                "error": {"code": -32600, "message": "Crypt's MCP server takes no requests from web pages."},
-            }),
-        );
-    }
+    let standing = match local(&served, &method, &headers, &at).await {
+        Ok(standing) => standing,
+        Err(response) => return response,
+    };
     let bytes = match http::read(body, LIMIT, WAIT).await {
         Ok(bytes) => bytes,
         Err(response) => return response,
@@ -151,20 +162,18 @@ pub(crate) async fn post(State(served): State<Arc<Served>>, method: Method, head
     };
     // The owner configures a bridge identity outside the MCP message. Its local bearer
     // authenticates the header; clientInfo is display metadata, never a grant.
-    let bound = headers.get(BRIDGE_CLIENT).and_then(|h| h.to_str().ok()).filter(|id| super::clients::id_of(id) == *id);
+    let bound = identity(&headers);
     let client = bound.unwrap_or("unbound");
     if !current && method == "initialize" {
         return initialize(&served, &agents, &id, params, client);
     }
-    if !current && let Some(session) = headers.get(MCP_SESSION).and_then(|v| v.to_str().ok())
+    let session = headers.get(MCP_SESSION).and_then(|v| v.to_str().ok());
+    if !current && let Some(session) = session
         && agents.sessions.lookup(session).is_none_or(|(saved, _)| saved != client)
     {
         return failure(StatusCode::NOT_FOUND, &id, -32001, "Session not found; initialize again.");
     }
     let row = agents.clients.seen(client);
-    // What it may do is its bound id's (none when unbound); what mail it may see is its row's,
-    // an unbound client's included.
-    let caller = tools::Caller { client: bound.map_or_else(String::new, |_| row.id.clone()), row: row.id, name: row.name, scope: row.scope };
     let result = match method {
         "server/discover" => serde_json::json!({
             "supportedVersions": SUPPORTED,
@@ -174,8 +183,21 @@ pub(crate) async fn post(State(served): State<Arc<Served>>, method: Method, head
             "cacheScope": "private",
         }),
         "ping" => serde_json::json!({}),
+        "resources/list" => subscriptions::list(),
+        "resources/templates/list" => serde_json::json!({"resourceTemplates": []}),
+        "resources/read" => return subscriptions::read(&served, &agents, &row, current, id, params).await,
+        "subscriptions/listen" if current => {
+            if !id.is_string() && !id.is_i64() && !id.is_u64() {
+                return invalid(&id);
+            }
+            return subscriptions::listen(served, agents, row, standing, id, params).await;
+        }
+        "resources/subscribe" | "resources/unsubscribe" if !current => {
+            return subscriptions::subscribe(&served, &agents, client, session, id, params, method == "resources/subscribe").await;
+        }
         "tools/list" => serde_json::json!({"tools": tools::list(), "ttlMs": 300000, "cacheScope": "private"}),
         "tools/call" => {
+            let caller = tools::Caller { client: bound.map_or_else(String::new, |_| row.id.clone()), row: row.id, name: row.name, scope: row.scope };
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return failure(StatusCode::OK, &id, -32602, "Missing tool name");
             };
@@ -200,14 +222,19 @@ pub(crate) async fn post(State(served): State<Arc<Served>>, method: Method, head
     answer(current, &served, id, result)
 }
 
-/// GET /mcp: no stream here.
-pub(crate) async fn other() -> Response {
-    empty(StatusCode::METHOD_NOT_ALLOWED)
+/// GET /mcp: delivery stream for a session from an earlier revision.
+pub(crate) async fn get(State(served): State<Arc<Served>>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>) -> Response {
+    let standing = match local(&served, &method, &headers, &at).await {
+        Ok(standing) => standing,
+        Err(response) => return response,
+    };
+    let Some(agents) = super::agents() else { return empty(StatusCode::NOT_FOUND) };
+    subscriptions::legacy(served, agents, standing, &headers)
 }
 
 /// DELETE /mcp: an earlier revision's client ends its session.
 pub(crate) async fn delete(State(served): State<Arc<Served>>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>) -> Response {
-    if let Err(response) = http::allow_local(&served, &method, &headers, &at).await {
+    if let Err(response) = local(&served, &method, &headers, &at).await {
         return response;
     }
     let Some(agents) = super::agents() else {
@@ -216,7 +243,7 @@ pub(crate) async fn delete(State(served): State<Arc<Served>>, method: Method, he
     let Some(session) = headers.get(MCP_SESSION).and_then(|value| value.to_str().ok()) else {
         return empty(StatusCode::NOT_FOUND);
     };
-    if agents.sessions.end(session) { empty(StatusCode::NO_CONTENT) } else { empty(StatusCode::NOT_FOUND) }
+    if agents.sessions.end(session, identity(&headers).unwrap_or("unbound")) { empty(StatusCode::NO_CONTENT) } else { empty(StatusCode::NOT_FOUND) }
 }
 
 /// An earlier revision's `initialize`: the answer carries the session id later requests name.
@@ -304,10 +331,11 @@ fn disagree(headers: &HeaderMap, id: &Value, method: &str, params: &Value) -> Op
     if !says(MCP_METHOD, method) {
         return Some(failure(StatusCode::BAD_REQUEST, id, -32020, "The Mcp-Method header must be the request's method."));
     }
-    if method == "tools/call" {
-        let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+    if matches!(method, "tools/call" | "resources/read") {
+        let field = if method == "resources/read" { "uri" } else { "name" };
+        let name = params.get(field).and_then(Value::as_str).unwrap_or_default();
         if !says(MCP_NAME, name) {
-            return Some(failure(StatusCode::BAD_REQUEST, id, -32020, "The Mcp-Name header must be the request's tool name."));
+            return Some(failure(StatusCode::BAD_REQUEST, id, -32020, "The Mcp-Name header must be the requested name or resource URI."));
         }
     }
     None
@@ -336,9 +364,9 @@ fn session_id() -> Option<String> {
     Some(id)
 }
 
-/// The capabilities every revision's answer has: tools, whose list never changes.
+/// Tools and resources are fixed; an individual resource can change.
 fn capabilities() -> Value {
-    serde_json::json!({"tools": {"listChanged": false}})
+    serde_json::json!({"tools": {"listChanged": false}, "resources": {"subscribe": true, "listChanged": false}})
 }
 
 /// What this server calls itself.

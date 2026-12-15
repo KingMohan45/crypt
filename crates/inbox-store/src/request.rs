@@ -73,8 +73,15 @@ impl Store {
     /// account no longer has it a draft (draft_remote says it was sent elsewhere). A send taken
     /// back, or refused with its draft put back, is not: its draft is in Drafts again.
     pub fn draft_gone_out(&self, id: &str) -> Result<bool> {
+        // A damaged sent record must not disable composing unrelated messages. If it
+        // contains this draft's ID, keep failing closed rather than risk a second send.
         Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM submission WHERE (state IN ('held','scheduled','submitting','uncertain','unconfirmed','accepted','relayed') OR (state='rejected' AND instr(coalesce(failure,''),'SentElsewhere')>0)) AND json_extract(draft,'$.id')=?1) OR EXISTS(SELECT 1 FROM draft_remote WHERE id=?1 AND state='sent')",
+            "SELECT EXISTS(SELECT 1 FROM submission
+                WHERE (state IN ('held','scheduled','submitting','uncertain','unconfirmed','accepted','relayed')
+                    OR (state='rejected' AND instr(coalesce(failure,''),'SentElsewhere')>0))
+                  AND CASE WHEN state='accepted' AND NOT json_valid(draft) AND instr(CAST(draft AS BLOB),CAST(?1 AS BLOB))=0
+                      THEN 0 ELSE json_extract(draft,'$.id')=?1 END)
+             OR EXISTS(SELECT 1 FROM draft_remote WHERE id=?1 AND state='sent')",
             [id],
             |r| r.get(0),
         )?)

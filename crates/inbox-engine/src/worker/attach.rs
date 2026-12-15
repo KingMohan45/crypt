@@ -103,6 +103,22 @@ fn save_copy(from: &Path, to: &Path, overwrite: bool) -> Result<()> {
     })
 }
 impl Worker {
+    /// Only idle time starts an extraction. No file I/O or archive decoding on
+    /// the engine thread; one owned job bounds CPU and memory during backfill.
+    pub(super) fn index_next_document(&mut self) {
+        let mut doc = match self.store.next_document() {
+            Ok(Some(doc)) => doc,
+            Ok(None) => return,
+            Err(e) => return crate::log::note("attachment index read failed", e),
+        };
+        self.indexing_file = true;
+        let dir = self.dir.clone();
+        self.jobs.spawn_blocking(move || {
+            let text = doc.extract(&dir);
+            Done::Document(doc, text)
+        });
+    }
+
     fn progress(&self, request: u64, received: u64, total: Option<u64>, stage: TransferStage) {
         if self.transfers.send(TransferProgress { request, received, total, stage }).is_ok() {
             (self.wake)();
@@ -152,7 +168,7 @@ impl Worker {
         let dir = self.dir.clone();
         let (entry, p, total, mime) = (job.message.clone(), job.part.clone(), job.total, job.mime.clone());
         let tx = self.transfers.clone();
-        self.progress(id, 0, Some(total), TransferStage::Fetching);
+        self.progress(id, 0, (total != 0 || !estimated).then_some(total), TransferStage::Fetching);
         let handle = self.jobs.spawn(async move {
             let result = Lane::new(Priority::Interactive)
                 .run(async {

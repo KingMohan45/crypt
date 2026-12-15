@@ -1,5 +1,5 @@
 //! User-owned pinned conversations (with undo), watched threads, expired sign-in auto-archive
-//! tracking, and deterministic filing overrides (for Autopilot's Quiet-to-Other action).
+//! tracking, and deterministic filing overrides for local rules.
 
 use crate::{Error, Result, Store};
 use rusqlite::{OptionalExtension, params};
@@ -166,37 +166,26 @@ impl Store {
 
     /// Mark or unmark a conversation as watched.
     pub fn watch_set(&mut self, a: &str, conversation: &str, on: bool, now_ms: i64) -> Result<bool> {
+        let versioned = self.has_table("projection_rev")?;
+        let tx = self.db.transaction()?;
         let changed = if on {
-            let exists: bool = self
-                .db
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM watched_conversation WHERE a=?1 AND conversation=?2)",
-                )?
-                .query_row(params![a, conversation], |r| r.get(0))?;
-            if exists {
-                false
-            } else {
-                self.db.execute(
-                    "INSERT INTO watched_conversation(a,conversation,at_ms) VALUES(?1,?2,?3)",
-                    params![a, conversation, now_ms],
-                )?;
-                true
+            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM conversations WHERE (a,id)=(?1,?2))", params![a, conversation], |r| r.get::<_, bool>(0))? {
+                return Err(Error::Invalid("conversation"));
             }
+            tx.execute(
+                "INSERT INTO watched_conversation(a,conversation,at_ms) VALUES(?1,?2,?3) ON CONFLICT(a,conversation) DO NOTHING",
+                params![a, conversation, now_ms],
+            )? > 0
         } else {
-            self.db.execute(
+            tx.execute(
                 "DELETE FROM watched_conversation WHERE a=?1 AND conversation=?2",
                 params![a, conversation],
             )? > 0
         };
-        if changed
-            && self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='projection_rev')",
-                [],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
-            self.db.execute("UPDATE projection_rev SET value=value+1", [])?;
+        if changed && versioned {
+            tx.execute("UPDATE projection_rev SET value=value+1", [])?;
         }
+        tx.commit()?;
         Ok(changed)
     }
 
@@ -229,16 +218,16 @@ impl Store {
             .query_row(params![a, conversation], |r| r.get(0))?)
     }
 
-    /// Set or clear a precious filing override (e.g. `"Promotions"` to move cold outreach to Other),
+    /// Set or clear a persistent filing override (Important, Sales or Promotions),
     /// returning the previous override and republishing the conversation's projection slots.
-    pub fn set_filing_override(
-        &mut self,
+    pub(crate) fn set_filing_override(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
         a: &str,
         conversation: &str,
         bundle: Option<&str>,
         now_ms: i64,
     ) -> Result<Option<String>> {
-        let tx = self.db.transaction()?;
         let prev: Option<String> = tx
             .prepare_cached("SELECT bundle FROM filing_override WHERE a=?1 AND conversation=?2")?
             .query_row(params![a, conversation], |r| r.get(0))
@@ -262,9 +251,8 @@ impl Store {
                 "INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)",
                 params![a, conversation],
             )?;
-            Self::publish(&tx, false)?;
+            Self::publish(tx, false)?;
         }
-        tx.commit()?;
         Ok(prev)
     }
 

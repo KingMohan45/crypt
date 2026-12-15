@@ -17,6 +17,7 @@ struct WaitingFeed {
     after: i64,
     limit: usize,
     last: i64,
+    next_after: Option<i64>,
     items: BTreeSet<i64>,
 }
 
@@ -191,7 +192,10 @@ impl Worker {
             let answer =
                 crate::read::new_mail(&self.store, feed.after, feed.limit).map(|mut page| {
                     page.items.retain(|a| feed.items.contains(&a.seq));
+                    // A shorter recheck can still have another page: the initial
+                    // scan, not what survived the wait, owns the continuation.
                     page.last = feed.last;
+                    page.next_after = feed.next_after;
                     Answer::Arrivals(page)
                 });
             self.reply(feed.request, answer);
@@ -218,6 +222,7 @@ impl Worker {
             after,
             limit,
             last: page.last,
+            next_after: page.next_after,
             items,
         });
         true

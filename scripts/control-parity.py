@@ -93,16 +93,16 @@ groups_in_ui = settings_choices()
 labels = {"New mail": "notify", "Dock badge": "badge", "Mode": "appearance", "Theme": "theme", "Accent": "accent",
           "Density": "density", "Text size": "text_size", "Bundles": "bundles", "Sign-in codes": "done_after_copy",
           "Auto-archive sign-in codes": "auto_archive_signin_codes", "Shortcut preset": "keybindings_preset",
-          "Morning brief": "morning_brief", "Conversations": "reader", "Opening a conversation": "open_motion", "View": "view_layout",
+          "Morning brief": "morning_brief", "Conversations": "reader", "Opening a conversation": "open_motion", "View": "view_layout", "Sidebar": "sidebar",
           "From Contacts": "contact_pictures", "From Gravatar": "gravatar"}
-translations = {"notify": {"All mail": "All", "People": "People", "Watched only": "Watched", "Off": "Off"},
+translations = {"notify": {"All mail": "All", "People": "People", "Watched": "Watched", "Off": "Off"},
                 "text_size": {"90%": "smaller", "100%": "default", "110%": "larger", "125%": "largest"},
                 "done_after_copy": {"Keep": False, "Done once copied": True},
                 "auto_archive_signin_codes": {"Off": False, "After 15 min": True},
                 "keybindings_preset": {"Crypt": "crypt", "Gmail": "gmail", "Superhuman": "superhuman"},
                 "morning_brief": {"Off": False, "On": True},
                 "contact_pictures": {"Off": False, "On": True}, "gravatar": {"Off": False, "On": True},
-                "bundles": {"Off": False, "On": True}, "open_at_login": {"Off": False, "On": True}}
+                "sidebar": {"Off": False, "On": True}, "bundles": {"Off": False, "On": True}, "open_at_login": {"Off": False, "On": True}}
 if "Open at login" in groups_in_ui:  # hidden when the OS doesn't offer a login item
     labels["Open at login"] = "open_at_login"
 # A binary switch introduced on the images branch has no named control. If it becomes
@@ -162,15 +162,32 @@ compare("set_tab", "value", tools["set_tab"]["inputSchema"]["properties"]["value
 rules = source("apps/desktop/src/mail/rules.rs")
 kinds = [v.lower() for v in variants(source("crates/inbox-api/src/rules.rs"), "MailKind")]
 for tool in ("put_rule", "dry_run_rule"):
-    fields = tools[tool]["inputSchema"]["properties"]["rule"]["properties"]
+    rule = tools[tool]["inputSchema"]["properties"]["rule"]
+    if tool == "put_rule":
+        # The expired-offer switch has one fixed condition and action. It is
+        # never a choice in the custom editor and cannot run on existing mail.
+        rule, preset = rule["oneOf"]
+        fixed = preset["properties"]
+        assert fixed["id"]["const"] == "builtin-expired-offers"
+        assert fixed["then"]["const"] == [{"do": "trashExpired"}]
+        assert fixed["when"]["const"] == [{"is": "kind", "value": "promotion"}]
+        compare(tool, "expired_offers.on", fixed["on"], [False, True])
+    fields = rule["properties"]
+    assert fields["id"]["not"]["const"] == "builtin-expired-offers"
     for field, ty, tag, wire in [("when", "When", "is", "Condition"), ("then", "Then", "do", "Action")]:
-        mapping = dict(re.findall(rf"{ty}::(\w+)\s*=>\s*{wire}::(\w+)", rules))
-        offered = [mapping[v].lower() for v in variants(rules, ty)]
+        mapping = dict(re.findall(rf"{ty}::(\w+)(?:\([^)]*\))?\s*=>\s*{wire}::(\w+)", rules))
+        # Each literal header choice travels as the same tagged condition.
+        offered = [mapping[v].lower() for v in dict.fromkeys(variants(rules, ty))]
         cases = [c["properties"] for c in fields[field]["items"]["oneOf"]]
         compare(tool, "rule." + field + "." + tag, {"enum": [c[tag]["const"] for c in cases]}, offered)
         if field == "when":
             kind, = [c for c in cases if c[tag]["const"] == "kind"]
             compare(tool, "rule.when.kind", kind["value"], kinds)
+            header, = [c["value"]["properties"] for c in cases if c[tag]["const"] == "header"]
+            fields_offered = re.findall(r"When::Header\(Header::(\w+),", array_body(rules, r"const ALL:\s*\[When;\s*\d+\]"))
+            compare(tool, "rule.when.value.field", header["field"], [v[0].lower() + v[1:] for v in fields_offered])
+            tests = dict.fromkeys(re.findall(r"Compare::(\w+)", rules.split("impl When {", 1)[1].split("pub enum Then", 1)[0]))
+            compare(tool, "rule.when.value.test", header["test"], [v.lower() for v in tests])
 
 # A hook's events have no menu in Settings: the prompts Settings copies and the tools both name
 # the core's own list, so the schemas are held to that.
@@ -220,7 +237,7 @@ for label,cmd in [
 for label,why in [
  ("Load images automatically","Settings has an On/Off switch; only per-sender exceptions have controls"),
  ("Allow or revoke agent grants, or widen an agent's mail access","Owner control in Settings or local terminal; a control can only narrow access"),("Install executable actions","Owner-configured; only confirmed clearing is exposed"),("Copy a prompt for your agent","Clipboard text for the person to paste; nothing to control"),("Show or regenerate service password","Owner credential"),("Pair another device or approve mesh trust","Owner compares code or issues invitation"),("Open OS privacy/login/system settings","Operating system owns approval"),("Connect to a remote OpenCode endpoint","Owner supplies the remote address in Settings"),("Install an update","Signed release updater, owner only")]: row("Settings",label,"",why)
-choices("Views",[("List density","density"),("Zen or Split view","view_layout"),("Split view's list width","split_width"),("Inbox bundles","bundles"),("Navigator visibility","nav_hidden"),("Saved-search split collection","splits"),("Active built-in tab","tab"),("Pinned labels","pinned_labels")])
+choices("Views",[("List density","density"),("Zen or Split view","view_layout"),("Split view's list width","split_width"),("Inbox bundles","bundles"),("Mailbox sidebar","sidebar"),("Feed sender groups","group_feed"),("Navigator visibility","nav_hidden"),("Saved-search split collection","splits"),("Active built-in tab","tab"),("Pinned labels","pinned_labels")])
 for label,cmd in [("Mailbox scope","list_mailboxes current_mailbox open_mailbox"),("Current window context","current_view"),("Inbox split counts","split_counts"),("Open saved split","open_split"),("List supported layouts and views","list_views")]:row("Views",label,cmd)
 for label,cmd in [("List accounts","list_accounts"),("Sync, history and error state","account_state"),("Retry sync","sync_account"),("Add IMAP incl SMTP","add_imap_account"),("Add Google or Microsoft","add_account sign_in_status"),("Sign in again","sign_in_again"),("Change IMAP password","set_imap_password"),("Rename account","rename_account"),("Remove account","remove_account"),("Folder assignments","account_state set_account_role"),("Enable IMAP writes","allow_account_writes"),("List Google and Microsoft OAuth clients","list_google_clients list_sign_in_clients"),("Register a custom Google client","add_google_client"),("Rename/remove Google client","rename_google_client remove_google_client"),("Adopt existing client","adopt_google_clients"),("Set IMAP From identity","set_imap_identity"),("Choose client for reauthorization","move_google_account")]:row("Accounts",label,cmd)
 row("Accounts","Retry credential-store adoption","", "OS keychain prompt is owner-only; automatic adoption is available")

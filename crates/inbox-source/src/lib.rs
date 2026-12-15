@@ -382,12 +382,17 @@ pub struct Signals {
     pub reply_token: bool,
     /// The top-level entity is multipart/mixed: the message most likely carries attachments.
     pub mixed: bool,
+    /// A calendar MIME type or an explicit meeting header, even when a
+    /// multipart message hasn't been opened to get its part list yet.
+    pub calendar: bool,
 }
 impl Signals {
     /// Read the signals from header (name, value) pairs and the top-level MIME type.
     pub fn read<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>, root_mime: Option<&str>) -> Self {
+        let calendar = |mime: &str| matches!(mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(), "text/calendar" | "application/ics");
         let mut s = Self {
             known: true,
+            calendar: root_mime.is_some_and(calendar),
             mixed: root_mime.is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("multipart/mixed")),
             ..Self::default()
         };
@@ -401,16 +406,21 @@ impl Signals {
                 "x-auto-response-suppress" => s.auto |= !v.is_empty(),
                 "feedback-id" => s.campaign |= !v.is_empty(),
                 "reply-to" => s.reply_token |= reply_token(&v),
-                "content-type" if root_mime.is_none() => s.mixed |= v.starts_with("multipart/mixed"),
+                "content-type" => {
+                    s.mixed |= root_mime.is_none() && v.starts_with("multipart/mixed");
+                    s.calendar |= calendar(&v);
+                }
+                "content-class" => s.calendar |= v == "urn:content-classes:calendarmessage",
+                "sender" => s.calendar |= v == "calendar-notification@google.com" || v.ends_with("<calendar-notification@google.com>"),
                 _ => {}
             }
         }
         s
     }
     /// The header fields a source must fetch for [`Signals::read`].
-    pub const FIELDS: [&'static str; 7] = ["List-Id", "List-Unsubscribe", "Precedence", "Auto-Submitted", "X-Auto-Response-Suppress", "Feedback-ID", "Reply-To"];
+    pub const FIELDS: [&'static str; 10] = ["Content-Type", "Content-Class", "Sender", "List-Id", "List-Unsubscribe", "Precedence", "Auto-Submitted", "X-Auto-Response-Suppress", "Feedback-ID", "Reply-To"];
     pub fn bits(self) -> i64 {
-        [self.known, self.list, self.unsubscribe, self.bulk, self.auto, self.campaign, self.reply_token, self.mixed]
+        [self.known, self.list, self.unsubscribe, self.bulk, self.auto, self.campaign, self.reply_token, self.mixed, self.calendar]
             .iter()
             .enumerate()
             .map(|(i, &b)| i64::from(b) << i)
@@ -418,7 +428,7 @@ impl Signals {
     }
     pub fn from_bits(v: i64) -> Self {
         let b = |i: u32| v & (1 << i) != 0;
-        Self { known: b(0), list: b(1), unsubscribe: b(2), bulk: b(3), auto: b(4), campaign: b(5), reply_token: b(6), mixed: b(7) }
+        Self { known: b(0), list: b(1), unsubscribe: b(2), bulk: b(3), auto: b(4), campaign: b(5), reply_token: b(6), mixed: b(7), calendar: b(8) }
     }
 }
 /// A per-conversation reply address: "reply+AB12…@host", "reply-…@host" or "…@reply.host",
@@ -478,6 +488,8 @@ pub enum DraftCheck {
 pub struct DeliveryHeaders {
     pub addresses: Vec<String>,
     pub delivered_to: Vec<String>,
+    /// RFC 8098 request, for display only. Never retain its callback as a recipient.
+    pub read_receipt_requested: bool,
 }
 /// Round 12: the addresses a message was delivered to, from its header fields in message order,
 /// for choosing the identity it arrived at (never reply-all recipients): every Delivered-To from
@@ -501,7 +513,12 @@ pub fn delivery_order(fields: &[(String, String)]) -> DeliveryHeaders {
             }
         }
     }
-    DeliveryHeaders { addresses: out, delivered_to: of("Delivered-To").into_iter().take(100).map(str::to_owned).collect() }
+    let requests = of("Disposition-Notification-To");
+    DeliveryHeaders {
+        addresses: out,
+        delivered_to: of("Delivered-To").into_iter().take(100).map(str::to_owned).collect(),
+        read_receipt_requested: matches!(&requests[..], [v] if v.len() <= 4096 && !addrs(v).is_empty()),
+    }
 }
 /// Round 12: the reasons a message is recorded as one that could not be read (its answer, its
 /// fields or its size), kept as an entry so the app shows it, and read again on a schedule.
@@ -731,6 +748,8 @@ pub struct WritableFolder {
 pub enum MoveLocation {
     Original,
     Destination(String),
+    /// The original and a matching new copy are present, without a confirmed COPYUID.
+    Both,
     Ambiguous,
 }
 pub enum Outcome {

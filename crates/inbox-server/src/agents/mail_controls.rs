@@ -316,6 +316,81 @@ pub(super) fn commands() -> Vec<Spec> {
         },
         Spec {
             group: "Mail",
+            name: "read_morning_brief",
+            description: "Read one account's morning brief as Markdown with local inbox://mail/ conversation links. Includes unread people mail since 6 PM yesterday, earlier questions awaiting a reply (up to 50 of each), and up to two each of today's invitations, reminders, follow-ups and due tasks. Uses local mail only. No mail is opened or changed.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({
+                "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT }
+            }), &["account"]),
+            action: Action::MorningBrief,
+        },
+        Spec {
+            group: "Mail",
+            name: "list_agenda",
+            description: "Lists one account's local invitations, reminders, follow-ups and tasks over a half-open date range of up to 32 days. Include today to see past-due tasks. No mail is opened. Set format to ics for a personal calendar snapshot of up to 250 visible items (calendar is null when empty).",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({
+                "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT },
+                "start_ms": { "type": "integer", "description": "Start in Unix milliseconds, inclusive." },
+                "end_ms": { "type": "integer", "description": "End in Unix milliseconds, exclusive." },
+                "format": { "type": "string", "enum": ["json", "ics"], "default": "json" }
+            }), &["account", "start_ms", "end_ms"]),
+            action: Action::Engine(|a| json!({ "Agenda": {
+                "accounts": [a["account"]], "start_ms": a["start_ms"], "end_ms": a["end_ms"]
+            }})),
+        },
+        Spec {
+            group: "Mail",
+            name: "list_tasks",
+            description: "Lists open tasks linked to mail in one account, oldest revision first. Use the last task's revision as after for the next page.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({
+                "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT },
+                "after": { "type": "integer", "minimum": 0, "default": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 100 }
+            }), &["account"]),
+            action: Action::Engine(|a| json!({ "Tasks": {
+                "account": a["account"], "after": a["after"].as_u64().unwrap_or(0), "limit": a["limit"].as_u64().unwrap_or(100)
+            }})),
+        },
+        Spec {
+            group: "Mail",
+            name: "set_task",
+            description: "Adds a local task to a conversation without moving or marking mail. One task per conversation. To rename or reschedule it, include its current revision from list_tasks.",
+            tier: Tier::Organize,
+            confirm: false,
+            schema: object(json!({
+                "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT },
+                "conversation": { "type": "string", "minLength": 1 },
+                "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+                "due": { "type": "string", "minLength": 10, "maxLength": 10, "description": "Local calendar date, YYYY-MM-DD." },
+                "revision": { "type": "integer", "minimum": 1, "description": "Omit when adding." }
+            }), &["account", "conversation", "title", "due"]),
+            action: Action::Engine(|a| json!({ "SetTask": {
+                "key": { "account": a["account"], "id": a["conversation"] },
+                "title": a["title"], "due": a["due"], "revision": a["revision"]
+            }})),
+        },
+        Spec {
+            group: "Mail",
+            name: "complete_task",
+            description: "Completes the open task on a conversation at its current revision. The original mail stays where it is.",
+            tier: Tier::Organize,
+            confirm: false,
+            schema: object(json!({
+                "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT },
+                "conversation": { "type": "string", "minLength": 1 },
+                "revision": { "type": "integer", "minimum": 1 }
+            }), &["account", "conversation", "revision"]),
+            action: Action::Engine(|a| json!({ "CompleteTask": {
+                "key": { "account": a["account"], "id": a["conversation"] }, "revision": a["revision"]
+            }})),
+        },
+        Spec {
+            group: "Mail",
             name: "watch_thread",
             description: "Watches or stops watching a conversation. Replies to a watched thread always notify, even when general notifications are muted or the thread is in Other.",
             tier: Tier::Organize,
@@ -366,7 +441,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Mail",
             name: "list_recommendations",
-            description: "On-device adaptive triage recommendations learned from interactive opens, replies, stars and unopened archives/deletes (zero LLMs). Each item has an id, kind, exact behavioral reason, engagement score, available actions and optional unsubscribe target.",
+            description: "On-device adaptive triage recommendations learned from interactive opens, replies, stars and unopened archives/deletes (zero LLMs). Each item has an id, kind, exact behavioral reason, engagement score, available actions and optional unsubscribe target. For an unsubscribe candidate, use the separate unsubscribe tool on its (message, conversation, list details) tuple only when requested.",
             tier: Tier::Read,
             confirm: false,
             schema: object(json!({
@@ -398,12 +473,12 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Mail",
             name: "apply_recommendation",
-            description: "Applies an adaptive triage recommendation by id: writes the sender's split choice immediately and refiles existing and future mail (move_to_feed, move_to_other, move_to_important, keep, or unsubscribe to file to Other when List-Unsubscribe exists).",
+            description: "Applies an adaptive triage recommendation by id: writes the sender's split choice immediately and refiles existing and future mail (move_to_feed, move_to_other, move_to_important, or keep in Important). Unsubscribing is a separate send-tier action.",
             tier: Tier::Organize,
             confirm: false,
             schema: object(json!({
                 "id": { "type": "string", "minLength": 1, "maxLength": 512, "description": "A recommendation id from list_recommendations." },
-                "action": { "type": "string", "enum": ["move_to_feed", "move_to_other", "move_to_important", "unsubscribe", "keep"], "description": "Action to apply to the recommendation." }
+                "action": { "type": "string", "enum": ["move_to_feed", "move_to_other", "move_to_important", "keep"], "description": "Action to apply to the recommendation." }
             }), &["id", "action"]),
             action: Action::Engine(|a| json!({ "ApplyRecommendation": {
                 "id": a["id"],

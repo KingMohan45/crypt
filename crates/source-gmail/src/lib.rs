@@ -655,6 +655,7 @@ fn headers(thread: bool) -> Vec<(String, String)> {
             "References",
             "In-Reply-To",
             "Reply-To",
+            "Disposition-Notification-To",
             "Delivered-To",
             "X-Original-To",
             "X-Forwarded-To",
@@ -674,6 +675,8 @@ fn headers(thread: bool) -> Vec<(String, String)> {
             "Authentication-Results",
             "Content-Type",
             "Content-Disposition",
+            "Content-Class",
+            "Sender",
         ]
         .iter()
         .map(|n| ("metadataHeaders".into(), n.to_string())),
@@ -2601,21 +2604,8 @@ impl s::Source for Gmail {
     }
     fn raw_message<'a>(&'a self, entry: &'a str, cap: usize) -> s::Call<'a, Vec<u8>> {
         Box::pin(async move {
-            use base64::Engine as _;
             self.verify_identity().await?;
-            let id = self.native(entry)?;
-            // format=raw: 60 units; a get never marks the message read.
-            let r: Raw = self
-                .api
-                .get(&format!("messages/{id}"), &query(&[("format", "raw"), ("fields", "raw")]), 60, cap / 3 * 4 + 64 * 1024)
-                .await?;
-            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(r.raw.trim_end_matches('='))
-                .map_err(|_| Error::Protocol)?;
-            if bytes.len() > cap {
-                return Err(Error::Limit);
-            }
-            Ok(bytes)
+            parts::original(&self.api, self.native(entry)?, cap).await
         })
     }
     fn fetch_part<'a>(&'a self, r: s::PartRequest, sink: &'a mut dyn s::PartSink) -> s::Call<'a, s::PartReceipt> {

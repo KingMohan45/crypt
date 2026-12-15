@@ -24,6 +24,9 @@ pub struct RuleMail {
     pub seq: i64,
     pub date_ms: i64,
     pub facts: Facts,
+    // A one-to-one pitch can have List-Unsubscribe. A mailing list,
+    // campaign, calendar invite or automatic reply isn't cold outreach.
+    broadcast: bool,
 }
 
 /// How one of a run's changes is undone.
@@ -36,7 +39,7 @@ pub enum RunOp {
     Local(i64),
     /// A reminder set: undone by returning the conversation (Unsnooze).
     Snooze,
-    /// A deterministic filing override (Quiet to Other): undone by restoring the previous override.
+    /// Undo a split change by restoring the previous override.
     Filing { prev: Option<String> },
 }
 
@@ -84,7 +87,7 @@ pub struct RunGroup {
 /// wrote it, the addresses it came to, its subject (its own header's, else its conversation's), its
 /// List signals, and whether it carries a file (the test the list's cards use).
 const FACTS: &str = "coalesce(e.author,''),coalesce(e.endpoint,''),
-     (SELECT json_group_array(r.endpoint ORDER BY r.rowid) FROM recipients r WHERE (r.a,r.entry)=(e.a,e.id) AND r.role IN ('to','cc') AND r.endpoint IS NOT NULL),
+     (SELECT json_group_array(json_array(r.role,coalesce(r.name,''),coalesce(r.endpoint,'')) ORDER BY r.rowid) FROM recipients r WHERE (r.a,r.entry)=(e.a,e.id) AND r.role IN ('to','cc')),
      coalesce((SELECT h.subject FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id)),c.title),
      coalesce((SELECT s.bits FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id)),0),
      EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NOT NULL) OR EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id) AND s.bits&128 AND EXISTS(SELECT 1 FROM accounts ac WHERE ac.id=e.a AND ac.kind='google')) OR EXISTS(SELECT 1 FROM server_attachment g WHERE (g.a,g.entry)=(e.a,e.id))";
@@ -104,10 +107,11 @@ fn rule_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<RuleMail> {
         entry: r.get(2)?,
         seq: r.get(0)?,
         date_ms: r.get(4)?,
+        broadcast: signals.list || signals.bulk || signals.campaign || signals.calendar || signals.auto,
         facts: Facts {
             from_name: r.get(5)?,
             from_address: r.get(6)?,
-            to: serde_json::from_str(&to).unwrap_or_default(),
+            recipients: serde_json::from_str(&to).unwrap_or_default(),
             subject: r.get(8)?,
             kind: MailKind::from_bundle(&r.get::<_, String>(11)?),
             list: signals.list || signals.unsubscribe,
@@ -135,17 +139,23 @@ fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
     })
 }
 
+pub(super) const TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS autopilot_rule(id TEXT PRIMARY KEY,body TEXT NOT NULL,revision INTEGER NOT NULL,made_ms INTEGER NOT NULL,changed_ms INTEGER NOT NULL,server TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS autopilot_run(seq INTEGER PRIMARY KEY AUTOINCREMENT,rule TEXT NOT NULL,a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,conversation TEXT NOT NULL,entry TEXT NOT NULL,subject TEXT NOT NULL,sender TEXT NOT NULL,at_ms INTEGER NOT NULL,did TEXT NOT NULL,ops TEXT NOT NULL,undone INTEGER NOT NULL DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS autopilot_run_entry ON autopilot_run(rule,a,entry);
+    CREATE INDEX IF NOT EXISTS autopilot_run_conversation ON autopilot_run(a,conversation,seq);
+    CREATE TABLE IF NOT EXISTS autopilot_firing(run INTEGER PRIMARY KEY REFERENCES autopilot_run(seq) ON DELETE CASCADE,firing INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS autopilot_body(seq INTEGER NOT NULL REFERENCES arrival(seq) ON DELETE CASCADE,
+        rule TEXT NOT NULL REFERENCES autopilot_rule(id) ON DELETE CASCADE,PRIMARY KEY(seq,rule)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS offer_schedule(a TEXT NOT NULL,entry TEXT NOT NULL,last_day INTEGER NOT NULL,
+       PRIMARY KEY(a,entry),FOREIGN KEY(a,entry) REFERENCES entries(a,id) ON UPDATE CASCADE ON DELETE CASCADE) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS offer_due ON offer_schedule(a,last_day);
+    CREATE TABLE IF NOT EXISTS autopilot_seen(singleton INTEGER PRIMARY KEY CHECK(singleton=1),seq INTEGER NOT NULL);";
+
 impl Store {
     /// The tables, made when missing. The arrivals already here are looked at already: a rule
     /// never acts on mail that came before the tables did.
     pub(crate) fn init_autopilot(&self) -> Result<()> {
-        self.db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS autopilot_rule(id TEXT PRIMARY KEY,body TEXT NOT NULL,revision INTEGER NOT NULL,made_ms INTEGER NOT NULL,changed_ms INTEGER NOT NULL,server TEXT NOT NULL,deleted INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS autopilot_run(seq INTEGER PRIMARY KEY AUTOINCREMENT,rule TEXT NOT NULL,a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,conversation TEXT NOT NULL,entry TEXT NOT NULL,subject TEXT NOT NULL,sender TEXT NOT NULL,at_ms INTEGER NOT NULL,did TEXT NOT NULL,ops TEXT NOT NULL,undone INTEGER NOT NULL DEFAULT 0);
-             CREATE INDEX IF NOT EXISTS autopilot_run_entry ON autopilot_run(rule,a,entry);
-             CREATE TABLE IF NOT EXISTS autopilot_firing(run INTEGER PRIMARY KEY REFERENCES autopilot_run(seq) ON DELETE CASCADE,firing INTEGER NOT NULL) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS autopilot_seen(singleton INTEGER PRIMARY KEY CHECK(singleton=1),seq INTEGER NOT NULL);",
-        )?;
+        self.db.execute_batch(TABLES_SQL)?;
         let seen: i64 = if self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='arrival')", [], |r| r.get::<_, bool>(0))? {
             self.db.query_row("SELECT coalesce(max(seq),0) FROM arrival", [], |r| r.get(0))?
         } else {
@@ -161,23 +171,64 @@ impl Store {
         let mut kept = rule.clone();
         kept.changed_ms = now_ms;
         let body = serde_json::to_string(&kept).map_err(|_| Error::Invalid("rule body"))?;
-        let kept_revision: Option<i64> = self.db.prepare_cached("SELECT revision FROM autopilot_rule WHERE id=?1")?.query_row([&rule.id], |r| r.get(0)).optional()?;
+        let tx = self.db.unchecked_transaction()?;
+        let kept_revision: Option<i64> = tx.prepare_cached("SELECT revision FROM autopilot_rule WHERE id=?1")?.query_row([&rule.id], |r| r.get(0)).optional()?;
         let written = match kept_revision {
-            None => self.db.execute(
+            None => tx.execute(
                 "INSERT INTO autopilot_rule VALUES(?1,?2,?3,?4,?4,?5,0)",
                 params![rule.id, body, rule.revision, now_ms, server],
             )?,
-            Some(revision) if rule.revision >= revision => self.db.execute(
+            Some(revision) if rule.revision >= revision => tx.execute(
                 "UPDATE autopilot_rule SET body=?2,revision=?3,changed_ms=?4,server=?5,deleted=0 WHERE id=?1",
                 params![rule.id, body, rule.revision, now_ms, server],
             )?,
             Some(_) => 0,
         };
+        if written == 1 {
+            tx.execute("DELETE FROM autopilot_body WHERE rule=?1", [&rule.id])?;
+        }
+        if written == 1 && rule.id == inbox_api::rules::EXPIRED_OFFERS_ID && !rule.on {
+            tx.execute("DELETE FROM offer_schedule", [])?;
+        }
+        tx.commit()?;
         Ok(written == 1)
+    }
+    /// One import is one transaction. A retry, even after losing the reply,
+    /// neither duplicates a rule nor overwrites an existing rule or tombstone.
+    pub fn import_rules(&mut self, account: &str, rules: &[Rule], server: &str, now_ms: i64) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let mut present = std::collections::HashSet::new();
+        for row in tx.prepare_cached("SELECT body FROM autopilot_rule WHERE deleted=0")?.query_map([], |r| r.get::<_, String>(0))? {
+            if let Ok(rule) = serde_json::from_str::<Rule>(&row?)
+                && rule.account.as_deref() == Some(account)
+            {
+                present.insert((rule.message_only, rule.when, rule.then));
+            }
+        }
+        for rule in rules {
+            if !present.insert((rule.message_only, rule.when.clone(), rule.then.clone())) {
+                continue;
+            }
+            let mut kept = rule.clone();
+            kept.changed_ms = now_ms;
+            let body = serde_json::to_string(&kept).map_err(|_| Error::Invalid("rule body"))?;
+            tx.execute("INSERT INTO autopilot_rule VALUES(?1,?2,1,?3,?3,?4,0)", params![kept.id, body, now_ms, server])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
     /// Forget a rule (a tombstone stays). True when there was one.
     pub fn delete_rule(&self, id: &str, now_ms: i64) -> Result<bool> {
-        Ok(self.db.execute("UPDATE autopilot_rule SET deleted=1,changed_ms=?2 WHERE id=?1 AND deleted=0", params![id, now_ms])? == 1)
+        let tx = self.db.unchecked_transaction()?;
+        let deleted = tx.execute("UPDATE autopilot_rule SET deleted=1,changed_ms=?2 WHERE id=?1 AND deleted=0", params![id, now_ms])? == 1;
+        if deleted {
+            tx.execute("DELETE FROM autopilot_body WHERE rule=?1", [id])?;
+        }
+        if deleted && id == inbox_api::rules::EXPIRED_OFFERS_ID {
+            tx.execute("DELETE FROM offer_schedule", [])?;
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
     /// Every rule kept and not deleted, oldest first (by when it was first made).
     pub fn rules(&self) -> Result<Vec<Rule>> {
@@ -193,20 +244,90 @@ impl Store {
     /// and the seq of the newest arrival there is (to mark looked at, even when none is returned).
     pub fn rule_arrivals(&self, limit: usize) -> Result<(Vec<RuleMail>, i64)> {
         let last: i64 = self.db.query_row("SELECT coalesce(max(seq),0) FROM arrival", [], |r| r.get(0))?;
+        let seen = self.db.query_row("SELECT seq FROM autopilot_seen", [], |r| r.get(0))?;
+        Ok((self.rule_arrival_range(seen, last, limit)?, last))
+    }
+
+    fn rule_arrival_range(&self, after: i64, through: i64, limit: usize) -> Result<Vec<RuleMail>> {
         let mut st = self.db.prepare_cached(&format!(
             "SELECT v.seq,v.a,v.entry,v.conversation,e.date_ms,{FACTS},
        coalesce((SELECT f.bundle FROM filing f WHERE (f.a,f.id)=(e.a,e.conversation)),c.category),{TEXT}
      FROM arrival v JOIN entries e ON (e.a,e.id)=(v.a,v.entry) JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
-     WHERE v.seq>(SELECT seq FROM autopilot_seen)
+     WHERE v.seq>?2 AND v.seq<=?3
        AND EXISTS(SELECT 1 FROM memberships m CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='inbox')
        AND NOT EXISTS(SELECT 1 FROM memberships m CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role IN ('junk','trash','sent','drafts'))
        AND (e.endpoint IS NULL OR lower(e.endpoint) NOT IN(SELECT lower(endpoint) FROM accounts WHERE id=e.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=e.a))
      ORDER BY v.seq LIMIT ?1"
         ))?;
-        let mut rows = st.query_map([limit as i64], rule_mail)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut rows = st.query_map(params![limit as i64, after, through], rule_mail)?.collect::<rusqlite::Result<Vec<_>>>()?;
         self.enrich_cold_outreach(&mut rows)?;
-        Ok((rows, last))
+        Ok(rows)
     }
+
+    /// The same eligibility test as the original delivery. Never act on a
+    /// different entry or on a thread now in Spam, Trash, Sent or Drafts.
+    pub fn rule_arrival(&self, seq: i64) -> Result<Option<RuleMail>> {
+        Ok(self.rule_arrival_range(seq - 1, seq, 1)?.pop())
+    }
+
+    /// Use the cached body, never an attachment or a provider snippet. A Gmail
+    /// arrival often has only headers on its first pass. Remember just that
+    /// rule and arrival until the normal reader/download lane has the text.
+    pub fn matches_rule(&self, rule: &Rule, mail: &RuleMail) -> Result<bool> {
+        inbox_api::rules::matches(&rule.when, &mail.facts, || {
+            let body: Option<String> = self.db.prepare_cached(
+                "SELECT substr(readable,1,128000) FROM parts WHERE (a,entry)=(?1,?2)
+                 AND filename IS NULL AND mime IN ('text/plain','text/html') AND readable IS NOT NULL
+                 ORDER BY mime='text/plain' DESC,id LIMIT 1"
+            )?.query_row(params![mail.account, mail.entry], |r| r.get(0)).optional()?;
+            if body.is_none() && mail.seq > 0 {
+                self.db.execute("INSERT OR IGNORE INTO autopilot_body(seq,rule) VALUES(?1,?2)", params![mail.seq, rule.id])?;
+            }
+            Ok(body.unwrap_or_default())
+        })
+    }
+
+    /// A completion takes the indexed path. A periodic pass recovers a crash
+    /// between a cache write and its callback. Keep only the first day of a
+    /// delivery; opening an old message shouldn't trigger an automatic action.
+    pub fn ready_rule_bodies(&self, target: Option<(&str, &str)>, now: i64) -> Result<Vec<(i64, String)>> {
+        if !self.db.prepare_cached("SELECT 1 FROM autopilot_body LIMIT 1")?.exists([])? {
+            return Ok(Vec::new());
+        }
+        let cutoff = now.saturating_sub(86_400_000);
+        let from = if target.is_some() {
+            "arrival v CROSS JOIN autopilot_body w ON w.seq=v.seq AND (v.a,v.entry)=(?2,?3)"
+        } else {
+            self.db.execute(
+                "DELETE FROM autopilot_body WHERE seq IN (SELECT w.seq FROM autopilot_body w CROSS JOIN arrival v ON v.seq=w.seq WHERE v.at_ms<?1)",
+                [cutoff],
+            )?;
+            "autopilot_body w CROSS JOIN arrival v ON v.seq=w.seq"
+        };
+        let sql = format!(
+            "SELECT w.seq,w.rule FROM {from} JOIN autopilot_rule r ON r.id=w.rule
+             WHERE v.at_ms>=?1
+               AND EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry)=(v.a,v.entry) AND p.filename IS NULL
+                 AND p.mime IN ('text/plain','text/html') AND p.readable IS NOT NULL)
+             ORDER BY w.seq,r.made_ms,r.id LIMIT 200"
+        );
+        let mut st = self.db.prepare_cached(&sql)?;
+        let mut rows = match target {
+            Some((a, entry)) => st.query(params![cutoff, a, entry])?,
+            None => st.query([cutoff])?,
+        };
+        let mut ready = Vec::new();
+        while let Some(r) = rows.next()? {
+            ready.push((r.get(0)?, r.get(1)?));
+        }
+        Ok(ready)
+    }
+
+    pub fn finish_rule_body(&self, seq: i64, rule: &str) -> Result<()> {
+        self.db.execute("DELETE FROM autopilot_body WHERE seq=?1 AND rule=?2", params![seq, rule])?;
+        Ok(())
+    }
+
     /// The arrivals up to `seq` are looked at.
     pub fn rules_seen(&self, seq: i64) -> Result<()> {
         self.db.execute("UPDATE autopilot_seen SET seq=max(seq,?1)", [seq])?;
@@ -234,12 +355,61 @@ impl Store {
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM autopilot_run WHERE rule=?1 AND a=?2 AND entry=?3)")?
             .query_row(params![rule, a, entry], |r| r.get(0))?)
     }
+    /// Publish the split and its undo record together. A failed history write
+    /// must leave the old split intact, including any earlier Quiet rule.
+    pub fn note_filing_run(&self, mut run: NewRun, bundle: &str) -> Result<i64> {
+        let tx = self.db.unchecked_transaction()?;
+        let prev = self.set_filing_override(&tx, &run.key.account, &run.key.id, Some(bundle), run.at_ms)?;
+        run.ops.push(RunOp::Filing { prev });
+        let seq = Self::note_rule_run_in(&tx, &run)?;
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    /// Undoing a split change out of order must neither overwrite a newer
+    /// choice nor resurrect the undone one later. Splice its previous value
+    /// into the next active move, or restore it directly if it was the last.
+    pub fn finish_rule_undo(&self, row: &RunRow, now: i64) -> Result<bool> {
+        let prev = row.ops.iter().find_map(|op| match op {
+            RunOp::Filing { prev } => Some(prev.as_deref()),
+            _ => None,
+        });
+        let Some(prev) = prev else {
+            self.rule_row_undone(row.seq)?;
+            return Ok(false);
+        };
+        let tx = self.db.unchecked_transaction()?;
+        let next: Option<(i64, i64)> = tx.prepare_cached(
+            "SELECT r.seq,op.key FROM autopilot_run r CROSS JOIN json_each(r.ops) op
+             WHERE (r.a,r.conversation)=(?1,?2) AND r.seq>?3 AND r.undone=0
+               AND json_extract(op.value,'$.kind')='filing'
+             ORDER BY r.seq,op.key LIMIT 1"
+        )?.query_row(params![row.key.account, row.key.id, row.seq], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        if let Some((seq, index)) = next {
+            tx.execute(
+                "UPDATE autopilot_run SET ops=json_set(ops,'$['||?2||'].op.prev',?3) WHERE seq=?1",
+                params![seq, index, prev],
+            )?;
+        } else {
+            self.set_filing_override(&tx, &row.key.account, &row.key.id, prev, now)?;
+        }
+        self.rule_row_undone(row.seq)?;
+        tx.commit()?;
+        Ok(next.is_none())
+    }
+
     /// Note a time a rule acted, in the run `firing` names (0: this row starts one); the oldest
     /// rows past [`KEEP_RUNS`] go, once they are a day old. Its seq.
     pub fn note_rule_run(&self, run: &NewRun) -> Result<i64> {
+        let tx = self.db.unchecked_transaction()?;
+        let seq = Self::note_rule_run_in(&tx, run)?;
+        tx.commit()?;
+        Ok(seq)
+    }
+
+    pub(super) fn note_rule_run_in(tx: &rusqlite::Connection, run: &NewRun) -> Result<i64> {
         let did = serde_json::to_string(&run.did).map_err(|_| Error::Invalid("rule actions"))?;
         let ops = serde_json::to_string(&run.ops).map_err(|_| Error::Invalid("rule undo"))?;
-        let tx = self.db.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO autopilot_run(rule,a,conversation,entry,subject,sender,at_ms,did,ops) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![run.rule, run.key.account, run.key.id, run.entry, run.subject, run.from, run.at_ms, did, ops],
@@ -253,7 +423,6 @@ impl Store {
             "DELETE FROM autopilot_run WHERE seq<=(SELECT seq FROM autopilot_run ORDER BY seq DESC LIMIT 1 OFFSET ?1) AND at_ms<?2",
             params![KEEP_RUNS, run.at_ms.saturating_sub(86_400_000)],
         )?;
-        tx.commit()?;
         Ok(seq)
     }
     /// Every time a rule acted, newest first: one group a run, its rows newest first, wherever
@@ -311,7 +480,8 @@ impl Store {
         let mut own_map: std::collections::HashMap<String, Vec<String>> = Default::default();
         for mail in mails.iter_mut() {
             let addr = mail.facts.from_address.trim().to_ascii_lowercase();
-            if !addr.contains('@') {
+            if mail.broadcast || !addr.contains('@') || matches!(mail.facts.kind, MailKind::Receipt | MailKind::Delivery)
+                || self.sender_choice(&mail.account, &addr)?.is_some() {
                 continue;
             }
             if !own_map.contains_key(&mail.account) {
@@ -326,9 +496,9 @@ impl Store {
             // Gate 1: prior reply to sender or own message in this thread?
             let sent_before: bool = self
                 .db
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM correspondent_sent WHERE a=?1 AND lower(address)=?2 AND n>0)")
-                .and_then(|mut s| s.query_row(params![&mail.account, &addr], |r| r.get(0)))
-                .unwrap_or(false);
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM correspondent WHERE a=?1 AND address=?2 AND written)
+                                    OR EXISTS(SELECT 1 FROM correspondent_sent WHERE a=?1 AND address=?2 AND n>0)")?
+                .query_row(params![&mail.account, &addr], |r| r.get(0))?;
             let replied_in_thread: bool = if sent_before {
                 true
             } else {
@@ -355,7 +525,7 @@ impl Store {
             let header_hint: String = self
                 .db
                 .prepare_cached(
-                    "SELECT coalesce(mid,'') || ' ' || coalesce(reply_to,'') || ' ' || coalesce(refs,'') FROM compose_headers WHERE a=?1 AND entry=?2",
+                    "SELECT coalesce(mid,'') || ' ' || coalesce(reply_to,'') FROM compose_headers WHERE a=?1 AND entry=?2",
                 )?
                 .query_row(params![&mail.account, &mail.entry], |r| r.get(0))
                 .optional()?
@@ -443,6 +613,8 @@ mod tests {
     fn rule(id: &str, revision: i64) -> Rule {
         Rule {
             id: id.into(),
+            name: String::new(),
+            message_only: false,
             said: "when a receipt arrives, label it Receipts".into(),
             when: vec![Condition::Kind(MailKind::Receipt)],
             then: vec![Action::Label("Receipts".into())],
@@ -611,7 +783,10 @@ mod tests {
             Facts {
                 from_name: "Ann".into(),
                 from_address: "ann@example.com".into(),
-                to: vec!["me@example.com".into(), "bo@example.com".into()],
+                recipients: vec![
+                    inbox_api::rules::Recipient { role: "to".into(), name: "Me".into(), address: "me@example.com".into() },
+                    inbox_api::rules::Recipient { role: "cc".into(), name: "Bo".into(), address: "bo@example.com".into() },
+                ],
                 subject: "Own subject".into(),
                 kind: MailKind::Newsletter,
                 list: true,

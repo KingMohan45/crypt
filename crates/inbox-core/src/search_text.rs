@@ -38,8 +38,125 @@ pub fn tokens(q: &str) -> Vec<Token> {
     out
 }
 
-pub const IS_VALUES: &[&str] = &["unread", "read", "starred", "unstarred", "unanswered", "waiting"];
+/// A message's visible addressing. A missing To header is not evidence of a blind copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecipientFilter {
+    Direct,
+    Group,
+    To,
+    Cc,
+}
+
+impl RecipientFilter {
+    pub fn of(op: &str, value: &str) -> Option<Self> {
+        match op {
+            "is" if value.eq_ignore_ascii_case("direct") => Some(Self::Direct),
+            "is" if value.eq_ignore_ascii_case("group") => Some(Self::Group),
+            "to" if value.eq_ignore_ascii_case("me") => Some(Self::To),
+            "cc" if value.eq_ignore_ascii_case("me") => Some(Self::Cc),
+            _ => None,
+        }
+    }
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Direct => "is:direct",
+            Self::Group => "is:group",
+            Self::To => "to:me",
+            Self::Cc => "cc:me",
+        }
+    }
+}
+
+/// An explicit chronological search. Without it, the engine ranks text
+/// matches and shows filter-only searches newest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateOrder {
+    Newest,
+    Oldest,
+}
+
+impl DateOrder {
+    pub fn of(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("newest") {
+            Some(Self::Newest)
+        } else if value.eq_ignore_ascii_case("oldest") {
+            Some(Self::Oldest)
+        } else {
+            None
+        }
+    }
+
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Newest => "sort:newest",
+            Self::Oldest => "sort:oldest",
+        }
+    }
+}
+
+/// A Gmail category is an explicit system label on a message. It isn't
+/// Crypt's local filing of the conversation, or a user label of the same name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GmailCategory {
+    pub name: &'static str,
+    pub label: &'static str,
+}
+
+impl GmailCategory {
+    pub const ALL: [Self; 5] = [
+        Self { name: "Primary", label: "CATEGORY_PERSONAL" },
+        Self { name: "Promotions", label: "CATEGORY_PROMOTIONS" },
+        Self { name: "Social", label: "CATEGORY_SOCIAL" },
+        Self { name: "Updates", label: "CATEGORY_UPDATES" },
+        Self { name: "Forums", label: "CATEGORY_FORUMS" },
+    ];
+
+    pub fn of(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name.eq_ignore_ascii_case(value) || c.label.eq_ignore_ascii_case(value))
+    }
+
+    pub fn token(self) -> String {
+        format!("category:{}", self.name.to_ascii_lowercase())
+    }
+}
+
+/// A local conversation state, independent of the provider's flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadMark {
+    Pinned,
+    Watched,
+    Muted,
+}
+
+impl ThreadMark {
+    pub fn of(op: &str, value: &str) -> Option<Self> {
+        if op != "is" {
+            return None;
+        }
+        match value {
+            v if v.eq_ignore_ascii_case("pinned") => Some(Self::Pinned),
+            v if v.eq_ignore_ascii_case("watched") => Some(Self::Watched),
+            v if v.eq_ignore_ascii_case("muted") => Some(Self::Muted),
+            _ => None,
+        }
+    }
+
+    pub fn in_query(self, query: &str) -> bool {
+        tokens(query).iter().any(|t| Self::of(t.op.as_deref().unwrap_or_default(), &t.value) == Some(self))
+    }
+}
+
+pub const IS_VALUES: &[&str] = &["unread", "read", "starred", "unstarred", "pinned", "watched", "muted", "unanswered", "waiting", "direct", "group", "task", "overdue", "sales", "expired"];
 pub const HAS_VALUES: &[&str] = &["attachment", "attachments"];
+
+pub fn asks_for_tasks(query: &str) -> bool {
+    tokens(query).iter().any(|t| match t.op.as_deref() {
+        Some("is") => t.value.eq_ignore_ascii_case("task") || t.value.eq_ignore_ascii_case("overdue"),
+        Some("task" | "due") => !t.value.is_empty(),
+        _ => false,
+    })
+}
+
 /// A word with a minus before it, which other mail apps leave out of the results: the engine
 /// can't, and would look for the word itself.
 pub fn left_out(raw: &str) -> bool {
@@ -49,12 +166,15 @@ pub fn left_out(raw: &str) -> bool {
 /// What goes to the engine: the words less any operator still waiting for its value ("from:"
 /// as the person picks someone), which the engine would otherwise search for as a word.
 pub fn engine_text(q: &str, addresses: &[String]) -> String {
-    tokens(q)
-        .iter()
-        .filter(|t| !(t.op.is_some() && t.value.is_empty()) && !left_out(&q[t.range.clone()]))
-        .map(|t| match t.op.as_deref() {
-            // from:me and to:me: the person's own addresses, any of them (OR joins them).
-            Some(op @ ("from" | "to" | "cc")) if t.value.eq_ignore_ascii_case("me") && !addresses.is_empty() => addresses.iter().map(|a| format!("{op}:{a}")).collect::<Vec<_>>().join(" OR "),
+    let parts = tokens(q);
+    let or = |i: usize| parts.get(i).is_some_and(|t| &q[t.range.clone()] == "OR");
+    parts.iter().enumerate()
+        .filter(|(_, t)| !(t.op.is_some() && t.value.is_empty()) && !left_out(&q[t.range.clone()]))
+        .map(|(i, t)| match t.op.as_deref() {
+            // A standalone to:me or cc:me is a header check in the store (including
+            // aliases). Preserve full-text OR chains, which join text terms only.
+            Some(op @ ("from" | "to" | "cc")) if t.value.eq_ignore_ascii_case("me") && !addresses.is_empty()
+                && (op == "from" || (i > 0 && or(i - 1)) || or(i + 1)) => addresses.iter().map(|a| format!("{op}:{a}")).collect::<Vec<_>>().join(" OR "),
             // A value is: or has: doesn't take would be ignored and match everything; it's
             // looked for as a word instead, as the field's mark says.
             Some("is") if !IS_VALUES.contains(&t.value.to_lowercase().as_str()) => t.value.clone(),

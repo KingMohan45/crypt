@@ -36,6 +36,9 @@ use inbox_api::{Answer, Command, ComposeMode, DraftFields, Fault, Key};
 use rune::TextEdit;
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(unix, windows))]
+pub(crate) mod suggestion;
+
 /// The hold between Send and the message leaving, during which Undo takes it back.
 pub const HOLD_SECS: f64 = 10.0;
 /// How long a message the engine sent stays drawn in its conversation waiting for the copy the
@@ -113,6 +116,8 @@ pub struct Fields {
     /// all that brings a Cc shows Cc alone (round 12: an empty Bcc row asked to be filled).
     #[serde(default)]
     pub show_bcc: bool,
+    #[serde(default)]
+    pub request_read_receipt: bool,
     pub show_quote: bool,
     pub from: String,
     /// The files going with it (Attached), in the order they were added.
@@ -211,7 +216,7 @@ pub fn merge_files(old: &[Attached], d: &inbox_api::Draft, answered: Option<u64>
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     File(PathBuf),
-    /// A picture pasted from the clipboard, written into the profile's compose-files folder.
+    /// A local copy, written into the demo profile's compose-files folder.
     Pasted(PathBuf),
     /// One of the forwarded message's own files.
     Forwarded { account: String, thread: String, message: String, part: String },
@@ -299,6 +304,8 @@ pub fn mime_of(name: &str) -> String {
 }
 
 pub const MB: u64 = 1024 * 1024;
+/// The largest file a single AttachBytes request can carry.
+pub(crate) const MAX_CARRIED: u64 = 22 * MB;
 
 /// A file's name as it's shown and sent: direction marks and overrides (a right-to-left
 /// override can make "...gnp.exe" read "...exe.png") and other control characters taken out.
@@ -345,9 +352,15 @@ pub struct Draft {
     /// Kept by the engine (an account of the person's own), not in the demo's file.
     #[serde(default)]
     pub engine: bool,
+    /// Last edit of a profile-only draft. Older files only have the creation time in the id.
+    #[serde(default)]
+    saved_ms: i64,
     /// The original's entry id (replies and forwards begun this run).
     #[serde(default)]
     pub parent: Option<String>,
+    /// A saved reply has the RFC Message-ID, not the transient local entry id.
+    #[serde(skip)]
+    pub parent_mid: Option<String>,
     /// The conversation a reply was begun in when it has to go as a new message (its original
     /// wasn't on this computer): R there, and the reply box, continue this draft.
     #[serde(default)]
@@ -376,6 +389,21 @@ pub fn sent_elsewhere(d: &Draft) -> bool {
 }
 
 impl Draft {
+    pub fn profile_row(&self) -> inbox_api::DraftRow {
+        let to = self.fields.to.iter().chain(&self.fields.cc)
+            .map(|v| display_name(v).unwrap_or_else(|| address_of(v).to_owned())).filter(|v| !v.is_empty()).collect();
+        let date = if self.saved_ms > 0 { self.saved_ms } else {
+            self.id.strip_prefix('d').and_then(|s| s.split_once('-')).and_then(|(n, _)| n.parse().ok()).unwrap_or_default()
+        };
+        let preview = self.fields.body.split_whitespace().flat_map(|word| word.chars().chain([' ']))
+            .take(200).collect::<String>().trim_end().to_owned();
+        inbox_api::DraftRow {
+            on_server: false, account: self.account.clone(), id: self.id.clone(), local: true,
+            revision: self.revision, conversation: self.thread.as_ref().map(|(_, c)| c.clone()),
+            to, subject: self.fields.subject.clone(), preview, date,
+        }
+    }
+
     pub fn thread_key(&self) -> Option<Key> {
         self.thread.as_ref().map(|(a, t)| Key::new(a.clone(), t.clone()))
     }
@@ -428,7 +456,7 @@ fn begin_id(local: &str) -> Option<String> {
 
 /// The fields the engine keeps, the person's own text apart from the quoted original.
 fn engine_fields(f: &Fields) -> DraftFields {
-    DraftFields { to: f.to.clone(), cc: f.cc.clone(), bcc: f.bcc.clone(), subject: f.subject.clone(), body: f.body.clone() }
+    DraftFields { to: f.to.clone(), cc: f.cc.clone(), bcc: f.bcc.clone(), request_read_receipt: f.request_read_receipt, subject: f.subject.clone(), body: f.body.clone() }
 }
 
 /// What a draft says, to tell one version from another (its line ends and edges aside).
@@ -437,6 +465,9 @@ fn said(f: &Fields) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for list in [&f.to, &f.cc, &f.bcc] {
         list.iter().map(|a| address_of(a).to_lowercase()).collect::<Vec<_>>().hash(&mut h);
+    }
+    if f.request_read_receipt {
+        true.hash(&mut h);
     }
     for text in [&f.subject, &f.body, &f.quote] {
         text.replace('\r', "").trim().hash(&mut h);
@@ -459,7 +490,7 @@ fn from_engine(d: inbox_api::Draft, beside: Option<&Draft>) -> Draft {
     // Text written here never has CRLF and keeps exactly what was typed.
     let mail_text = |t: &str| if t.contains("\r\n") { t.strip_suffix("\r\n").unwrap_or(t).replace("\r\n", "\n") } else { t.to_owned() };
     let (body, quote) = (mail_text(d.authored_body()), d.quote.replace("\r\n", "\n"));
-    let mut fields = Fields { to: d.fields.to, cc: d.fields.cc, bcc: d.fields.bcc, subject: d.fields.subject, body, quote, from: d.from.unwrap_or_default(), ..Fields::default() };
+    let mut fields = Fields { to: d.fields.to, cc: d.fields.cc, bcc: d.fields.bcc, request_read_receipt: d.fields.request_read_receipt, subject: d.fields.subject, body, quote, from: d.from.unwrap_or_default(), ..Fields::default() };
     fields.attachments = files;
     if let Some(b) = beside {
         fields.signature = b.fields.signature.clone();
@@ -477,7 +508,7 @@ fn from_engine(d: inbox_api::Draft, beside: Option<&Draft>) -> Draft {
     let thread = d.thread.map(|t| (d.account.clone(), t)).or_else(|| beside.and_then(|b| b.thread.clone()));
     let saved_here = matches!(&d.server, inbox_api::DraftServer::Saved { revision, .. } if *revision == d.revision);
     let other = d.other_version.clone();
-    let mut back = Draft { other, account_words: None, server: d.server, id: d.id, account: d.account, mode: Mode::of(d.mode), thread, revision: d.revision, fields, engine: true, parent: beside.and_then(|b| b.parent.clone()), begun_in: beside.and_then(|b| b.begun_in.clone()) };
+    let mut back = Draft { other, account_words: None, server: d.server, id: d.id, account: d.account, mode: Mode::of(d.mode), thread, revision: d.revision, fields, engine: true, saved_ms: 0, parent: beside.and_then(|b| b.parent.clone()), parent_mid: d.parent_id, begun_in: beside.and_then(|b| b.begun_in.clone()) };
     // The account has exactly these words: an edit past them is only on this Mac. Carried over
     // from the copy beside it otherwise.
     back.account_words = if saved_here { Some(words_key(&back.fields)) } else { beside.and_then(|b| b.account_words) };
@@ -521,6 +552,10 @@ pub fn words_key(f: &Fields) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (&f.to, &f.cc, &f.bcc, f.subject.trim(), f.body.trim_end(), f.quote.trim_end()).hash(&mut h);
+    // Keep existing drafts' saved fingerprints when the option is off.
+    if f.request_read_receipt {
+        true.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -570,6 +605,7 @@ pub struct Outgoing {
     /// The engine's submission id, once it has one.
     pub engine: Option<i64>,
     pub draft: Draft,
+    unsubscribe: bool,
     pub state: SendState,
     pub at_ms: i64,
     /// Send waits for a save in flight (or the engine's id for a draft just begun).
@@ -1337,7 +1373,7 @@ struct Local {
     #[serde(default)]
     given_subject: String,
 }
-/// Where pasted pictures are written, in the profile.
+/// Where the demo keeps pasted pictures and accepted file copies.
 pub const PASTED_DIR: &str = "compose-files";
 
 /// Writes f whole or not at all: a .tmp beside it, synced, renamed over it. A full disk leaves
@@ -1621,9 +1657,11 @@ impl Outbox {
     /// The account's copy was sent elsewhere and the engine ended this draft: what was written
     /// here past the account's words is kept as a new draft (returned), the rest goes.
     pub fn ended_elsewhere(&mut self, d: Draft) -> Option<Draft> {
-        // The engine already ended it: nothing to discard there.
-        self.drafts.retain(|x| x.id != d.id);
-        self.forget_files(&d.id);
+        // The engine already ended it. No queued work belongs on the new copy.
+        self.drop_local(&d.id);
+        self.flush_wanted.remove(&d.id);
+        self.sent_said.remove(&d.id);
+        self.carry.remove(&d.id);
         save_log(|| format!("ended-elsewhere kept={}", own_words(&d)));
         if !own_words(&d) {
             return None;
@@ -1709,7 +1747,7 @@ impl Outbox {
     pub fn begin(&mut self, account: &str, engine: bool, mode: Mode, thread: Option<&Key>, parent: Option<String>, fields: Fields) -> Draft {
         self.seq += 1;
         let id = if engine { format!("pending-{}", self.seq) } else { format!("d{}-{}", now_ms(), self.seq) };
-        let d = Draft { other: None, account_words: None, server: inbox_api::DraftServer::Local, id: id.clone(), account: account.to_owned(), mode, thread: thread.map(|k| (k.account.clone(), k.id.clone())), revision: i64::from(!engine), fields, engine, parent: parent.clone(), begun_in: None };
+        let d = Draft { other: None, account_words: None, server: inbox_api::DraftServer::Local, id: id.clone(), account: account.to_owned(), mode, thread: thread.map(|k| (k.account.clone(), k.id.clone())), revision: i64::from(!engine), fields, engine, saved_ms: 0, parent: parent.clone(), parent_mid: None, begun_in: None };
         self.drafts.push(d.clone());
         if engine {
             self.queue.push((Command::BeginDraft { from: None, account: account.to_owned(), mode: mode.engine(), parent, id: begin_id(&id) }, Ask::Begin { local: id }));
@@ -1774,6 +1812,7 @@ impl Outbox {
         d.account = account.to_owned();
         d.mode = Mode::New;
         d.parent = None;
+        d.parent_mid = None;
         d.thread = None;
         d.begun_in = None;
         d.server = inbox_api::DraftServer::Local;
@@ -1804,6 +1843,7 @@ impl Outbox {
 
     pub fn save(&mut self, d: &mut Draft) {
         if !d.engine {
+            d.saved_ms = now_ms();
             d.revision += 1;
             match self.drafts.iter_mut().find(|x| x.id == d.id) {
                 Some(x) => *x = d.clone(),
@@ -1874,6 +1914,7 @@ impl Outbox {
             return;
         }
         theirs.parent = None;
+        theirs.parent_mid = None;
         theirs.thread = None;
         theirs.fields.attachments.clear();
         theirs.server = inbox_api::DraftServer::Local;
@@ -1985,9 +2026,9 @@ impl Outbox {
         &self.sent_files
     }
 
-    /// Whether this message on its way is an invitation's answer.
-    pub fn is_answer(&self, out: u64) -> bool {
-        self.outgoing.iter().any(|o| o.id == out && o.engine.is_some_and(|e| self.answers.contains_key(&e)))
+    /// Invitations and list requests have their own notice and nothing to edit on Undo.
+    pub fn generated(&self, out: u64) -> bool {
+        self.outgoing.iter().any(|o| o.id == out && (o.unsubscribe || o.engine.is_some_and(|e| self.answers.contains_key(&e))))
     }
 
     /// An answer taken back: gone, with no draft. Until the engine's own command for it is on
@@ -1997,7 +2038,8 @@ impl Outbox {
         let Some(eid) = o.engine else { return };
         o.undo = true;
         o.asking = true;
-        self.queue.push((Command::UndoSend(eid), Ask::TakeBack { out, replaced }));
+        let cmd = if o.unsubscribe { Command::DiscardHeldSend(eid) } else { Command::UndoSend(eid) };
+        self.queue.push((cmd, Ask::TakeBack { out, replaced }));
     }
 
     pub fn changed(&mut self, id: i64) {
@@ -2047,12 +2089,13 @@ impl Outbox {
             let secs = (due_ms - now_ms) as f64 / 1000.0;
             self.happened.push(match self.answers.get(&s.id) {
                 Some((_, words)) => Happened::Answered(self.seq, words, secs),
+                None if s.unsubscribe => Happened::Answered(self.seq, "Unsubscribe email queued", secs),
                 None => Happened::Resumed(self.seq, secs),
             });
         }
         let claimed = matches!(s.state.as_str(), "submitting" | "relayed");
         let why = s.waiting.as_ref().filter(|w| w.reason != "held").map(|w| (w.reason.to_owned(), w.next_try_ms));
-        self.outgoing.push(Outgoing { id: self.seq, engine: Some(s.id), draft, state, at_ms: now_ms, waiting: false, undo: false, claimed, asking: false, next_ms: 0, why, progress: s.progress, later: None, quiet: false, away: None });
+        self.outgoing.push(Outgoing { id: self.seq, engine: Some(s.id), draft, unsubscribe: s.unsubscribe, state, at_ms: now_ms, waiting: false, undo: false, claimed, asking: false, next_ms: 0, why, progress: s.progress, later: None, quiet: false, away: None });
     }
 
     /// The conversation's draft, if it has one.    /// The conversation's draft, if it has one.
@@ -2066,6 +2109,11 @@ impl Outbox {
     /// New messages not sent yet, newest first.
     pub fn new_drafts(&self) -> impl Iterator<Item = &Draft> {
         self.drafts.iter().rev().filter(|d| d.thread.is_none())
+    }
+    /// Synthetic accounts keep drafts in the profile, outside the store. Include them
+    /// only for the same visible accounts as the directory, never in real mail.
+    pub fn profile_drafts(&self) -> impl Iterator<Item = &Draft> {
+        self.drafts.iter().filter(|d| !d.engine && !d.is_empty())
     }
     /// Conversations with a draft, as list row keys.
     pub fn threads(&self) -> Vec<Key> {
@@ -2091,7 +2139,7 @@ impl Outbox {
         self.seq += 1;
         let engine = draft.engine;
         let due_ms = now_ms + (HOLD_SECS * 1000.0) as i64;
-        self.outgoing.push(Outgoing { id: self.seq, engine: None, draft, state: SendState::Held { due_ms }, at_ms: now_ms, waiting: engine, undo: false, claimed: false, asking: false, next_ms: 0, why: None, progress: None, later: None, quiet: false, away: None });
+        self.outgoing.push(Outgoing { id: self.seq, engine: None, draft, unsubscribe: false, state: SendState::Held { due_ms }, at_ms: now_ms, waiting: engine, undo: false, claimed: false, asking: false, next_ms: 0, why: None, progress: None, later: None, quiet: false, away: None });
         if engine {
             self.try_send(self.seq);
         }
@@ -2104,7 +2152,7 @@ impl Outbox {
         let at = self.drafts.iter().position(|d| d.id == id && d.engine)?;
         let draft = self.drafts.remove(at);
         self.seq += 1;
-        self.outgoing.push(Outgoing { id: self.seq, engine: None, draft, state: SendState::Scheduled { at_ms }, at_ms: now_ms, waiting: true, undo: false, claimed: false, asking: false, next_ms: 0, why: None, progress: None, later: Some(at_ms), quiet: false, away: None });
+        self.outgoing.push(Outgoing { id: self.seq, engine: None, draft, unsubscribe: false, state: SendState::Scheduled { at_ms }, at_ms: now_ms, waiting: true, undo: false, claimed: false, asking: false, next_ms: 0, why: None, progress: None, later: Some(at_ms), quiet: false, away: None });
         self.try_send(self.seq);
         Some(self.seq)
     }
@@ -2307,8 +2355,8 @@ impl Outbox {
         if self.elsewhere(id) {
             return None;
         }
-        // An invitation's answer is taken back, not opened to edit (round 18).
-        if self.is_answer(id) && self.outgoing.iter().any(|o| o.id == id && !o.claimed && matches!(o.state, SendState::Held { .. } | SendState::Waiting)) {
+        // A generated message is taken back, not opened to edit.
+        if self.generated(id) && self.outgoing.iter().any(|o| o.id == id && !o.claimed && matches!(o.state, SendState::Held { .. } | SendState::Waiting)) {
             self.take_back(id, false);
             return None;
         }
@@ -2626,6 +2674,21 @@ impl Outbox {
                     self.queue.push((Command::UndoSend(e), Ask::Undo { out }));
                 }
             }
+            // A reply can be the first (or only) news that this draft went out.
+            // Use the id the editor still owns, before adopting the engine's id or
+            // noting its state. A later subscription update then has nothing to
+            // repeat. Never settle a waiting Send against the ended draft.
+            (Ask::Begin { local: id } | Ask::Save { id }, Ok(Answer::Draft(d)))
+                if d.server == inbox_api::DraftServer::SentElsewhere =>
+            {
+                self.keep.remove(&id);
+                self.drop.remove(&id);
+                self.saving.remove(&id);
+                self.reread.remove(&id);
+                self.draft_changed(inbox_api::DraftChange {
+                    id, account: d.account, server: d.server, other: None,
+                });
+            }
             (Ask::Begin { local }, Ok(Answer::Draft(d))) => {
                 let keep = self.keep.remove(&local);
                 let drop = self.drop.remove(&local);
@@ -2683,6 +2746,7 @@ impl Outbox {
                     if let Some(d) = self.drafts.iter_mut().find(|d| d.id == local) {
                         d.mode = Mode::New;
                         d.parent = None;
+                        d.parent_mid = None;
                         d.begun_in = d.thread.take();
                     }
                     self.keep.insert(local.clone());
@@ -2897,6 +2961,13 @@ impl Outbox {
                 let f = result.err().unwrap_or(Fault::Invalid);
                 self.fail(out, why(&f));
             }
+            (Ask::TakeBack { out, .. }, Ok(Answer::Undone)) => {
+                if let Some(at) = self.outgoing.iter().position(|o| o.id == out)
+                    && let Some(eid) = self.outgoing.remove(at).engine
+                {
+                    self.happened.push(Happened::TakenBack(eid));
+                }
+            }
             (Ask::TakeBack { out, replaced }, Ok(Answer::Draft(d))) => {
                 if let Some(at) = self.outgoing.iter().position(|o| o.id == out) {
                     let o = self.outgoing.remove(at);
@@ -3041,6 +3112,11 @@ impl Outbox {
                 self.happened.push(Happened::SentElsewhere { thread, entry, kept });
                 return;
             }
+            "rejected" if s.unsubscribe => {
+                self.outgoing.retain(|o| o.id != out);
+                self.happened.push(Happened::Note("Couldn’t send the unsubscribe email.".into()));
+                return;
+            }
             "rejected" => {
                 if matches!(o.state, SendState::Failed(_)) { return; }
                 o.asking = true;
@@ -3164,6 +3240,9 @@ pub struct Composer {
     files_polled: Option<Instant>,
     /// Every file row shown, past the first few.
     pub files_all: bool,
+    /// The chosen folder lasts for this session; an offer only for its draft.
+    #[cfg(any(unix, windows))]
+    pub(crate) suggestion: suggestion::Suggestion,
     /// Send was pressed on a message that speaks of a file with none attached, and asked once.
     pub asked_no_file: bool,
     /// The account it was written from was removed: what Send says once, with the From it has now.
@@ -3293,6 +3372,8 @@ impl Composer {
             files_checked: None,
             files_polled: None,
             files_all: false,
+            #[cfg(any(unix, windows))]
+            suggestion: suggestion::Suggestion::default(),
             asked_no_file: false,
             asked_from: None,
             signatures: std::collections::BTreeMap::new(),
@@ -3376,6 +3457,8 @@ impl Composer {
 
     /// Shows `d` in the fields, caret and all.
     pub fn load(&mut self, mut d: Draft) {
+        #[cfg(any(unix, windows))]
+        self.suggestion.reset();
         self.later_open = false;
         self.recipients_open = false;
         self.drop_over = false;
@@ -3427,6 +3510,7 @@ impl Composer {
         cur.revision = d.revision;
         cur.mode = d.mode;
         cur.thread = d.thread.clone().or(cur.thread.take());
+        cur.parent_mid = d.parent_mid.clone();
         let f = &d.fields;
         for (n, (mine, theirs)) in [(&mut cur.fields.to, &f.to), (&mut cur.fields.cc, &f.cc), (&mut cur.fields.bcc, &f.bcc)].into_iter().enumerate() {
             let now = std::mem::take(mine);
@@ -3593,6 +3677,21 @@ impl Composer {
         self.revision += 1;
     }
 
+    /// Re-check the draft after a press. A recipient added by typing, a
+    /// completed draft load or another field must not be added again as Cc.
+    pub fn can_restore_cc(&self, address: &str) -> bool {
+        valid(address) && self.draft.as_ref().is_some_and(|d| d.mode == Mode::ReplyAll)
+            && Field::RECIPIENTS.iter().all(|&f| self.edit_ref(f).text.trim().is_empty()
+                && !self.tokens(f).iter().any(|t| address_of(t).eq_ignore_ascii_case(address)))
+    }
+
+    pub fn restore_cc(&mut self, address: String) {
+        self.add_tokens(Field::Cc, vec![address]);
+        if let Some(d) = self.draft.as_mut() { d.fields.show_cc = true; }
+        self.touch();
+        self.revision += 1;
+    }
+
     /// Adds tokens to a recipient field, leaving out addresses it already has.
     fn add_tokens(&mut self, f: Field, new: Vec<String>) {
         let mut bare = Vec::new();
@@ -3742,6 +3841,16 @@ impl Composer {
         }
         self.touch();
         self.revision += 1;
+    }
+
+    pub fn request_read_receipt(&mut self, on: bool) {
+        let Some(d) = self.draft.as_mut() else { return };
+        if !d.engine || sent_elsewhere(d) || d.fields.request_read_receipt == on {
+            return;
+        }
+        d.fields.request_read_receipt = on;
+        self.revision += 1;
+        self.save_now();
     }
 
     /// A change to the open draft: saved after a pause, or within `SAVE_WITHIN` at most.
@@ -3912,49 +4021,45 @@ impl Composer {
     /// answers. One frame of the service's socket carries it, so it has a size of its own to keep to.
     #[cfg(target_arch = "wasm32")]
     pub fn attach_bytes(&mut self, name: String, mime: String, bytes: Vec<u8>) -> (Option<String>, Option<String>) {
-        const MAX: usize = 22 * 1024 * 1024;
         self.save_if_dirty();
         let name = shown_name(&name);
-        if bytes.len() > MAX {
+        if bytes.len() as u64 > MAX_CARRIED {
             return (None, Some(format!("“{name}” is over 22 MB, too large to attach from a browser.")));
         }
-        let token = self.outbox.next_token();
-        let Some(d) = self.draft.as_mut() else { return (None, None) };
+        let Some(d) = self.draft.as_ref() else { return (None, None) };
         if !d.engine {
             return (None, Some(format!("“{name}” couldn't be attached to this draft.")));
         }
         let mime = if mime.is_empty() { mime_of(&name) } else { mime };
-        d.fields.attachments.push(Attached { name: name.clone(), bytes: bytes.len() as u64, mime: mime.clone(), source: Source::Copied, modified_ms: None, engine: None, token: Some(token) });
-        self.outbox.file_op(&d.id, FileOp::Bytes { token, name: name.clone(), mime, bytes });
-        self.edited_files();
-        (Some(format!("Attached {name}")), None)
+        (self.attach_copy(name, mime, bytes), None)
     }
 
     /// A picture pasted from the clipboard: it has no file, so it's written into the profile
     /// once and attached as "Pasted picture.png".
     pub fn attach_picture(&mut self, png: &[u8]) -> Option<String> {
-        // An account's draft: the engine keeps the picture's bytes; nothing is written here.
-        if self.draft.as_ref().is_some_and(|d| d.engine) {
-            let token = self.outbox.next_token();
-            let d = self.draft.as_mut()?;
-            let taken = |n: &str| d.fields.attachments.iter().any(|a| a.name == n);
-            let name = (1..).map(|n| if n == 1 { "Pasted picture.png".to_owned() } else { format!("Pasted picture {n}.png") }).find(|n| !taken(n))?;
-            self.outbox.file_op(&d.id, FileOp::Bytes { token, name: name.clone(), mime: "image/png".to_owned(), bytes: png.to_vec() });
-            d.fields.attachments.push(Attached { name: name.clone(), bytes: png.len() as u64, mime: "image/png".to_owned(), source: Source::Copied, modified_ms: None, engine: None, token: Some(token) });
-            self.edited_files();
-            return Some(format!("Attached {name}"));
-        }
-        let dir = self.outbox.dir()?.join(PASTED_DIR);
-        std::fs::create_dir_all(&dir).ok()?;
-        let d = self.draft.as_mut()?;
+        let d = self.draft.as_ref()?;
         let taken = |n: &str| d.fields.attachments.iter().any(|a| a.name == n);
         let name = (1..).map(|n| if n == 1 { "Pasted picture.png".to_owned() } else { format!("Pasted picture {n}.png") }).find(|n| !taken(n))?;
-        let path = dir.join(format!("{}-{}.png", now_ms(), d.fields.attachments.len()));
-        if !write_whole(&path, png) {
-            return None;
-        }
-        let m = std::fs::metadata(&path).ok()?;
-        d.fields.attachments.push(Attached { name: name.clone(), bytes: m.len(), mime: "image/png".to_owned(), source: Source::Pasted(path), modified_ms: modified_ms(&m), engine: None, token: None });
+        self.attach_copy(name, "image/png".to_owned(), png.to_vec())
+    }
+
+    /// Already have the bytes: the engine takes its usual copy; only the demo keeps one here.
+    fn attach_copy(&mut self, name: String, mime: String, bytes: Vec<u8>) -> Option<String> {
+        let d = self.draft.as_mut()?;
+        let size = bytes.len() as u64;
+        let (source, modified_ms, token) = if d.engine {
+            let token = self.outbox.next_token();
+            self.outbox.file_op(&d.id, FileOp::Bytes { token, name: name.clone(), mime: mime.clone(), bytes });
+            (Source::Copied, None, Some(token))
+        } else {
+            let dir = self.outbox.dir()?.join(PASTED_DIR);
+            std::fs::create_dir_all(&dir).ok()?;
+            let path = dir.join(format!("{}-{}", now_ms(), d.fields.attachments.len())).with_extension(Path::new(&name).extension()?);
+            if !write_whole(&path, &bytes) { return None }
+            let m = std::fs::metadata(&path).ok()?;
+            (Source::Pasted(path), modified_ms(&m), None)
+        };
+        d.fields.attachments.push(Attached { name: name.clone(), bytes: size, mime, source, modified_ms, engine: None, token });
         self.edited_files();
         Some(format!("Attached {name}"))
     }
@@ -3983,6 +4088,10 @@ impl Composer {
     /// being attached or fetched. None when they're all the engine's copies.
     pub fn files_not_ready(&self) -> Option<String> {
         use inbox_api::AttachState;
+        #[cfg(any(unix, windows))]
+        if self.suggestion.reading() {
+            return Some(crate::words::FILE_NOT_READY.to_owned());
+        }
         let d = self.draft.as_ref().filter(|d| d.engine)?;
         if let Some(a) = d.fields.attachments.iter().find(|a| matches!(a.engine.as_ref().map(|e| &e.state), Some(AttachState::Failed { .. }))) {
             return Some(crate::words::fill("“{name}” couldn't be fetched from the original message. Remove it to send the rest.", &[("name", &a.name)]));
@@ -4041,6 +4150,10 @@ impl Composer {
     }
 
     fn edited_files(&mut self) {
+        #[cfg(any(unix, windows))]
+        if self.suggestion.folder.is_some() {
+            self.dismiss_suggestion();
+        }
         self.asked_no_file = false;
         self.touch();
         self.line = None;
@@ -4107,6 +4220,8 @@ impl Composer {
     }
 
     pub fn close(&mut self) -> bool {
+        #[cfg(any(unix, windows))]
+        self.suggestion.reset();
         self.later_open = false;
         self.later = TextEdit::new("");
         self.settle();

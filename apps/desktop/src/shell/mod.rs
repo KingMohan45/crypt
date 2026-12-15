@@ -33,7 +33,8 @@ pub fn notice_region(s: &App, width: f32) -> (f32, f32) {
     if split::active(s) {
         return split::foot_region(s, width);
     }
-    (theme::depth::gutter(), zen::arrange(s, width).main)
+    let a = zen::arrange(s, width);
+    (a.main_x, a.main)
 }
 
 /// The reader is drawn this frame: in the list's place (Zen), or beside it (Split view).
@@ -72,8 +73,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     theme::frame::set_caret(if cx.touch_controls() { cx.caret(crate::parts::compose::AREA_KEY).map(|r| r.map(|n| n / zoom)) } else { None });
     let width = width - safe[1] - safe[3];
     theme::frame::set_touch(cx.hover_none());
-    // Split view where it's chosen and the window has its room; narrower, Zen (shell/split.rs).
-    mail.set_split_wide(split::fits(width) && !cx.hover_none());
+    // The sidebar tucks away in a small window. Split gets the width left beside it.
+    mail.set_left_sidebar_wide(crate::parts::sidebar::fits(width) && !cx.hover_none());
+    mail.set_split_wide(split::fits(width, mail.left_sidebar_on()) && !cx.hover_none());
     theme::frame::set_split(split::active(s));
     theme::frame::set_width(zen::arrange(s, width).main);
     // Full screen leaves no traffic lights over the content (Rune's inset is 0 then); a debug
@@ -103,7 +105,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let update = crate::native::update_state(s) == crate::native::Update::Ready;
     crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_top(chrome), update, &mut layer);
     // With no account the add steps are the first run's page itself (onboard/), not a sheet over it.
-    if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && mail.directory().none()) {
+    if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && (mail.directory().none() || s.onboard.shown)) {
         settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, chrome.width, chrome.height, &mut layer, &s.agents);
     }
     settings::delete_label_dialog::<App>(&k, mail, chrome.height, &mut layer);
@@ -127,6 +129,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     layer.extend(crate::parts::coach::bar(&k, coach, notice_region(s, chrome.width), lift));
     // The command menu over the notice: one up as it opens goes under it, not across its rows.
     commands::command_menu::<App>(&k, mail, &s.query, &mut layer);
+    if let Some(menu) = &s.popup {
+        menu.mount(cx, &k, &mut layer, width, height);
+    }
     // The mail couldn't be opened at all: say why where the list would be.
     let body = match s.fault.filter(|_| !mail.ready()) {
         Some(f) => fault_view(dark, f, s.profile_path(), s.profile_is_test()),
@@ -156,6 +161,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             // In front: the engine has a quick look for new mail at once (unless it looked in the
             // last 15 s) and polls more often while it stays there; gone to the back, what's
             // written is kept now (native/).
+            if !focused { s.popup = None; }
             crate::native::window_focus(s, focused);
         })
         // The window crossing Split view's width lands its other arrangement in one frame.

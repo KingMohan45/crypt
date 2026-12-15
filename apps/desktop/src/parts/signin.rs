@@ -10,7 +10,7 @@
 use inbox_api::Summary;
 use inbox_core::Hotkey;
 use inbox_core::signin as words;
-use rune::{El, TextStyle, Tx, icon, row, text};
+use rune::{El, TextStyle, Tx, col, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
 use crate::app::App;
@@ -165,7 +165,7 @@ pub fn strip(s: &App, k: &Kit) -> Option<El> {
         .key("signin-strip-line")
         .w_full()
         .min_h(44.0)
-        .py(8.0)
+        .py(if f::split() { 4.0 } else { 8.0 })
         .pl(f::text_x() - f::inset())
         .pr(8.0)
         .gap(10.0)
@@ -176,7 +176,16 @@ pub fn strip(s: &App, k: &Kit) -> Option<El> {
         // corner read as pinched.
         .radius(theme::depth::row())
         .fill(i.tray);
-    if many {
+    // In a 300 pt list the count used to leave only an ellipsis for the service.
+    // Give the newest sign-in its own line, keeping the same 44 pt strip.
+    if f::split() {
+        let name = text(f.sign.service.clone()).key("signin-title").font(weight(ty::UI, 620.0)).color(i.text).truncate().a11y_hidden();
+        let mut info = col().grow(1.0).shrink().min_w(0.0).child(name);
+        if many {
+            info = info.child(text(format!("{} sign-ins", all.len())).key("signin-count").font(ty::META).color(i.muted).a11y_hidden());
+        }
+        line = line.child(info.help(spoken_label(mail, f)));
+    } else if many {
         line = line.child(
             row()
                 .key("signin-count")
@@ -184,17 +193,20 @@ pub fn strip(s: &App, k: &Kit) -> Option<El> {
                 .center_y()
                 .a11y_hidden()
                 .child(text(format!("{} sign-ins", all.len())).font(weight(ty::UI, 620.0)).color(i.text))
-                // (Not in Split view's column: the newest's own name has what room there is.)
-                .children((!f::split()).then(|| text("· newest:").font(ty::UI).color(i.muted))),
+                .child(text("· newest:").font(ty::UI).color(i.muted)),
         );
     }
-    line = line.child(text(title(&f.sign)).key("signin-title").font(weight(ty::UI, if many { 540.0 } else { 620.0 })).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden());
+    if !f::split() {
+        line = line.child(text(title(&f.sign)).key("signin-title").font(weight(ty::UI, if many { 540.0 } else { 620.0 })).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden());
+    }
     if let Some(code) = &f.sign.code {
         line = line.child(text(words::shown(code)).key("signin-code").font(CODE).color(i.text).a11y_hidden());
     }
     // (Split view's column keeps the name and its action; where it's from and how long it lasts
     // are in its row.)
-    line = line.child(if f::split() { rune::el().key("signin-detail").grow(1.0).min_w(0.0).a11y_hidden() } else { text(detail(mail, f)).key("signin-detail").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden() });
+    if !f::split() {
+        line = line.child(text(detail(mail, f)).key("signin-detail").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden());
+    }
     line = line.children(actions::<App>(k, f));
     let keys: Vec<inbox_api::Key> = all.iter().map(|f| f.key.clone()).collect();
     let (put_away, label) = if many {

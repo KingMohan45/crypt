@@ -49,10 +49,11 @@ impl Store {
     /// An IMAP account's folders the server no longer lists (`keep`: those it does): each goes
     /// with its messages (removed as a sync removes one, so conversations and lists follow),
     /// its sync position and its memberships. Returns how many went.
-    pub fn forget_folders(&mut self, a: &str, keep: &[String]) -> Result<usize> {
+    pub fn forget_folders(&mut self, a: &str, keep: &[String], new_folder: Option<&str>) -> Result<usize> {
         let prefix = format!("{a}:box:");
         let gone: Vec<String> = self.db.prepare("SELECT id FROM collections WHERE a=?1 AND substr(id,1,length(?2))=?2")?.query_map(params![a, prefix], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().filter(|b| !keep.contains(b)).collect();
         for b in &gone {
+            self.remember_snooze_folder(a, b, new_folder)?;
             let entries: Vec<String> = self.db.prepare("SELECT id FROM entries WHERE a=?1 AND substr(id,1,length(?2)+1)=?2||':'")?.query_map(params![a, b], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             self.ingest_target(a, entries.into_iter().map(inbox_source::Change::RemoveEntry).collect())?;
             let tx = self.db.transaction()?;

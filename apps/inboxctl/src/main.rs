@@ -24,6 +24,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const USAGE: &str = "usage: inboxctl [--profile PATH] [--fixture] COMMAND
   view --preset column|runway|editorial|shelf [--scope inboxes|starred|BOX] [--rows] [--page-size N --pages N] [--stack ID | --open-bundle ID | --tab ID | --all | --more]
   perf [--preset LAYOUT] [--samples N] [--sync ACCOUNT] (warm store latency and process RSS on POSIX)\n  read-timing NAME [--uncached [--pair]] [--during-backfill | --offline] [--diagnose-http] (counts, timings and optional redacted part structure)\n  preview-timing IMAP_ID [--cancel] | read-close-check GOOGLE_ID THREAD\n  directory | open ACCOUNT THREAD [--preset editorial] | reader ACCOUNT THREAD [--hydrate] | action ACCOUNT THREAD read|unread|star|unstar|archive|delete | action --stack ID archive | undo-local ID
+  agenda [--account ID] [--week OFFSET] [--ics] | tasks ACCOUNT [--after REVISION]
+  task add ACCOUNT THREAD YYYY-MM-DD TITLE | task edit ACCOUNT THREAD REVISION YYYY-MM-DD TITLE | task complete ACCOUNT THREAD REVISION
   watch --events projection,account [--poll-ms N] [--duration-ms N] [--stall-ms N]
   account add|test|test-add|test-discard imap --name NAME --host HOST --port N --tls implicit|starttls --user USER --read-only [--address EMAIL --identity-name NAME] [--smtp HOST:PORT [--smtp-starttls]] [--fixture --test-ca CA --fixture-secret-file]
   account add|test|cancel-check google --name NAME --oauth-config PATH [--api-base LOOPBACK_URL] --access read-only [--paste]\n  account list | account identity NAME [--address EMAIL --identity-name NAME] | account password NAME | account remove NAME --confirm | stack-preview STACK [--preset LAYOUT] [--scope SCOPE] [--limit N] | labels NAME --safe | capabilities NAME [--expect FIELD=VALUE]
@@ -33,7 +35,7 @@ const USAGE: &str = "usage: inboxctl [--profile PATH] [--fixture] COMMAND
   rich-body ACCOUNT THREAD MESSAGE [--hydrate] [--text] | watch --events outgoing
   mail outgoing-list ACCOUNT | mail draft-show ID --parts | mail draft-undo-discard ID REV
   mail send-check FROM_ACCOUNT TO_ACCOUNT [--reply] | mail smtp ACCOUNT --host HOST --port N --tls implicit|starttls --filing server|append [--sent BOX] [--user LOGIN --password-stdin]
-  mail identities ACCOUNT | mail compose ACCOUNT [new|reply ENTRY|reply-all ENTRY|forward ENTRY] [--from ADDRESS] | mail draft-save ID REV [--to ADDRESS] [--cc ADDRESS] [--bcc ADDRESS] [--subject SUBJECT] [--body-stdin]
+  mail identities ACCOUNT | mail compose ACCOUNT [new|reply ENTRY|reply-all ENTRY|forward ENTRY] [--from ADDRESS] | mail draft-save ID REV [--to ADDRESS] [--cc ADDRESS] [--bcc ADDRESS] [--subject SUBJECT] [--read-receipt|--no-read-receipt] [--body-stdin]
   mail draft-show ID | mail draft-list ACCOUNT | mail draft-discard ID REV --confirm | mail outgoing OP | mail undo-send OP | mail submit ID REV (fixture only) | mail retry-send OP (fixture only)
   mail star-check GOOGLE_ACCOUNT MESSAGE_ID | mail receipt OP | mail undo OP [--offline] | account authorize NAME --access modify --paste | account read-only NAME
   credentials file (Linux: allow owner-only password files when no Secret Service is available)\n  help [GROUP [--json]] | control NAME [JSON|-] | mcp [--client ID] (MCP over stdio for an agent) | tool NAME [JSON|-] (one of its tools, as the client inboxctl) | agents | agents allow|stop CLIENT send|manage (allow: typed at a terminal) | agents scope CLIENT [JSON|all|-] (which mail it may see; widening is typed at a terminal) | agents forget CLIENT --confirm

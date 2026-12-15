@@ -1,10 +1,12 @@
 //! `inboxctl mcp`: MCP over stdio, for an agent that starts it as its server, carried to the
 //! profile's running service (POST /mcp over loopback, the registration's secret as a Bearer).
 //!
-//! One line in is one message, one line out is the answer: nothing else ever goes to stdout. Each
+//! Each line is one message, including updates on subscribed resources. Each
 //! request is carried on a thread of its own, so a slow tool doesn't hold the others, and the
 //! session an earlier revision's initialize began is kept here to repeat when the service restarts
 //! and forgets it.
+
+mod streams;
 
 use std::io::{self, BufRead as _, Read as _, Write as _};
 use std::net::TcpStream;
@@ -43,6 +45,7 @@ pub fn run_as(profile: &Path, client: Option<&str>) -> i32 {
     let carried = Arc::new(Carried { client: client.map(str::to_owned), profile: profile.to_path_buf(), out: Mutex::new(()), session: Mutex::new(Session::default()), restart: Mutex::new(()) });
     // The request threads still on their way.
     let running = Arc::new(AtomicUsize::new(0));
+    let mut streams = streams::Streams::default();
     let mut stdin = io::stdin().lock();
     let mut line = String::new();
     loop {
@@ -66,10 +69,29 @@ pub fn run_as(profile: &Path, client: Option<&str>) -> i32 {
             continue;
         };
         let id = message.get("id").cloned();
-        if id.is_some() && message.get("method").and_then(Value::as_str) == Some("initialize") {
+        let method = message.get("method").and_then(Value::as_str);
+        if id.is_some() && method == Some("initialize") {
+            streams.cancel(None);
             // Before the next line is read: what follows names this session.
             answered(&carried, text, &message, id.as_ref());
             continue;
+        }
+        if message["jsonrpc"] == "2.0" {
+            match (method, id.as_ref()) {
+                (Some("subscriptions/listen"), Some(id)) if revision(&message).is_some() => {
+                    streams.listen(&carried, &message, text, id);
+                    continue;
+                }
+                (Some("notifications/cancelled"), None) if message["params"].get("requestId").is_some() => {
+                    streams.cancel(Some(&message["params"]["requestId"]));
+                    continue;
+                }
+                (Some("resources/subscribe" | "resources/unsubscribe"), Some(id)) if revision(&message).is_none() => {
+                    streams.legacy(&carried, &message, text, id);
+                    continue;
+                }
+                _ => {}
+            }
         }
         if id.is_none() {
             // A notification is posted here; nothing of its answer is written.
@@ -89,6 +111,7 @@ pub fn run_as(profile: &Path, client: Option<&str>) -> i32 {
             answered(&carried, &text, &message, id.as_ref());
         });
     }
+    drop(streams);
     // The answers still on their way are written before this ends.
     while running.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(20));

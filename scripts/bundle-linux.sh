@@ -197,6 +197,8 @@ install -m 644 "$root/apps/desktop/assets/Inbox-192.png" "$pkg/usr/share/icons/h
 install -m 644 "$desktop_deb" "$pkg/usr/share/applications/ly.anoma.inbox.desktop"
 mkdir -p "$pkg/usr/share/crypt"
 cp -R "$web" "$pkg/usr/share/crypt/web"
+# winit loads the X11 keyboard bridge at runtime, so ldd and automatic RPM
+# dependency discovery miss it. libxkbcommon alone only covers Wayland.
 cat > "$pkg/DEBIAN/control" <<EOF
 Package: inbox
 Version: $version
@@ -204,7 +206,7 @@ Section: mail
 Priority: optional
 Architecture: $deb_arch
 Maintainer: Crypt <inbox@anoma.ly>
-Depends: libc6, libfontconfig1, libvulkan1 | libgl1, libxkbcommon0, xdg-utils
+Depends: libc6, libfontconfig1, libvulkan1 | libgl1, libxkbcommon0, libxkbcommon-x11-0, xdg-utils
 Description: Crypt desktop email client
 EOF
 cat > "$pkg/DEBIAN/postinst" <<'EOF'
@@ -237,6 +239,18 @@ install -m 644 "$desktop" "$appdir/ly.anoma.inbox.desktop"
 install -m 644 "$desktop" "$appdir/usr/share/applications/ly.anoma.inbox.desktop"
 mkdir -p "$appdir/usr/share/crypt"
 cp -al "$pkg/usr/share/crypt/web" "$appdir/usr/share/crypt/web"
+# AppImages and per-user installs have no package manager to pull these in.
+# Use the native build's libraries and their matching Debian copyright notices.
+keyboard_lib() {
+    local file doc
+    file=$(cc -print-file-name="$1")
+    [ -f "$file" ] || die "Missing $1; install $2 before packaging"
+    doc="$(dirname "$file")/../../share/doc/$2/copyright"
+    install -Dm644 "$file" "$appdir/usr/lib/crypt/$1"
+    install -m644 "$doc" "$appdir/usr/lib/crypt/$1.copyright"
+}
+keyboard_lib libxkbcommon-x11.so.0 libxkbcommon-x11-0
+keyboard_lib libxcb-xkb.so.1 libxcb-xkb1
 cat > "$appdir/AppRun" <<'EOF'
 #!/bin/sh
 if [ -z "${APPDIR:-}" ]; then
@@ -531,7 +545,7 @@ sha256sum "$deb" "$appimage"
 
 archive="$target/dist/Inbox-${version}-${arch}.tar.gz"
 tar -czf "$archive" -C "$appdir" --transform='s,^,inbox/,' \
-    usr/bin/{inbox,inboxctl} usr/share/applications/ly.anoma.inbox.desktop \
+    usr/bin/{inbox,inboxctl} usr/lib/crypt usr/share/applications/ly.anoma.inbox.desktop \
     usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png usr/share/crypt/web
 sha256sum "$archive"
 
@@ -545,7 +559,7 @@ Version: %{inbox_version}
 Release: 1
 Summary: Crypt desktop email client
 License: MIT
-Requires: glibc, fontconfig, (vulkan-loader or libglvnd-glx), libxkbcommon, xdg-utils
+Requires: glibc, fontconfig, (vulkan-loader or libglvnd-glx), libxkbcommon, libxkbcommon-x11, xdg-utils
 %description
 Crypt desktop email client.
 %install

@@ -10,6 +10,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("CARGO_FEATURE_LAB").is_some() || std::env::var("PROFILE").as_deref() != Ok("release") {
         return Ok(());
     }
+    // The portable Linux packages carry winit's X11 keyboard bridge. Use RPATH so
+    // its own libxcb-xkb dependency resolves too, without changing child processes.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg-bin=inbox=-Wl,--disable-new-dtags,-rpath,$ORIGIN/../lib/crypt");
+    }
     let Ok(channel) = std::env::var("CRYPT_RELEASE_CHANNEL") else {
         return Ok(());
     };

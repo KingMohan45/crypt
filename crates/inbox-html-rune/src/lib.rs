@@ -1221,8 +1221,8 @@ pub fn html_body_view<S: 'static>(
             used
         });
     // A right-click on the selection (or a link the layer over it missed): the host's menu. Only
-    // where the platform has native menus: the web keeps the browser's own.
-    if rune::popup_menu_supported() {
+    // on the desktop: the web keeps the browser's own.
+    if !cfg!(target_arch = "wasm32") {
         body = body.on_secondary_press_local(move |s: &mut S, p: PointerEvent, tx: &mut Tx| {
             let at = m_menu(s).and_then(|v| v.guard("menu", || v.menu_at(None, p.x - pad_x, p.y - pad_y, (p.window_x, p.window_y))).flatten());
             if let Some(m) = at {
@@ -1365,8 +1365,8 @@ fn a11y_node<S: 'static>(tag: &str, i: usize, n: &A11yNode, origin: [f32; 2], on
                         false
                     });
                 // Right-click, or the Menu key and Shift+F10 with the keys on it: its menu (where
-                // the platform has native menus; the web keeps the browser's own).
-                if !rune::popup_menu_supported() {
+                // the host draws one; the web keeps the browser's own).
+                if cfg!(target_arch = "wasm32") {
                     return e;
                 }
                 e.on_secondary_press(move |s: &mut S, p: rune::PointerPress, tx: &mut Tx| {

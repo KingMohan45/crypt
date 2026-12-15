@@ -20,7 +20,12 @@ pub enum Know {
     /// The morning brief: what came in from people since `since_ms` and is still unread, what's
     /// on today (invitations, reminders coming back) and who's waiting on the person. Answers
     /// `KnowAnswer::Morning`.
-    Morning { since_ms: i64 },
+    Morning {
+        since_ms: i64,
+        /// None means all visible accounts. An empty selection never expands to all.
+        #[serde(default)]
+        accounts: Option<Vec<String>>,
+    },
     /// Words typed in search that found nothing and that the app's own rules couldn't read:
     /// rewritten as search's operators by the model of the OpenCode server this one is connected
     /// to, and checked here (only known operators, and only words that were typed). Answers
@@ -89,10 +94,15 @@ pub struct Morning {
     /// the app names three, one person once), and how many there are in all.
     pub overnight: Vec<Named>,
     pub overnight_total: usize,
-    /// Invitations that start today, soonest first (at most two): `who` is the event's title.
+    /// Today's all-day and upcoming invitations, soonest first (at most two).
     pub today: Vec<Named>,
     /// Reminders that come back today, soonest first (at most two).
     pub back: Vec<Named>,
+    /// Today's follow-ups and open tasks (including overdue tasks), at most two of each.
+    #[serde(default)]
+    pub followups: Vec<Named>,
+    #[serde(default)]
+    pub tasks: Vec<Named>,
     /// Conversations someone's still waiting on the person to answer from before last night, newest
     /// first (at most fifty), and how many in all.
     pub waiting: Vec<Named>,
@@ -108,4 +118,86 @@ pub struct Named {
     pub subject: String,
     /// When it came, starts or comes back (UTC ms).
     pub at_ms: i64,
+    #[serde(default)]
+    pub all_day: bool,
+}
+
+impl Morning {
+    fn sections(&self) -> [(&'static str, &[Named]); 6] {
+        [
+            ("Unread since last night", &self.overnight),
+            ("Waiting for your reply", &self.waiting),
+            ("Tasks due", &self.tasks),
+            ("Today", &self.today),
+            ("Reminders", &self.back),
+            ("Follow-ups", &self.followups),
+        ]
+    }
+
+    pub fn items(&self) -> impl Iterator<Item = &Named> {
+        self.sections().into_iter().flat_map(|(_, list)| list)
+    }
+
+    /// The desktop clipboard and agents share the same local links. Titles and
+    /// display names come from mail: keep them on one line, inside the label.
+    pub fn markdown(&self, clock: &LocalClock, visible: impl Fn(&Key) -> bool) -> String {
+        fn label(text: &str) -> String {
+            let mut out = String::new();
+            let mut space = false;
+            for c in text.chars().take(240) {
+                if c.is_whitespace() {
+                    space = !out.is_empty();
+                    continue;
+                }
+                if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                    continue;
+                }
+                if space {
+                    out.push(' ');
+                    space = false;
+                }
+                if "\\`*_[]<>!|~&".contains(c) {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out
+        }
+
+        let mut out = format!("# Morning brief · {}\n", clock.long_date(clock.now_ms));
+        let mut any = false;
+        for (heading, list) in self.sections() {
+            let mut first = true;
+            for item in list.iter().filter(|n| visible(&n.key)) {
+                let Some(link) = item.key.mail_link(None) else { continue };
+                if first {
+                    out.push_str(&format!("\n## {heading}\n\n"));
+                    first = false;
+                    any = true;
+                }
+                let mut title = label(&item.subject);
+                if title.is_empty() {
+                    title.push_str("(No subject)");
+                }
+                let who = label(&item.who);
+                let when = if item.at_ms < clock.at(0, 0, 0) {
+                    clock.day_month(item.at_ms)
+                } else if item.all_day {
+                    String::new()
+                } else {
+                    clock.time(item.at_ms)
+                };
+                out.push_str(&format!("- [{title}]({link})"));
+                for detail in [who, when].iter().filter(|s| !s.is_empty()) {
+                    out.push_str(" · ");
+                    out.push_str(detail);
+                }
+                out.push('\n');
+            }
+        }
+        if !any {
+            out.push_str("\nNothing to report.\n");
+        }
+        out
+    }
 }

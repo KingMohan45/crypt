@@ -71,7 +71,7 @@ const MIN_WIDTH: f32 = 200.0;
 /// Its button's words, and whether a key goes beside them (for its width).
 fn button_words(undo: &UndoRef, what: &str) -> Option<(&'static str, bool)> {
     match undo {
-        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) => Some(("Undo", true)),
+        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) | UndoRef::Task(_) => Some(("Undo", true)),
         UndoRef::GoOn(_) => Some(("Next", false)),
         UndoRef::Allow(_) if what == crate::words::NO_ARCHIVE_FOLDER || what == crate::words::NO_TRASH_FOLDER => Some((crate::words::CHOOSE_FOLDER, false)),
         UndoRef::Allow(_) => Some((crate::words::ALLOW_CHANGES, false)),
@@ -150,7 +150,7 @@ pub fn action_key(mail: &Mail) -> Option<&'static str> {
     }
     let Notice::Shown { undo, .. } = mail.notice() else { return None };
     match undo {
-        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) => Some("undo"),
+        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) | UndoRef::Task(_) => Some("undo"),
         UndoRef::GoOn(_) => Some("go-on"),
         UndoRef::Allow(_) => Some("allow-changes"),
         UndoRef::Retry(_) => Some("notice-retry"),
@@ -248,7 +248,7 @@ pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, re
     // The rule: Undo only while what it describes can still be taken back (its UndoRef says so,
     // a late notice's op included: Mail::show_late_notice_about).
     let action = match undo {
-        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) => {
+        UndoRef::Pending(_) | UndoRef::Ready(_) | UndoRef::Send(_) | UndoRef::Discard | UndoRef::DiscardQuiet | UndoRef::Removal | UndoRef::Label(_) | UndoRef::Split(_) | UndoRef::Task(_) => {
             Some(button::<S>(k, "undo", "Undo", Some("Z"), |s: &mut S, tx: &mut Tx| s.send(Event::Undo, tx)))
         }
         // The open conversation left the mailbox elsewhere: go on to the next one.

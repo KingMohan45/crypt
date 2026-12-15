@@ -2,8 +2,8 @@
 //!
 //! The rules are the reader's, not written twice: `apps/desktop/src/html.rs`'s `fetch` and
 //! `client`, that is https on the standard port, no user name or password, a named public host,
-//! every address a name resolves to checked against the app's refusal list, every redirect checked
-//! again (at most the reader's 3), no cookies, no referrer, no proxy, the reader's `Mozilla/5.0`,
+//! no known tracker, every resolved address checked against the app's refusal list, every redirect
+//! checked again (at most the reader's 3), no cookies, no referrer, no proxy, the reader's `Mozilla/5.0`,
 //! 8 s to connect and 15 s a picture, 5 MB a picture. The fetcher and its resolver live here now;
 //! the reader will call them. What the web UI serves on to a browser must also be a picture: the
 //! bytes' own first bytes say which type, never the server's claim, and an SVG, which can carry
@@ -105,9 +105,9 @@ const MAX_IMAGE: usize = 5 * 1024 * 1024;
 /// Whether a message may make the service fetch `url`: the app's one web rule
 /// (`inbox_domain::web_target`), shared with the reader's Show: https on the standard port, no
 /// user name or password, a named public host, never an address or a local name. Each redirect
-/// is put to it again.
+/// is put to it again, including the same normalized tracker check as native Show.
 fn allowed(url: &str) -> bool {
-    inbox_domain::web_target(url).is_some()
+    inbox_domain::web_target(url).is_some() && inbox_domain::url_key(url).is_some_and(|key| !inbox_api::trackers::is_tracker(&key))
 }
 
 /// The picture's type from its own first bytes: PNG, JPEG, GIF, WebP, AVIF, BMP and ICO, what the

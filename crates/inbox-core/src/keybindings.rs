@@ -161,7 +161,7 @@ pub fn preset_defaults(preset: KeymapPreset, id: &str) -> &'static [&'static str
         (_, "unsubscribe") => &["cmd+u"],
         (_, "settings") => &["cmd+,"],
         (_, "shortcuts") => &["?"],
-        (_, "sidebar") => &["cmd+\\"],
+        (_, "sidebar") => &["cmd+b"],
         (_, "check_mail") => &["cmd+shift+n"],
         _ => &[],
     }
@@ -340,6 +340,39 @@ impl KeybindingsConfig {
         }
     }
 
+    /// Check one binding without allocating a vector for every command on every keypress.
+    pub fn matches(&self, id: &str, key: Hotkey) -> bool {
+        if let Some(custom) = self.overrides.get(id) {
+            return custom.iter().any(|item| parse_hotkey(item) == Some(key));
+        }
+        preset_defaults(self.preset, id).iter().any(|item| parse_hotkey(item) == Some(key))
+    }
+
+    /// Check only new bindings. Legacy duplicates shouldn't block a correction
+    /// elsewhere, and opening a row and folding an open message never overlap.
+    pub fn conflict(&self, previous: &Self) -> Option<Conflict> {
+        for command in CUSTOMIZABLE_COMMANDS {
+            for key in self.keys_for(command.id) {
+                if previous.matches(command.id, key) {
+                    continue;
+                }
+                if self.overrides.contains_key(command.id) && reserved(key)
+                    && !preset_defaults(self.preset, command.id).iter().any(|s| parse_hotkey(s) == Some(key))
+                {
+                    return Some(Conflict::Reserved(key));
+                }
+                if let Some(other) = CUSTOMIZABLE_COMMANDS.iter().find(|other| {
+                    other.id != command.id
+                        && !matches!((command.id, other.id), ("open", "fold_message") | ("fold_message", "open"))
+                        && self.matches(other.id, key)
+                }) {
+                    return Some(Conflict::Taken(key, other.label));
+                }
+            }
+        }
+        None
+    }
+
     /// Whether `key` is bound as a single-letter (non-primary) shortcut for any command.
     pub fn is_letter_command(&self, key: Hotkey) -> bool {
         if key.primary || !matches!(key.key, Key::Char(_)) {
@@ -347,7 +380,7 @@ impl KeybindingsConfig {
         }
         CUSTOMIZABLE_COMMANDS
             .iter()
-            .any(|c| self.keys_for(c.id).contains(&key))
+            .any(|c| self.matches(c.id, key))
     }
 
     /// Remove any unknown commands or unparseable key strings.
@@ -365,6 +398,37 @@ impl KeybindingsConfig {
         }
         self.overrides = clean;
         self
+    }
+}
+
+/// A shortcut already belongs to an app action or another command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conflict {
+    Reserved(Hotkey),
+    Taken(Hotkey, &'static str),
+}
+
+impl Conflict {
+    pub fn describe(self, label: impl Fn(Hotkey) -> String) -> String {
+        match self {
+            Self::Reserved(key) => format!("{} is reserved.", label(key)),
+            Self::Taken(key, name) => format!("{} is used by {name}.", label(key)),
+        }
+    }
+}
+
+/// Fixed shortcuts outside the configurable command table (including the native
+/// menu and text editing). The capture mustn't promise a key those surfaces own.
+fn reserved(key: Hotkey) -> bool {
+    use Key::*;
+    match (key.primary, key.shift, key.key) {
+        (false, false, Char('g' | '\\' | '1' | '2' | '3')) => true,
+        (false, true, Char('j' | 'k' | 'n' | 'l')) => true,
+        (true, false, Char('a' | 'c' | 'v' | 'x' | 'n' | 'q' | 'w' | 'p' | 'k' | 'j' | 'h' | 'm' | 'f' | ',' | ';' | '\\' | '=' | '+' | '-' | '0')) => true,
+        (true, true, Char('a' | 'b' | 'c' | 'f' | 'h' | 'i' | 'l' | 'm' | 'o' | 's' | 'w' | ',')) => true,
+        (_, _, Char(c)) => c.is_control() || c.is_whitespace(),
+        (false, false, Delete | Backspace | Up | Down) => false,
+        _ => true,
     }
 }
 

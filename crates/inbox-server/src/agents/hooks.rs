@@ -171,6 +171,16 @@ impl Firing {
         if self.id.is_empty() { &self.message } else { &self.id }
     }
 
+    /// The same source link as the reader and the agent tools. A sample
+    /// event does not name real mail.
+    fn citation(&self) -> Option<String> {
+        if self.test {
+            return None;
+        }
+        let key = Key::new(&self.account, &self.conversation);
+        key.mail_link(Some(self.message.as_str()).filter(|id| !id.is_empty()))
+    }
+
     /// A firing with nothing in it but who it is for and when.
     fn blank(hook: &str, event: EventKind, id: String, now: i64) -> Firing {
         Firing {
@@ -435,7 +445,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({
             "name": "upsert_hook",
             "title": "Add or change a hook",
-            "description": r#"Adds a hook, or replaces the one with the same name. It runs once for each event of the kinds in on that matches when: a command on this Mac (the event's JSON on stdin), a POST of that JSON to a URL on this Mac, or a prompt to an OpenCode session ({"opencode": {"session": "ses_…"}} wakes your own session). Runs never hold up the app: at most four at once, each stopped after 15 seconds. The event's JSON: {"event", "hook", "id", "at", "test", "message": {"account", "conversation", "message", "from", "address", "subject", "preview", "unread", "split", "arrived"}}, plus "label" and "label_id" for mail.labeled, "until" for mail.snoozed and "to" for mail.sent and mail.replied. Try it with test_hook, then read hook_runs. A hook can run a command as the person, which is why this needs their permission."#,
+            "description": r#"Adds a hook, or replaces the one with the same name. It runs once for each event of the kinds in on that matches when: a command on this Mac (the event's JSON on stdin), a POST of that JSON to a URL on this Mac, or a prompt to an OpenCode session ({"opencode": {"session": "ses_…"}} wakes your own session). Runs never hold up the app: at most four at once, each stopped after 15 seconds. The event's JSON: {"event", "hook", "id", "at", "test", "message": {"account", "conversation", "message", "crypt_url", "from", "address", "subject", "preview", "unread", "split", "arrived"}}, plus "label" and "label_id" for mail.labeled, "until" for mail.snoozed and "to" for mail.sent and mail.replied. Try it with test_hook, then read hook_runs. A hook can run a command as the person, which is why this needs their permission."#,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1456,6 +1466,7 @@ fn payload(firing: &Firing) -> Value {
         "account": firing.account,
         "conversation": firing.conversation,
         "message": Some(&firing.message).filter(|message| !message.is_empty()),
+        "crypt_url": firing.citation(),
         "from": firing.from,
         "address": firing.address,
         "subject": firing.subject,
@@ -1509,13 +1520,16 @@ fn told(hook: &Hook, firing: &Firing) -> String {
         None => firing.from.clone(),
     };
     let test = if firing.test { " (a test event from test_hook: no mail was touched)" } else { "" };
-    let mail = format!(
+    let mut mail = format!(
         "{}{test}, from {from}: \"{}\"\n{}\n\nConversation {}. Read it with Crypt's read_conversation tool.",
         happened(firing),
         firing.subject,
         firing.preview,
         firing.conversation
     );
+    if let Some(url) = firing.citation() {
+        mail.push_str(&format!(" [Open in Crypt]({url})"));
+    }
     match &hook.run {
         Target::Opencode(OpenCodeTarget { prompt: Some(prompt), .. }) if !prompt.trim().is_empty() => format!("{prompt}\n\n{mail}"),
         _ => mail,
@@ -1655,7 +1669,7 @@ mod tests {
             payload(&labeled),
             json!({
                 "event": "mail.labeled", "hook": "h", "id": "mail.labeled:5:0", "at": "2025-12-11T18:04:05Z", "test": false,
-                "message": {"account": "acct-a", "conversation": "c1", "message": null, "from": "Ada", "address": "ada@example.com", "subject": "Weekly digest", "preview": "First line", "unread": false, "split": "feed"},
+                "message": {"account": "acct-a", "conversation": "c1", "message": null, "crypt_url": "inbox://mail/YWNjdC1h/YzE", "from": "Ada", "address": "ada@example.com", "subject": "Weekly digest", "preview": "First line", "unread": false, "split": "feed"},
                 "label": "Receipts", "label_id": "Label_7",
             })
         );

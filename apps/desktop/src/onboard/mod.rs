@@ -228,8 +228,7 @@ pub struct Onboard {
     /// from (a quick test hands over to Adding wherever its fill had got to).
     pub fill: f32,
     pub phase: Option<(Status, f64, f32)>,
-    /// The account was added: Connected shows from then (CONNECTED_SECS on the make step, at
-    /// once elsewhere), then the inbox arrives.
+    /// When the account was added. Connected stays up while the inbox's first rows arrive.
     pub connected_at: Option<f64>,
     /// The inbox is arriving from the last step (its entrance plays once), since when, and
     /// whether the floating bar has come in yet (it waits for the inbox to land).
@@ -261,6 +260,8 @@ pub const LINES_AT: f64 = 0.85;
 
 /// How long Connected shows on the make step before the inbox comes.
 pub const CONNECTED_SECS: f64 = 0.75;
+/// The most time to give the first rows before showing progress in the inbox itself.
+const FIRST_ROWS_WAIT: f64 = 3.5;
 /// After the inbox arrives: when the floating bar comes in, and the keys' coach.
 pub const DOCK_AFTER: f64 = 0.7;
 pub const COACH_AFTER: f64 = 1.3;
@@ -596,8 +597,8 @@ impl App {
     ///     (1 - (1 - t)^3) its share (FILL_TESTING, FILL_ADDING) on from where the last left off,
     ///     never back; connected: 1.0; neither: 0 (and `phase` None). Animating: wake every frame
     ///     (1/120 s) and bump the revision.
-    /// 11. Connected: after CONNECTED_SECS on the make step (at once on any other), the inbox
-    ///     arrives (`onboard_arrive`).
+    /// 11. Connected: the inbox arrives with its first rows or at FIRST_ROWS_WAIT, after at
+    ///     least CONNECTED_SECS on the make step (`onboard_arrive`).
     ///
     /// Every change the frame must draw bumps `self.accounts.revision` and calls `tx.animated()`.
     pub(crate) fn onboard_tick(&mut self, now: f64, tx: &mut Tx) {
@@ -635,7 +636,8 @@ impl App {
         // the last step's Connected until the inbox arrives. An add answer and Connected keep
         // only pages already showing: a second account added from Settings later never brings
         // the first run back.
-        let shown = self.onboard.arrived_at.is_none() && (self.mail.directory().none() || (self.onboard.shown && (self.accounts.added.is_some() || self.onboard.connected_at.is_some())));
+        let added = self.accounts.added.is_some() || self.mail.directory().own();
+        let shown = self.onboard.arrived_at.is_none() && (self.mail.directory().none() || (self.onboard.shown && (added || self.onboard.connected_at.is_some())));
         if shown != self.onboard.shown {
             self.onboard.shown = shown;
             if shown {
@@ -692,7 +694,7 @@ impl App {
         }
         // 9. The account is in: Connected shows from now. Before 8, so a successful sign-in's
         // status can't send the page back a step in the frame it arrives.
-        if self.onboard.connected_at.is_none() && (self.accounts.added.is_some() || self.mail.directory().own()) {
+        if self.onboard.connected_at.is_none() && added {
             self.onboard.connected_at = Some(now);
             self.accounts.revision += 1;
             tx.animated();
@@ -755,10 +757,15 @@ impl App {
             self.onboard.fill = 0.0;
             self.onboard.phase = None;
         }
-        // 11. Connected: the inbox arrives, after CONNECTED_SECS on the make step.
+        // 11. Keep Connected through a quick first download. A slow one continues in the
+        // inbox with its own progress line. The engine wakes us early when the rows arrive.
         if let Some(at) = self.onboard.connected_at {
-            if self.onboard.stage == Stage::GmailMake && now - at < CONNECTED_SECS {
-                tx.wake_after(std::time::Duration::from_secs_f64(CONNECTED_SECS - (now - at)));
+            let elapsed = now - at;
+            let minimum = if self.onboard.stage == Stage::GmailMake { CONNECTED_SECS } else { 0.0 };
+            if elapsed < minimum {
+                tx.wake_after(std::time::Duration::from_secs_f64(minimum - elapsed));
+            } else if elapsed < FIRST_ROWS_WAIT && self.mail.first_inbox_pending() {
+                tx.wake_after(std::time::Duration::from_secs_f64(FIRST_ROWS_WAIT - elapsed));
             } else {
                 self.onboard_arrive(now, tx);
             }
@@ -891,10 +898,16 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> Option<El> {
     }
     let v = View::of(s);
     let card = match v.o.stage {
+        Stage::GmailMake => gmail::make(k, &v),
+        // The add form is cleared on success. Don't show a new address prompt or ask the
+        // person to sign in again while the list catches up.
+        _ if v.o.connected_at.is_some() => kit::card(
+            k, &v, "connected", vec![kit::address_line(k, &v, false)],
+            vec![kit::progress_button(k, "onboard-connect", words::CONNECTED, kit::Press::Done, Act::Connect)],
+        ),
         Stage::Welcome => shared::welcome(k, &v),
         Stage::Other => shared::other(k, &v, kit::room(chrome)),
         Stage::GmailWhy => gmail::why(k, &v),
-        Stage::GmailMake => gmail::make(k, &v),
         Stage::GmailUnavailable => gmail::unavailable(k, &v),
         Stage::WorkspaceAdmin => gmail::workspace_admin(k, &v),
         Stage::OwnClient => gmail::own_client(k, &v),
@@ -904,6 +917,7 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> Option<El> {
         Stage::OutlookImapOff => outlook::imap_off(k, &v),
         Stage::WorkLater => outlook::work_later(k, &v),
     };
+    let card = if v.o.connected_at.is_some() { card.inert() } else { card };
     Some(kit::page(s, k, chrome, &v, card))
 }
 

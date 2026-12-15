@@ -41,6 +41,14 @@ pub struct Saved {
 pub struct Frame {
     #[serde(default)]
     pub nav_hidden: bool,
+    /// Optional collapsible left navigation sidebar (off by default, per-device).
+    #[serde(default)]
+    pub left_sidebar: bool,
+    /// Group repeated senders in Feed on this device.
+    #[serde(default)]
+    pub group_feed: bool,
+    #[serde(default)]
+    pub spaces: Vec<(String, inbox_api::InboxSpace)>,
     /// Bundled mail collects into rows in the inbox.
     #[serde(default)]
     pub bundles: bool,

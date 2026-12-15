@@ -107,10 +107,11 @@ pub(super) struct SignIns {
 }
 
 impl SignIns {
+    pub(super) fn scope_changed(&mut self) {
+        self.rev += 1;
+    }
+
     fn classify(&self, t: &Summary) -> Option<SignIn> {
-        if t.impostor.is_some() {
-            return None;
-        }
         let at = row_stamp(t);
         if let Some((s, cached)) = self.classified.borrow().get(&t.key)
             && *s == at
@@ -189,7 +190,9 @@ impl Mail {
             Row::Thread(t) | Row::Member { row: t, .. } => Some(t),
             _ => None,
         });
+        let space = self.space_for(&self.route.scope);
         for t in self.signins.page.iter().chain(held) {
+            if space.is_some_and(|g| !g.accounts.contains(&t.key.account)) { continue }
             // Sign-ins never count outside [-AHEAD_MS, LONGEST_MS): skip stale rows cheaply before
             // hashing keys or running text classification.
             if !(-words::AHEAD_MS..words::LONGEST_MS).contains(&now.saturating_sub(t.facts.date)) {
@@ -198,7 +201,7 @@ impl Mail {
             if !seen.insert(&t.key) || self.signins.used.contains(&t.key) || self.list.removed.contains(&t.key) {
                 continue;
             }
-            if let Some(sign) = self.signins.classify(t).filter(|s| words::fresh(t.facts.date, s.stated.then_some(s.ends), now) && now < s.ends) {
+            if self.may_offer_signin(t) && let Some(sign) = self.signins.classify(t).filter(|s| words::fresh(t.facts.date, s.stated.then_some(s.ends), now) && now < s.ends) {
                 out.push(Found { key: t.key.clone(), date_ms: t.facts.date, sign });
             }
         }
@@ -220,6 +223,12 @@ impl Mail {
     /// A row's sign-in while it's fresh, however many there are (its spoken label).
     pub fn signin_fresh(&self, key: &Key) -> Option<Found> {
         self.signins().iter().find(|f| f.key == *key).cloned()
+    }
+
+    /// A reply can repeat the original code in its subject. As in the reader, never
+    /// offer a sign-in from our own message or a sender the guard flagged.
+    pub(super) fn may_offer_signin(&self, t: &Summary) -> bool {
+        t.impostor.is_none() && !t.facts.sender_address.as_deref().is_some_and(|a| self.is_own_address(a, &t.key.account))
     }
 
     /// Cached row classification shared with `smart::fresh_code`.

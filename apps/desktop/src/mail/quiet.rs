@@ -63,7 +63,7 @@ impl Mail {
             self.remove_thread(key.clone(), Edit::Archive, now, fx);
             self.say_instead(crate::words::MUTED, &quiet);
         } else {
-            self.show_notice(NoticeKind::Info, (if on { crate::words::MUTED } else { crate::words::UNMUTED }).to_owned(), subject, UndoRef::None, now, fx);
+            fx.extend(self.compose_own_notice(NoticeKind::Info, (if on { crate::words::MUTED } else { crate::words::UNMUTED }).to_owned(), subject, UndoRef::None, super::NOTICE_SECS, now));
         }
         fx.push(Effect::Quiet(quiet));
     }

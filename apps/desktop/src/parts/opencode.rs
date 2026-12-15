@@ -81,14 +81,15 @@ fn models<S: Host>(k: &Kit, status: &inbox_api::OpenCode, model: &str) -> El {
         .cursor(rune::Cursor::Pointer)
         .child(text(model.to_owned()).font(ty::CONTROL).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
         .child(rune::icon(&crate::icons::CHEVRON_DOWN, 12.0).color(i.muted).a11y_hidden())
-        .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
-            use rune::{PopupItem, PopupMenu};
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            use crate::popup::Menu as PopupMenu;
+            use rune::PopupItem;
             let mut menu = PopupMenu::new();
             for (n, (_, _, name, on)) in items.iter().enumerate() {
                 menu = menu.item(PopupItem::new(n.to_string(), name.as_str()).checked(*on));
             }
             let items = items.clone();
-            tx.popup_menu(menu, "opencode-model", move |s: &mut S, picked, tx| {
+            s.popup_menu(tx, menu, "opencode-model", move |s: &mut S, picked, tx| {
                 if let Some((provider, id, _, _)) = picked.and_then(|p| p.parse::<usize>().ok()).and_then(|n| items.get(n)) {
                     s.send(Event::OpenCodeModel { provider: provider.clone(), id: id.clone() }, tx);
                 }

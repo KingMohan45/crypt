@@ -1,7 +1,8 @@
 //! Mail search over sender, recipients, subject and body text, ranked people and subjects above
 //! body text and recent above old, with the operators a person tries (from:, to:, subject:,
-//! has:attachment, is:unread, is:starred, is:read, in:, before:, after:, older_than:,
-//! newer_than:), phrases, prefix matching for the word being typed, a total, paging and match
+//! has:attachment, is:unread, is:starred, is:read, in:, category:, sort:oldest|newest, before:, after:, older_than:,
+//! newer_than:, is:task, task:, due:, is:sales, is:expired, is:pinned, is:watched, is:muted),
+//! phrases, prefix matching for the word being typed, a total, paging and match
 //! ranges for highlighting. CJK text is indexed one character per token so any run matches;
 //! diacritics fold; emoji and other symbols separate words.
 use crate::intent::Variant;
@@ -12,6 +13,22 @@ use rusqlite::{OptionalExtension, params};
 const SEARCH_INDEX: i64 = 4;
 /// Messages indexed per writer transaction; the rest follow in later ones.
 pub const INDEX_BATCH: usize = 2000;
+
+/// A single account in the desktop's live mail, or in an agent's full history.
+pub fn account_scope(scope: &str) -> (Option<&str>, &str) {
+    if let Some(id) = scope.strip_prefix(inbox_api::LIVE_ACCOUNT_SCOPE) {
+        (Some(id), "@live")
+    } else if let Some(id) = scope.strip_prefix("@account:") {
+        (Some(id), "@everywhere")
+    } else {
+        (None, scope)
+    }
+}
+
+pub(super) fn entry_in_scope(scope: &str, bind: usize) -> String {
+    let fits = crate::projection::scope_predicate(scope, "x", bind);
+    format!("EXISTS(SELECT 1 FROM scope_slot x WHERE {fits} AND (x.a,x.id)=(e.a,e.conversation))")
+}
 
 fn cjk(c: char) -> bool {
     matches!(c as u32,
@@ -40,10 +57,44 @@ pub fn index_text(s: &str) -> String {
     }
     out
 }
+/// All terms must describe the one open task on a conversation. Resolve
+/// relative days when parsing so a paged search doesn't drift at midnight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskTerm {
+    Open,
+    Title(String),
+    On(String),
+    Before(String),
+    Invalid,
+}
+
+fn mark_table(mark: inbox_api::ThreadMark) -> &'static str {
+    match mark {
+        inbox_api::ThreadMark::Pinned => "pinned_conversation",
+        inbox_api::ThreadMark::Watched => "watched_conversation",
+        inbox_api::ThreadMark::Muted => "muted_conversation",
+    }
+}
+
+fn task_day(now_ms: i64, offset_ms: i64, days: i64) -> String {
+    let wall = now_ms.saturating_add(offset_ms).saturating_add(days * 86_400_000);
+    let date = inbox_api::LocalClock::new(0, 0).civil(wall);
+    format!("{:04}-{:02}-{:02}", date.year, date.month, date.day)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filters {
+    pub tasks: Vec<TaskTerm>,
+    pub marks: Vec<inbox_api::ThreadMark>,
+    pub categories: Vec<inbox_api::GmailCategory>,
+    pub sort: Option<inbox_api::DateOrder>,
+    /// A mistyped category or order must not silently return all mail.
+    pub invalid: bool,
+    pub sales: bool,
+    pub expired_before: Option<i64>,
     pub from: Vec<String>,
     pub to: Vec<String>,
+    pub recipient: Option<inbox_api::RecipientFilter>,
     pub subject: Vec<String>,
     pub attachment: Option<bool>,
     pub unread: Option<bool>,
@@ -54,9 +105,20 @@ pub struct Filters {
     pub after_ms: Option<i64>,
     /// filename:VALUE: an attachment whose file name holds it ("pdf", "invoice"), lowercased.
     pub filename: Vec<String>,
+    /// attachment:VALUE: a phrase in the same downloaded file, plus whether
+    /// its final word is still being typed.
+    pub inside: Vec<(String, bool)>,
     /// is:unanswered (someone's waiting on the person) or is:waiting (the person on someone).
     pub waiting: Option<crate::know::Waiting>,
 }
+impl Filters {
+    /// A provider can't honor local label aliases or chronological paging.
+    /// Its hits would be unioned into the answer without rechecking the query.
+    pub fn local_labels_or_order(&self) -> bool {
+        self.invalid || self.sort.is_some() || !self.categories.is_empty() || self.mailbox.iter().any(|v| inbox_api::GmailCategory::of(v).is_some())
+    }
+}
+
 /// A parsed query: FTS terms (each a word, a phrase, or the prefix being typed), and filters.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Parsed {
@@ -65,8 +127,8 @@ pub struct Parsed {
     pub filters: Filters,
     /// Every word, for highlighting.
     pub words: Vec<String>,
-    /// Operators that were not used, with why: (the token, "badDate" | "badAge" | "unknownIs" |
-    /// "unknownHas" | "noSuchMailbox" | "orNeedsText").
+    /// Invalid operators and the reason: (the token, "badDate" | "badAge" | "unknownIs" |
+    /// "unknownHas" | "unknownCategory" | "unknownSort" | "noSuchMailbox" | "orNeedsText").
     pub rejected: Vec<(String, &'static str)>,
     /// The text parts in the order typed, each with whether an OR joins it to the one before:
     /// (kind, index into terms or the filter's list). Words, phrases, from:, to: and subject:
@@ -152,7 +214,24 @@ pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
         if let Some((k, v)) = op {
             let v = v.trim_matches('"').to_string();
             let f = &mut p.filters;
-            match k.to_ascii_lowercase().as_str() {
+            let op = k.to_ascii_lowercase();
+            if let Some(mark) = inbox_api::ThreadMark::of(&op, &v) {
+                if !f.marks.contains(&mark) {
+                    f.marks.push(mark);
+                }
+                if joined {
+                    p.rejected.push((tok, "orNeedsText"));
+                }
+                continue;
+            }
+            if let Some(recipient) = inbox_api::RecipientFilter::of(&op, &v) {
+                f.recipient = Some(recipient);
+                if joined {
+                    p.rejected.push((tok, "orNeedsText"));
+                }
+                continue;
+            }
+            match op.as_str() {
                 "from" => f.from.push(v.to_lowercase()),
                 "to" | "cc" => f.to.push(v.to_lowercase()),
                 "subject" => {
@@ -161,6 +240,18 @@ pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
                 }
                 "has" if v.eq_ignore_ascii_case("attachment") || v.eq_ignore_ascii_case("attachments") => f.attachment = Some(true),
                 "has" => p.rejected.push((tok.clone(), "unknownHas")),
+                "task" => f.tasks.push(TaskTerm::Title(v.to_lowercase())),
+                "due" => f.tasks.push(match v.to_ascii_lowercase().as_str() {
+                    "today" => TaskTerm::On(task_day(now_ms, offset_ms, 0)),
+                    "tomorrow" => TaskTerm::On(task_day(now_ms, offset_ms, 1)),
+                    "overdue" => TaskTerm::Before(task_day(now_ms, offset_ms, 0)),
+                    _ if inbox_api::task_date(&v).is_some() => TaskTerm::On(v),
+                    _ => {
+                        p.rejected.push((tok.clone(), "badDate"));
+                        TaskTerm::Invalid
+                    }
+                }),
+                "attachment" => f.inside.push((v, n == last && typing && !quoted)),
                 "filename" => {
                     f.attachment = Some(true);
                     f.filename.push(v.to_lowercase())
@@ -172,7 +263,29 @@ pub fn parse(q: &str, now_ms: i64, offset_ms: i64) -> Parsed {
                     "unstarred" => f.starred = Some(false),
                     "unanswered" => f.waiting = Some(crate::know::Waiting::OnYou),
                     "waiting" => f.waiting = Some(crate::know::Waiting::OnThem),
+                    "task" => f.tasks.push(TaskTerm::Open),
+                    "sales" => f.sales = true,
+                    "expired" => f.expired_before = Some(now_ms.saturating_add(offset_ms).div_euclid(86_400_000)),
+                    "overdue" => f.tasks.push(TaskTerm::Before(task_day(now_ms, offset_ms, 0))),
                     _ => p.rejected.push((tok.clone(), "unknownIs")),
+                },
+                "sort" => match inbox_api::DateOrder::of(&v) {
+                    Some(order) => f.sort = Some(order),
+                    None => {
+                        p.rejected.push((tok.clone(), "unknownSort"));
+                        f.invalid = true;
+                    }
+                },
+                "category" => match inbox_api::GmailCategory::of(&v) {
+                    Some(category) => {
+                        if !f.categories.contains(&category) {
+                            f.categories.push(category);
+                        }
+                    }
+                    None => {
+                        p.rejected.push((tok.clone(), "unknownCategory"));
+                        f.invalid = true;
+                    }
                 },
                 "in" | "label" => f.mailbox.push(v.to_lowercase()),
                 "before" | "after" => match day_ms(&v, offset_ms) {
@@ -252,6 +365,17 @@ pub fn match_expr(p: &Parsed) -> Option<String> {
         }
     }
     let parts: Vec<String> = groups.into_iter().map(|g| if g.len() == 1 { g.into_iter().next().unwrap_or_default() } else { format!("({})", g.join(" OR ")) }).collect();
+    with_document_terms(p, parts)
+}
+
+// File content is a narrowing predicate, like filename:. Both the literal
+// and the ranked query use the exact phrase here, never a fuzzy substitution.
+fn with_document_terms(p: &Parsed, mut parts: Vec<String>) -> Option<String> {
+    for (value, prefix) in &p.filters.inside {
+        let text = index_text(value);
+        let words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+        parts.push(format!("{{body}} : {}", term_expr(&words, *prefix, &[])));
+    }
     (!parts.is_empty()).then(|| parts.join(" AND "))
 }
 /// The weights of a ranked search: where the words matched, who the conversation is with, the
@@ -347,7 +471,7 @@ fn ranked_expr(st: &Store, p: &Parsed) -> Result<(Option<String>, Vec<Word>)> {
         }
     }
     let parts: Vec<String> = groups.into_iter().map(|g| if g.len() == 1 { g.into_iter().next().unwrap_or_default() } else { format!("({})", g.join(" OR ")) }).collect();
-    Ok(((!parts.is_empty()).then(|| parts.join(" AND ")), words))
+    Ok((with_document_terms(p, parts), words))
 }
 /// How well a conversation's subject holds the words asked for: every word matched by a title
 /// word, 1.0 for the word itself (its start, for the word being typed), 0.85 for a shared stem
@@ -387,7 +511,7 @@ fn split_score(kind: &str) -> f32 {
         "Newsletters" => 0.35,
         "Social" => 0.3,
         "Notifications" | "Receipts" | "Deliveries" => 0.25,
-        "Promotions" => 0.0,
+        "Promotions" | "Sales" => 0.0,
         _ => 0.25,
     }
 }
@@ -409,13 +533,13 @@ fn rank_order(a: &Rank, b: &Rank) -> std::cmp::Ordering {
     b.score.total_cmp(&a.score).then(a.bm25.total_cmp(&b.bm25)).then(b.date.cmp(&a.date)).then(a.a.cmp(&b.a)).then(a.c.cmp(&b.c))
 }
 /// One conversation hit: its key and the best rank of its messages.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Hit {
     pub account: String,
     pub conversation: String,
 }
 pub struct HitPage {
-    /// in: values that name no mailbox (dropped from the query), as (token, "noSuchMailbox").
+    /// in: values that name no mailbox (match nothing), as (token, "noSuchMailbox").
     pub rejected: Vec<(String, &'static str)>,
     pub hits: Vec<Hit>,
     /// Matching conversations, counted up to TOTAL_CAP.
@@ -424,6 +548,12 @@ pub struct HitPage {
     pub capped: bool,
     /// The hits are best first (`rank`), not newest first.
     pub ranked: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Query {
+    Page,
+    Snapshot,
+    Keys,
 }
 /// Totals are exact up to this many conversations.
 pub const TOTAL_CAP: usize = 1000;
@@ -509,21 +639,28 @@ impl Store {
         tx.commit()?;
         Ok(left)
     }
+    /// Hot path on the writer: never count a whole backfill between commands.
+    pub fn search_pending(&self) -> Result<bool> {
+        Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM search_dirty) OR EXISTS(SELECT 1 FROM file_doc WHERE ready=0)")?.query_row([], |r| r.get(0))?)
+    }
     pub fn search_backlog(&self) -> Result<usize> {
         if !self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='search_dirty')", [], |r| r.get::<_, bool>(0))? {
             return Ok(0);
         }
-        Ok(self.db.query_row("SELECT count(*) FROM search_dirty", [], |r| r.get(0))?)
+        let sql = if self.has_table("file_doc")? {
+            "SELECT (SELECT count(*) FROM search_dirty)+(SELECT count(*) FROM file_doc WHERE ready=0)"
+        } else { "SELECT count(*) FROM search_dirty" };
+        Ok(self.db.prepare_cached(sql)?.query_row([], |r| r.get(0))?)
     }
     /// Conversations matching a parsed query in a scope ("@live" for everything not in spam or
     /// trash, "@everywhere" for all mail, or any list scope), best first, one page, with the total.
     pub fn search_page(&self, p: &Parsed, scope: &str, offset: usize, limit: usize, now_ms: i64) -> Result<HitPage> {
-        self.search_query(p, scope, offset, limit, now_ms, true, None)
+        self.search_query(p, scope, offset, limit, now_ms, Query::Page, None)
     }
     /// As search_page, ranked with what the words mean (`cache`, refreshed by the caller): see
     /// search_all_with.
     pub fn search_page_with(&self, p: &Parsed, scope: &str, offset: usize, limit: usize, now_ms: i64, cache: &crate::intent::Cache) -> Result<HitPage> {
-        self.search_query(p, scope, offset, limit, now_ms, true, Some(cache))
+        self.search_query(p, scope, offset, limit, now_ms, Query::Page, Some(cache))
     }
     /// Whether the words asked for are only the person's own: their names and addresses, in any
     /// account, whole words of them (an address being typed: its last word's beginning).
@@ -569,12 +706,42 @@ impl Store {
     /// happens before paging; applying the ordinary search's display cap first would lose rows.
     pub fn inbox_search_keys(&self, p: &Parsed, scope: &str, now_ms: i64) -> Result<Vec<Hit>> {
         if !scope.starts_with(inbox_api::SPLIT_SCOPE) { return Err(crate::Error::Invalid("inbox split scope")); }
-        let matches = self.search_query(p, scope, 0, i64::MAX as usize, now_ms, false, None)?;
+        let matches = self.search_query(p, scope, 0, i64::MAX as usize, now_ms, Query::Snapshot, None)?;
         if !p.rejected.is_empty() || !matches.rejected.is_empty() {
             return Err(crate::Error::Invalid("rejected inbox split filter"));
         }
         Ok(matches.hits)
     }
+    /// Read just the two flags the selection bar toggles. Use the same scope
+    /// preference as hit_rows; a missing row means the selection is stale.
+    pub fn search_selection(&self, hits: &[Hit]) -> Result<Vec<(inbox_api::Key, bool, bool)>> {
+        let mut flags = self.db.prepare_cached(
+            "SELECT u,f FROM scope_slot WHERE a=?1 AND id=?2 AND scope IN ('@live','@junk','@trash')
+             ORDER BY CASE scope WHEN '@live' THEN 0 WHEN '@junk' THEN 1 ELSE 2 END LIMIT 1",
+        )?;
+        let mut rows = Vec::with_capacity(hits.len());
+        for h in hits {
+            if let Some((unread, starred)) = flags
+                .query_row([&h.account, &h.conversation], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+            {
+                rows.push((inbox_api::Key::new(&h.account, &h.conversation), unread, starred));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Continue a capped search without paying for relevance scoring a second
+    /// time. Keep the same word expansion, filters and scope; order the tail by
+    /// date. No display rows or message bodies are constructed here.
+    pub fn remaining_search_keys(&self, p: &Parsed, scope: &str, now_ms: i64, limit: usize) -> Result<Vec<Hit>> {
+        let page = self.search_query(p, scope, 0, limit, now_ms, Query::Keys, None)?;
+        if !p.rejected.is_empty() || !page.rejected.is_empty() {
+            return Err(crate::Error::Invalid("rejected search filter"));
+        }
+        Ok(page.hits)
+    }
+
     /// As search_all, but a search whose words are worth ranking (not filters alone, not one
     /// or two letters, not the person's own name) comes best first: the words matched with
     /// their other forms and near spellings (`Store::term_variants`), each conversation ranked
@@ -585,16 +752,18 @@ impl Store {
         self.search_all_in(p, scope, now_ms, Some(cache))
     }
     fn search_all_in(&self, p: &Parsed, scope: &str, now_ms: i64, cache: Option<&crate::intent::Cache>) -> Result<HitPage> {
-        let mut page = self.search_query(p, scope, 0, TOTAL_CAP + 1, now_ms, false, cache)?;
+        let mut page = self.search_query(p, scope, 0, TOTAL_CAP + 1, now_ms, Query::Snapshot, cache)?;
         page.capped = page.hits.len() > TOTAL_CAP;
         page.hits.truncate(TOTAL_CAP);
         page.total = page.hits.len();
         Ok(page)
     }
-    fn entry_filters(&self, p: &Parsed, now_ms: i64, args: &mut Vec<rusqlite::types::Value>,
+    pub(super) fn entry_filters(&self, f: &Filters, scope: &str, now_ms: i64, args: &mut Vec<rusqlite::types::Value>,
         cond: &mut Vec<String>, rejected: &mut Vec<(String, &'static str)>) -> Result<()> {
         use rusqlite::types::Value;
-        let f = &p.filters;
+        if f.invalid {
+            cond.push("0".into());
+        }
         if let Some(b) = f.before_ms {
             args.push(Value::Integer(b));
             cond.push(format!("e.date_ms<?{}", args.len()));
@@ -612,20 +781,109 @@ impl Store {
         if f.attachment == Some(true) {
             cond.push("(EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NOT NULL) OR EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id) AND s.bits&128) OR EXISTS(SELECT 1 FROM server_attachment g WHERE (g.a,g.entry)=(e.a,e.id)))".into());
         }
+        if let Some(recipient) = f.recipient {
+            use inbox_api::RecipientFilter;
+            // Run on the matching message, not another turn of the same thread. The
+            // recipient FTS column flattens To and Cc and doesn't preserve addresses.
+            let own = self.every_own_address()?;
+            args.push(Value::Text(serde_json::to_string(&own).map_err(|_| crate::Error::Invalid("own addresses"))?));
+            let mine = format!("(SELECT value FROM json_each(?{}) WHERE value!='')", args.len());
+            let role = if recipient == RecipientFilter::Cc { "cc" } else { "to" };
+            cond.push(format!("EXISTS(SELECT 1 FROM recipients r WHERE (r.a,r.entry)=(e.a,e.id) AND r.role='{role}' AND lower(trim(r.endpoint)) IN {mine})"));
+            if matches!(recipient, RecipientFilter::Direct | RecipientFilter::Group) {
+                cond.push(format!("lower(trim(e.endpoint)) NOT IN {mine} AND instr(e.endpoint,'@')>1"));
+                cond.push(format!("NOT {}", crate::projection::draft("e")));
+                if recipient == RecipientFilter::Direct {
+                    // A sole visible addressee, in People, without list or automation
+                    // headers. Never infer the recipient of an undisclosed delivery.
+                    let automated = inbox_source::Signals { list: true, unsubscribe: true, bulk: true, auto: true, campaign: true, reply_token: true, ..Default::default() }.bits();
+                    cond.push("(SELECT count(*) FROM recipients r WHERE (r.a,r.entry)=(e.a,e.id))=1".into());
+                    cond.push("coalesce((SELECT bundle FROM filing f WHERE (f.a,f.id)=(e.a,e.conversation)),(SELECT category FROM conversations c WHERE (c.a,c.id)=(e.a,e.conversation)))='People'".into());
+                    cond.push(format!("NOT EXISTS(SELECT 1 FROM mail_signals s WHERE (s.a,s.entry)=(e.a,e.id) AND s.bits&{automated})"));
+                } else {
+                    cond.push(format!("EXISTS(SELECT 1 FROM recipients r WHERE (r.a,r.entry)=(e.a,e.id) AND r.role IN ('to','cc') AND lower(trim(r.endpoint)) NOT IN {mine} AND trim(r.endpoint)!='')"));
+                }
+            }
+        }
+        if let Some(day) = f.expired_before {
+            if self.has_table("mail_task")? {
+                args.push(Value::Integer(day));
+                cond.push(crate::offers::expired_filter(args.len()));
+            } else {
+                cond.push("0".into());
+            }
+        }
+        if f.sales {
+            cond.push("EXISTS(SELECT 1 FROM scope_slot s WHERE (s.scope,s.a,s.id)=('@live',e.a,e.conversation) AND s.kind='Sales')".into());
+        }
+        if !f.marks.is_empty() {
+            // Archived conversations stay discoverable. A mark must never surface
+            // a deleted conversation or make spam appear in a saved view.
+            cond.push("EXISTS(SELECT 1 FROM scope_slot s WHERE (s.scope,s.a,s.id)=('@live',e.a,e.conversation))".into());
+            for &mark in &f.marks {
+                let table = mark_table(mark);
+                cond.push(if self.has_table(table)? {
+                    format!("EXISTS(SELECT 1 FROM {table} m WHERE (m.a,m.conversation)=(e.a,e.conversation))")
+                } else {
+                    "0".into()
+                });
+            }
+        }
+        if !f.tasks.is_empty() {
+            if !self.has_table("mail_task")? || f.tasks.contains(&TaskTerm::Invalid) {
+                cond.push("0".into());
+            } else {
+                let mut fits = vec!["EXISTS(SELECT 1 FROM scope_slot s WHERE (s.scope,s.a,s.id)=('@live',t.a,t.conversation))".to_owned()];
+                for term in &f.tasks {
+                    let n = args.len() + 1;
+                    let (value, clause) = match term {
+                        TaskTerm::Title(s) => (s, format!("inbox_contains_folded(t.title,?{n})")),
+                        TaskTerm::On(s) => (s, format!("t.due=?{n}")),
+                        TaskTerm::Before(s) => (s, format!("t.due<?{n}")),
+                        TaskTerm::Open | TaskTerm::Invalid => continue,
+                    };
+                    args.push(Value::Text(value.clone()));
+                    fits.push(clause);
+                }
+                cond.push(format!("(e.a,e.conversation) IN (SELECT t.a,t.conversation FROM mail_task t WHERE {})", fits.join(" AND ")));
+            }
+        }
         if let Some(kind) = f.waiting {
             // The conversations waiting, as account and conversation joined by U+001F, in a JSON list.
-            let keys: Vec<String> = self.waiting(kind, now_ms)?.into_iter().map(|(a, c, _)| format!("{a}\u{1f}{c}")).collect();
+            // Apply account membership before the bounded reply scan. Otherwise
+            // the brief can name someone whose conversation the link won't find.
+            let scope = scope.strip_prefix(inbox_api::SPLIT_SCOPE).unwrap_or(scope);
+            let selected = if let (Some(id), _) = account_scope(scope) {
+                Some(crate::submission::json(&[id])?)
+            } else if let Some(group) = crate::projection::space(scope)? {
+                Some(crate::submission::json(&group.accounts)?)
+            } else if !scope.starts_with('@') {
+                self.db.query_row("SELECT json_group_array(a) FROM collections WHERE id=?1 HAVING count(*)>0", [scope], |r| r.get(0)).optional()?
+            } else {
+                None
+            };
+            let keys: Vec<String> = self.waiting_in(kind, now_ms, selected.as_deref())?.into_iter().map(|(a, c, _)| format!("{a}\u{1f}{c}")).collect();
             args.push(Value::Text(serde_json::to_string(&keys).unwrap_or_else(|_| "[]".into())));
             cond.push(format!("(e.a||char(31)||e.conversation) IN (SELECT value FROM json_each(?{}))", args.len()));
         }
         for v in &f.filename {
-            // instr: the value as typed, no pattern characters.
+            let name = crate::attach::filename_sql("p", self.has_table("attachment_cache")?);
             args.push(Value::Text(v.clone()));
-            cond.push(format!("EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NOT NULL AND instr(lower(p.filename),?{})>0)", args.len()));
+            cond.push(format!("EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NOT NULL AND inbox_contains_folded({name},?{}))", args.len()));
+        }
+        for category in &f.categories {
+            // Drive from the system label's membership index. A similarly named
+            // folder or another message in this conversation isn't evidence.
+            args.push(Value::Text(category.label.into()));
+            cond.push(format!(
+                "(e.a,e.id) IN (SELECT m.a,m.entry FROM accounts a JOIN memberships m
+                 ON m.box=a.id||':g:l:'||?{} AND m.a=a.id WHERE a.kind='google')",
+                args.len()
+            ));
         }
         for v in &f.mailbox {
             let known: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM collections WHERE lower(name)=?1 OR lower(name) LIKE ?1||'/%')",
+                "SELECT EXISTS(SELECT 1 FROM collections WHERE lower(name)=?1 OR instr(lower(name),?1||'/')=1)",
                 [v],
                 |r| r.get(0),
             )?;
@@ -639,34 +897,52 @@ impl Store {
                 "archive" => Some("archive"),
                 _ => None,
             };
-            if !known && role.is_none() {
-                rejected.push((format!("in:{v}"), "noSuchMailbox"));
+            let category = inbox_api::GmailCategory::of(v);
+            if !known && role.is_none() && category.is_none() {
+                if v != "all" {
+                    rejected.push((format!("in:{v}"), "noSuchMailbox"));
+                    // Never turn a missing or mistyped folder into all mail.
+                    cond.push("0".into());
+                }
                 continue;
             }
             args.push(Value::Text(v.clone()));
             let n = args.len();
+            let mut names = format!("lower(b.name)=?{n} OR instr(lower(b.name),?{n}||'/')=1");
+            if let Some(role) = role {
+                names.push_str(&format!(" OR b.role='{role}'"));
+            }
+            if let Some(category) = category {
+                // A real folder of that name wins in its own account. category:
+                // remains unambiguous even when both exist.
+                args.push(Value::Text(category.label.into()));
+                names.push_str(&format!(
+                    " OR (b.role='category' AND b.id=b.a||':g:l:'||?{} AND NOT EXISTS(
+                        SELECT 1 FROM collections x WHERE x.a=b.a AND x.role!='category' AND lower(x.name)=?{n}))",
+                    args.len()
+                ));
+            }
             cond.push(format!(
-                "EXISTS(SELECT 1 FROM memberships m2 JOIN collections b ON (b.a,b.id)=(m2.a,m2.box) WHERE (m2.a,m2.entry)=(e.a,e.id) AND (lower(b.name)=?{n} OR lower(b.name) LIKE ?{n}||'/%'{}))",
-                role.map(|r| format!(" OR b.role='{r}'")).unwrap_or_default()
+                "EXISTS(SELECT 1 FROM memberships m2 JOIN collections b ON (b.a,b.id)=(m2.a,m2.box)
+                 WHERE (m2.a,m2.entry)=(e.a,e.id) AND ({names}))"
             ));
         }
         Ok(())
     }
     #[allow(clippy::too_many_arguments, reason = "one query, each argument a distinct part of it")]
-    fn search_query(&self, p: &Parsed, scope: &str, offset: usize, limit: usize, now_ms: i64, count: bool, cache: Option<&crate::intent::Cache>) -> Result<HitPage> {
+    fn search_query(&self, p: &Parsed, scope: &str, offset: usize, limit: usize, now_ms: i64, query: Query, cache: Option<&crate::intent::Cache>) -> Result<HitPage> {
         use rusqlite::types::Value;
         let mut rejected = vec![];
         let visible = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
         let mut args: Vec<Value> = vec![];
         let mut cond = vec![format!("e.a IN({visible})")];
         let split = scope.strip_prefix(inbox_api::SPLIT_SCOPE);
-        let scope = split.unwrap_or(scope);
-        let account = scope.strip_prefix("@account:");
+        let requested = scope;
+        let (account, scope) = account_scope(split.unwrap_or(scope));
         if let Some(id) = account {
             args.push(Value::Text(id.to_owned()));
             cond.push("e.a=?1".into());
         }
-        let scope = if account.is_some() { "@everywhere" } else { scope };
         let expr = match_expr(p);
         let fts = expr.is_some();
         // Short or filter-only queries are newest first; others rank by bm25 with the sender
@@ -679,24 +955,26 @@ impl Store {
         // is text worth ranking: a letter or two, a filter by itself or the person's own name
         // is not. Its match takes each word's other forms and near spellings too (ranked_expr).
         let cache = cache.filter(|_| fts && !short);
-        let (expr, words) = if cache.is_some() { ranked_expr(self, p)? } else { (expr, vec![]) };
+        let expand = cache.is_some() || (query == Query::Keys && !short);
+        let (expr, words) = if expand { ranked_expr(self, p)? } else { (expr, vec![]) };
+        // Order changes how matches are read, not which spellings match.
+        // Apply it before the snapshot limit, including a Select All continuation.
+        let ordered = p.filters.sort.is_some();
+        let direction = if p.filters.sort == Some(inbox_api::DateOrder::Oldest) { "ASC" } else { "DESC" };
+        let cache = cache.filter(|_| !ordered);
+        let short = short || ordered || query == Query::Keys;
         // Only text decides the match (no filter or mailbox narrows it later), so the best
         // 20,000 text matches hold the first 1,000 conversations.
         let f0 = &p.filters;
-        let plain = account.is_none() && f0.before_ms.is_none() && f0.after_ms.is_none() && f0.unread.is_none() && f0.starred.is_none() && f0.attachment.is_none() && f0.mailbox.is_empty() && f0.filename.is_empty() && f0.waiting.is_none() && matches!(scope, "@live" | "@everywhere");
+        let plain = account.is_none() && f0.before_ms.is_none() && f0.after_ms.is_none() && f0.unread.is_none() && f0.starred.is_none() && f0.attachment.is_none() && f0.mailbox.is_empty() && f0.categories.is_empty() && f0.filename.is_empty() && f0.inside.is_empty() && f0.waiting.is_none() && f0.expired_before.is_none() && !f0.sales && f0.marks.is_empty() && f0.tasks.is_empty() && f0.recipient.is_none() && matches!(scope, "@live" | "@everywhere");
         let mut with = String::new();
         if let Some(x) = &expr {
-            args.push(Value::Text(x.clone()));
-            with = format!(
-                // Ranked: only the 20,000 best text matches go on to be joined, dated and grouped
-                // (a common word at 500,000 messages took 340 ms; a page needs the best 1,000).
-                "WITH m AS MATERIALIZED (SELECT rowid id,{} r FROM mail_fts WHERE mail_fts MATCH ?{}{}) ",
-                if short { "0.0" } else { "bm25(mail_fts,40.0,8.0,30.0,1.0)" },
-                args.len(),
-                if short || !plain { "" } else { " ORDER BY r LIMIT 20000" }
-            );
+            // Keep the rank cap across mail and document matches together.
+            let matches = self.text_rows(p, &mut args, x, !short, false)?;
+            let cap = if short || !plain { "" } else { " ORDER BY r LIMIT 20000" };
+            with = format!("WITH m AS MATERIALIZED ({matches}{cap}) ");
         }
-        self.entry_filters(p, now_ms, &mut args, &mut cond, &mut rejected)?;
+        self.entry_filters(&p.filters, requested, now_ms, &mut args, &mut cond, &mut rejected)?;
         // Scope: a list scope narrows to its conversations; "@everywhere" keeps spam and trash.
         // Drive from the FTS matches and look entries up by row (never the other way round).
         let recent_date = if split.is_some() {
@@ -710,25 +988,49 @@ impl Store {
         let filt = cond.join(" AND ");
         // A short query that few messages match is cheaper to drive from its matches.
         let few = match &expr {
-            Some(x) if short && split.is_none() => self.db.query_row("SELECT count(*) FROM (SELECT 1 FROM mail_fts WHERE mail_fts MATCH ?1 LIMIT 5000)", [x], |r| r.get::<_, usize>(0))? < 5000,
+            Some(x) if short && split.is_none() => {
+                let mut probe = vec![];
+                let rows = self.text_rows(p, &mut probe, x, false, false)?;
+                self.db.query_row(&format!("SELECT count(*) FROM ({rows} LIMIT 5000)"), rusqlite::params_from_iter(probe), |r| r.get::<_, usize>(0))? < 5000
+            }
             _ => false,
         };
         let (count_sql, page_sql) = if short && !few {
-            // Newest first: walk conversations by date and stop at the page (or the cap).
+            // Walk conversations by date and stop at the page (or the cap).
             let matched = if fts { " AND e.row_id IN (SELECT id FROM m)" } else { "" };
-            let walk = if scope == "@everywhere" {
-                format!("SELECT c.a,c.id,c.last_ms d FROM conversations c INDEXED BY by_date WHERE EXISTS(SELECT 1 FROM entries e WHERE (e.a,e.conversation)=(c.a,c.id){matched} AND {filt}) ORDER BY c.last_ms DESC,c.a,c.id")
+            // These local filters are sparse. Walk their keys rather than
+            // scanning every conversation by date for a handful of matches.
+            let sparse = if !f0.tasks.is_empty() && self.has_table("mail_task")? {
+                Some("mail_task")
+            } else if let Some(&mark) = f0.marks.first() && self.has_table(mark_table(mark))? {
+                Some(mark_table(mark))
+            } else if f0.sales && self.has_table("filing_override")? {
+                Some("filing_override")
+            } else if f0.expired_before.is_some() {
+                Some("(SELECT a,id conversation FROM scope_slot WHERE scope='@inboxes' AND kind='Promotions')")
+            } else { None };
+            let walk = if let Some(source) = sparse {
+                let within = if scope == "@everywhere" { String::new() } else {
+                    args.push(Value::Text(scope.to_string()));
+                    format!(" AND {}", entry_in_scope(scope, args.len()))
+                };
+                format!("SELECT t.a,t.conversation,c.last_ms d FROM {source} t
+                    CROSS JOIN conversations c ON (c.a,c.id)=(t.a,t.conversation)
+                    WHERE EXISTS(SELECT 1 FROM entries e WHERE (e.a,e.conversation)=(t.a,t.conversation){matched}{within} AND {filt})
+                    ORDER BY c.last_ms {direction},t.a,t.conversation")
+            } else if scope == "@everywhere" {
+                format!("SELECT c.a,c.id,c.last_ms d FROM conversations c INDEXED BY by_date WHERE EXISTS(SELECT 1 FROM entries e WHERE (e.a,e.conversation)=(c.a,c.id){matched} AND {filt}) ORDER BY c.last_ms {direction},c.a,c.id")
             } else {
                 args.push(Value::Text(scope.to_string()));
-                let n = args.len();
-                format!("SELECT x.a,x.id,x.date d FROM scope_slot x INDEXED BY slot_date CROSS JOIN conversations c ON (c.a,c.id)=(x.a,x.id) WHERE x.scope=?{n}{recent_date} AND EXISTS(SELECT 1 FROM entries e WHERE (e.a,e.conversation)=(x.a,x.id){matched} AND {filt}) ORDER BY x.date DESC,x.a,x.id")
+                let fits = crate::projection::scope_predicate(scope, "x", args.len());
+                format!("SELECT x.a,x.id,x.date d FROM scope_slot x INDEXED BY slot_date CROSS JOIN conversations c ON (c.a,c.id)=(x.a,x.id) WHERE {fits}{recent_date} AND EXISTS(SELECT 1 FROM entries e WHERE (e.a,e.conversation)=(x.a,x.id){matched} AND {filt}) ORDER BY x.date {direction},x.a,x.id")
             };
             (format!("{with}SELECT count(*) FROM ({walk} LIMIT {})", TOTAL_CAP + 1), format!("{with}{walk} LIMIT ?L OFFSET ?O"))
         } else {
             let mut cond = cond.clone();
             if scope != "@everywhere" {
                 args.push(Value::Text(scope.to_string()));
-                cond.push(format!("EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=(?{},e.a,e.conversation))", args.len()));
+                cond.push(entry_in_scope(scope, args.len()));
             }
             let filt = cond.join(" AND ");
             if let Some(cache) = cache {
@@ -738,8 +1040,18 @@ impl Store {
                 let typing = p.terms.last().is_some_and(|t| t.2);
                 let named = cache.lookup(&words.iter().map(|w| w.text.clone()).collect::<Vec<_>>(), typing, 0, now_ms).named;
                 let own = cache.own();
+                // Keep the rank cap, then read the selected entries in rowid order for locality.
+                // LIMIT -1 prevents SQLite from flattening that ordered scan. Group before
+                // fetching titles and filings; sender order doesn't affect the maxima below.
+                let matches = if plain { "(SELECT id,r FROM m ORDER BY id LIMIT -1)" } else { "m" };
                 let sql = format!(
-                    "{with}SELECT e.a,e.conversation,min(m.r),max(e.date_ms),c.title,coalesce((SELECT bundle FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),c.category),group_concat(DISTINCT lower(trim(e.endpoint))) FROM m CROSS JOIN entries e ON e.row_id=m.id CROSS JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) WHERE {filt} GROUP BY e.a,e.conversation"
+                    "{with}SELECT h.a,h.conversation,h.best,h.latest,c.title,
+                         coalesce((SELECT bundle FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),c.category),h.senders
+                     FROM (SELECT e.a,e.conversation,min(m.r) best,max(e.date_ms) latest,
+                                  group_concat(DISTINCT lower(trim(e.endpoint))) senders
+                           FROM {matches} m CROSS JOIN entries e ON e.row_id=m.id
+                           WHERE {filt} GROUP BY e.a,e.conversation) h
+                     CROSS JOIN conversations c ON (c.a,c.id)=(h.a,h.conversation)"
                 );
                 let mut rows: Vec<Rank> = self
                     .db
@@ -772,13 +1084,15 @@ impl Store {
             }
             args.push(Value::Integer(now_ms));
             let now = args.len();
-            // Drive from the FTS matches and look entries up by row (never the other way round).
+            // A small chronological result is driven by matching entries. Use
+            // the conversation date, just as the date-index walk above does.
+            let date = if ordered { "c.last_ms" } else { "e.date_ms" };
             let base = format!(
-                "SELECT e.a,e.conversation,-min(m.r/(1.0+max(0,?{now}-e.date_ms)/31536000000.0)) s,max(e.date_ms) d FROM m CROSS JOIN entries e ON e.row_id=m.id CROSS JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) WHERE {filt} GROUP BY e.a,e.conversation"
+                "SELECT e.a,e.conversation,-min(m.r/(1.0+max(0,?{now}-e.date_ms)/31536000000.0)) s,max({date}) d FROM m CROSS JOIN entries e ON e.row_id=m.id CROSS JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) WHERE {filt} GROUP BY e.a,e.conversation"
             );
-            (format!("{with}SELECT count(*) FROM ({base} LIMIT {})", TOTAL_CAP + 1), format!("{with}SELECT a,conversation FROM ({base}) ORDER BY s DESC,d DESC,a,conversation LIMIT ?L OFFSET ?O"))
+            (format!("{with}SELECT count(*) FROM ({base} LIMIT {})", TOTAL_CAP + 1), format!("{with}SELECT a,conversation FROM ({base}) ORDER BY s DESC,d {direction},a,conversation LIMIT ?L OFFSET ?O"))
         };
-        let counted: usize = if count { self.db.query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |r| r.get(0))? } else { 0 };
+        let counted: usize = if query == Query::Page { self.db.query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |r| r.get(0))? } else { 0 };
         args.push(Value::Integer(limit as i64));
         let page_sql = page_sql.replace("?L", &format!("?{}", args.len()));
         args.push(Value::Integer(offset as i64));
@@ -1043,11 +1357,19 @@ pub fn ranges(text: &str, words: &[String]) -> Vec<(usize, usize)> {
 
 impl Store {
     pub fn message_headers(&self, account: &str, id: &str) -> Result<inbox_api::MessageHeaders> {
+        Ok(self.headers_and_reference(account, id)?.0)
+    }
+
+    pub fn headers_and_reference(&self, account: &str, id: &str) -> Result<(inbox_api::MessageHeaders, Option<String>, Vec<String>)> {
         let row = self
             .db
             .prepare_cached(
-                "SELECT nullif(mid,''),reply_to,unsub,delivered_to
-            FROM compose_headers WHERE a=?1 AND entry=?2",
+                "SELECT nullif(mid,''),reply_to,unsub,delivered_to,nullif(refs,'[]'),read_receipt_requested,
+                    CASE WHEN bcc IS NOT NULL AND bcc!='[]' AND EXISTS(
+                        SELECT 1 FROM memberships m JOIN collections c ON (c.a,c.id)=(m.a,m.box)
+                        WHERE (m.a,m.entry)=(h.a,h.entry) AND c.role IN ('sent','drafts')
+                    ) THEN bcc END
+             FROM compose_headers h WHERE a=?1 AND entry=?2",
             )?
             .query_row([account, id], |r| {
                 Ok((
@@ -1055,25 +1377,33 @@ impl Store {
                     r.get::<_, String>(1)?,
                     r.get(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get(5)?,
+                    r.get::<_, Option<String>>(6)?,
                 ))
             })
             .optional()?;
-        let Some((mid, reply, list_unsubscribe, delivery)) = row else {
+        let Some((mid, reply, list_unsubscribe, delivery, refs, read_receipt_requested, bcc)) = row else {
             return Ok(Default::default());
         };
-        let parse = |s: &str| {
-            serde_json::from_str(s).map_err(|_| crate::Error::Invalid("invalid header list"))
-        };
-        Ok(inbox_api::MessageHeaders {
+        let parent = refs.filter(|s| s.len() <= 32_768)
+            .and_then(|r| serde_json::from_str::<Vec<String>>(&r).ok())
+            // A provider can truncate a longer chain at 64. Its last
+            // retained reference need not be the parent in that case.
+            .filter(|ids| ids.len() < 64)
+            .and_then(|mut ids| ids.pop());
+        // Optional display metadata must not make a whole conversation unreadable.
+        // Reply/forward use the independently validated original, never these fallbacks.
+        let parse = |s: &str| serde_json::from_str::<Vec<String>>(s).ok();
+        let reply_to = if reply.is_empty() { Some(vec![]) } else { parse(&reply) };
+        Ok((inbox_api::MessageHeaders {
             message_id_header: mid.map(|m| format!("<{}>", m.trim_matches(['<', '>']))),
-            reply_to: if reply.is_empty() {
-                vec![]
-            } else {
-                parse(&reply)?
-            },
+            reply_to_unavailable: reply_to.is_none(),
+            reply_to: reply_to.unwrap_or_default(),
             list_unsubscribe,
-            delivered_to: delivery.as_deref().map(parse).transpose()?,
-        })
+            delivered_to: delivery.as_deref().and_then(parse),
+            read_receipt_requested,
+        }, parent, bcc.as_deref().and_then(parse).unwrap_or_default()))
     }
 
     /// UNION by entry identity before sorting/paging. A provider can match a word
@@ -1094,16 +1424,16 @@ impl Store {
         let mut args = vec![];
         let mut local = vec![];
         if let Some(expr) = match_expr(p) {
-            args.push(Value::Text(expr));
-            local.push("e.row_id IN (SELECT rowid FROM mail_fts WHERE mail_fts MATCH ?1)".into());
+            let rows = self.text_rows(p, &mut args, &expr, false, false)?;
+            local.push(format!("e.row_id IN (SELECT id FROM ({rows}))"));
         }
-        self.entry_filters(p, now, &mut args, &mut local, &mut vec![])?;
+        self.entry_filters(&p.filters, scope, now, &mut args, &mut local, &mut vec![])?;
         let mut matched = if local.is_empty() {
             "1".into()
         } else {
             local.join(" AND ")
         };
-        if !remote.is_empty() {
+        if !remote.is_empty() && !p.filters.local_labels_or_order() {
             args.push(Value::Text(crate::submission::json(&remote)?));
             matched = format!(
                 "({matched}) OR (e.a,e.id) IN (SELECT value->>'account',value->>'id' FROM json_each(?{}))",
@@ -1111,13 +1441,15 @@ impl Store {
             );
         }
         let mut conditions = vec![format!("({matched})"), "e.a IN (SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))".into()];
-        if let Some(a) = scope.strip_prefix("@account:") {
+        let (account, scope) = account_scope(scope);
+        if let Some(a) = account {
             args.push(Value::Text(a.into()));
             conditions.push(format!("e.a=?{}", args.len()));
-        } else if scope != "@everywhere" {
+        }
+        if scope != "@everywhere" {
             args.push(Value::Text(scope.into()));
             let n = args.len();
-            conditions.push(format!("EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=(?{n},e.a,e.conversation))"));
+            conditions.push(entry_in_scope(scope, n));
             // Split tabs select whole conversations. An ordinary mailbox search for
             // messages must not return a sibling filed only in a different mailbox.
             if !conversations && within.is_none() {
@@ -1131,7 +1463,7 @@ impl Store {
                 match scope {
                     "@live" => (),
                     "@starred" => conditions.push("e.starred".into()),
-                    "@inboxes" => conditions.push(format!("EXISTS({member} AND b.role='inbox')")),
+                    s if s == "@inboxes" || s.starts_with(inbox_api::SPACE_SCOPE) => conditions.push(format!("EXISTS({member} AND b.role='inbox')")),
                     "@sent" | "@drafts" | "@trash" | "@junk" => conditions.push(format!("EXISTS({member} AND '@'||b.role=?{n})")),
                     _ => conditions.push(format!("(EXISTS({member} AND b.id=?{n}) OR EXISTS(SELECT 1 FROM collections b JOIN accounts a ON a.id=b.a WHERE b.a=e.a AND b.id=?{n} AND b.role='all' AND a.filing='labels'))")),
                 }
@@ -1150,11 +1482,12 @@ impl Store {
         let mut sql = format!("WITH hits AS (SELECT e.a,e.id,e.conversation,e.date_ms {group} FROM entries e WHERE {}),
             counted AS (SELECT a,id,conversation,date_ms,count(*) OVER() AS total FROM hits{keep})
             SELECT a,id,conversation,date_ms,total FROM counted",conditions.join(" AND "));
+        let (direction, beyond) = if p.filters.sort == Some(inbox_api::DateOrder::Oldest) { ("ASC", ">") } else { ("DESC", "<") };
         if let Some((ms, a, id)) = after {
             let n = args.len();
             args.extend([Value::Integer(ms), Value::Text(a), Value::Text(id)]);
             sql.push_str(&format!(
-                " WHERE (date_ms,a,id)<(?{},?{},?{})",
+                " WHERE (date_ms,a,id){beyond}(?{},?{},?{})",
                 n + 1,
                 n + 2,
                 n + 3
@@ -1162,7 +1495,7 @@ impl Store {
         }
         args.push(Value::Integer(limit as i64));
         sql.push_str(&format!(
-            " ORDER BY date_ms DESC,a DESC,id DESC LIMIT ?{}",
+            " ORDER BY date_ms {direction},a {direction},id {direction} LIMIT ?{}",
             args.len()
         ));
         let mut hits = Vec::new();

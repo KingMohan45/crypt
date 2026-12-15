@@ -271,9 +271,28 @@ pub fn find(profile: &Path, version: &str, protocol: u32) -> Found {
     }
 }
 
-/// Stops the service a registration names, then waits up to ten seconds for its port to stop
-/// accepting; a service that is already gone counts as stopped. One that is hung, and so doesn't
-/// hear that it should, is ended when it runs `exe` (the program whose service it is).
+/// Wait for the registered process, not its port: the listeners close before the engine
+/// finishes with the profile. An exited child can still have a PID until its parent reaps it
+/// (and that parent may itself be waiting for inboxctl).
+fn wait_exit(registration: &Registration, budget: Duration) -> bool {
+    let until = Instant::now() + budget;
+    loop {
+        if process(registration).is_none() {
+            return true;
+        }
+        #[cfg(unix)]
+        if inbox_platform::process_zombie(registration.pid) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Stops the service a registration names. One that is hung, and so doesn't hear that it
+/// should, is ended when it runs `exe` (the program whose service it is).
 pub fn stop(profile: &Path, registration: &Registration, exe: Option<&Path>) -> io::Result<()> {
     let address = address(&registration.url).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the registration's URL is not loopback"))?;
     let asked = request(address, &registration.secret, "POST", "/api/service/stop");
@@ -283,21 +302,16 @@ pub fn stop(profile: &Path, registration: &Registration, exe: Option<&Path>) -> 
     {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the service refused to stop"));
     }
-    let deadline = Instant::now() + STOPS;
-    while Instant::now() < deadline {
-        // Windows takes about 2 s to refuse a connection to a closed local port, longer than each
-        // try below waits, so there a service whose process is gone has stopped. (Not its lock: one
-        // that can't be opened isn't known to be free.)
-        #[cfg(windows)]
-        if process(registration).is_none() {
+    if wait_exit(registration, STOPS) {
+        return Ok(());
+    }
+    // Once unregistered, it can still be draining. Give it the full shutdown budget
+    // instead of treating it as hung or signalling a successor.
+    if !still_ours(profile, registration) {
+        if wait_exit(registration, crate::service::DRAINING) {
             return Ok(());
         }
-        match TcpStream::connect_timeout(&address, Duration::from_millis(300)) {
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(()),
-            _ => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-    if exe.is_some_and(|exe| end(profile, registration, exe)) {
+    } else if exe.is_some_and(|exe| end(profile, registration, exe)) && wait_exit(registration, SIGNALLED) {
         return Ok(());
     }
     let reason = if sent { "the service did not stop; it has been asked to and may stop if it resumes" } else { "the service did not stop" };

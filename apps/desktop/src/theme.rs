@@ -843,9 +843,16 @@ impl Segmented {
         self
     }
     pub fn build(self, k: &Kit) -> El {
+        self.track(k, false)
+    }
+    /// Navigates between pages in place, rather than changing a preference.
+    pub fn tabs(self, k: &Kit) -> El {
+        self.track(k, true)
+    }
+    fn track(self, k: &Kit, tabs: bool) -> El {
         let i = ink(k.dark);
         let n = self.labels.len().max(1);
-        let mut root = row().role(if self.pressed { "group" } else { "radiogroup" }).focus_group().h(SEG_H).padding(SEG_INSET).center_y().radius(craft::WELL);
+        let mut root = row().role(if tabs { "tablist" } else if self.pressed { "group" } else { "radiogroup" }).focus_group().h(SEG_H).center_y().radius(craft::WELL);
         root = craft::well(root, k.dark);
         if let Some(l) = self.label {
             root = root.label(l);
@@ -863,6 +870,7 @@ impl Segmented {
         });
         root = root.children(sliding);
         let slides = self.width.is_some();
+        let padding = if self.width.is_some_and(|w| w < 82.0 * n as f32) { 4.0 } else { 10.0 };
         for (n_at, l) in self.labels.into_iter().enumerate() {
             let on = self.selected == Some(n_at);
             let (font, color) = chosen_style(on);
@@ -870,29 +878,43 @@ impl Segmented {
             if !on {
                 label = label.group_color(i.text);
             }
+            // The well's inset belongs to the nearest target. Only the painted face
+            // is recessed; the focus group and hit boxes cover the whole track.
+            let left = if n_at == 0 { SEG_INSET } else { 0.0 };
+            let right = if n_at + 1 == n { SEG_INSET } else { 0.0 };
+            let mut face = row().w_full().h(cell).px(padding).center().radius(craft::CELL);
+            if on && !slides {
+                face = craft::cell(face, k.dark);
+            }
+            if !on {
+                face = face.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(craft::CELL).fill(i.hover).group_opacity(0.0, 1.0).a11y_hidden());
+            }
             let mut seg = row()
                 .key(format!("segment{n_at}"))
-                .role(if self.pressed { "button" } else { "radio" })
+                .role(if tabs { "tab" } else if self.pressed { "button" } else { "radio" })
                 .label(l)
-                .checked(on)
                 .position_in_set(n_at + 1, n)
                 .focusable(true)
                 .focus_selected(on)
-                .focus_ring(2.0, 1.0, i.accent)
-                .grow(1.0)
+                .focus_ring(2.0, -2.0, i.accent)
                 .shrink()
                 .min_w(0.0)
-                .h(cell)
-                .px(10.0)
+                .h(SEG_H)
+                .pl(left)
+                .pr(right)
                 .center()
-                .radius(craft::CELL)
+                .radius(craft::WELL)
                 .cursor(rune::Cursor::Pointer)
-                .child(label);
-            if on && !slides {
-                seg = craft::cell(seg, k.dark);
+                .child(face.child(label));
+            if !tabs {
+                seg = seg.checked(on);
             }
+            seg = match self.width {
+                Some(w) => seg.w((w - 2.0 * SEG_INSET) / n as f32 + left + right),
+                None => seg.grow(1.0),
+            };
             if !on {
-                seg = seg.hover(i.hover).press(i.pressed);
+                seg = seg.hover_group().press(i.pressed);
             }
             if let Some(p) = &self.pick {
                 seg = p(n_at)(seg);

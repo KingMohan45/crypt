@@ -17,7 +17,7 @@ use crate::host::Host;
 use crate::mail::browse::{Act, Place};
 use crate::mail::{Event, Mail, files};
 use crate::parts::notice;
-use crate::parts::thread::{file_name, file_size, kind, note_file_rect};
+use crate::parts::thread::{attachment_size, file_name, file_size, kind, note_file_rect};
 use crate::theme::{self, frame as f, ty};
 
 /// The grid's scroll view: it takes the keys while the browser is open.
@@ -112,7 +112,10 @@ fn inner_width() -> f32 {
 /// How many tiles a row holds, and how wide each is.
 fn measure() -> (usize, f32) {
     let inner = inner_width();
-    let cols = (((inner + GAP) / (TILE_MIN + GAP)).floor() as usize).max(1);
+    // A 375 pt window still fits two legible tiles. Keep the desktop density
+    // above two columns rather than shrinking every preview.
+    let min = if inner < 2.0 * TILE_MIN + GAP { 160.0 } else { TILE_MIN };
+    let cols = (((inner + GAP) / (min + GAP)).floor() as usize).max(1);
     let w = (inner - GAP * (cols - 1) as f32) / cols as f32;
     (cols, w)
 }
@@ -138,13 +141,32 @@ pub fn layer(s: &App, k: &Kit) -> El {
     }
     let frame = layer.fill(i.page);
     if place.failed {
-        let words = "Couldn't list these files.";
+        let words = if mail.in_agenda() { "Couldn’t load the agenda." } else { "Couldn't list these files." };
         let line = text(words).font(ty::UI).color(i.faint).wrap().role("status").label(words);
         let again = quiet_button(k, "files-again", "Try again", Event::Files(Act::TryAgain));
         return frame.child(held().center().pb(80.0).gap(10.0).child(line).child(again));
     }
+    if let Some(week) = &place.agenda {
+        return crate::parts::agenda::layer(frame, mail, k, place, week);
+    }
+    let waiting = mail.browse_waiting().map(|(words, allow)| {
+        let line = text(words).key("files-paused").font(ty::UI).color(i.muted).wrap().role("status").label(words);
+        let mut note = if place.files.is_empty() || f::width() < 520.0 {
+            col().gap(4.0).center()
+        } else {
+            row().gap(6.0).center_y()
+        };
+        note = note.child(line);
+        if allow {
+            note = note.child(quiet_button(k, "files-download-anyway", "Download anyway", Event::DownloadAnyway(true)));
+        }
+        note
+    });
     if place.files.is_empty() {
-        let words = place.empty_words();
+        if let Some(note) = waiting {
+            return frame.child(held().center().pb(80.0).px(16.0).child(note));
+        }
+        let words = if place.busy || mail.browse_loading() { "Looking for files…".to_owned() } else { place.empty_words() };
         let line = text(words.clone()).font(ty::UI).color(i.faint).wrap().role("status").label(words);
         return frame.child(held().center().pb(80.0).child(line));
     }
@@ -187,7 +209,9 @@ pub fn layer(s: &App, k: &Kit) -> El {
             false
         });
     // A notice's room under the last row, always, as the list's is.
-    let content = col().key("files-column").w_full().pt(4.0).pb(notice::LIST_ROOM).child(rows);
+    let content = col().key("files-column").w_full().pt(4.0).pb(notice::LIST_ROOM)
+        .children(waiting.map(|note| note.px(16.0).pt(8.0).pb(4.0)))
+        .child(rows);
     let grid = col()
         .key(GRID_KEY)
         .transition(rune::Transition::none())
@@ -248,7 +272,7 @@ fn tile(k: &Kit, mail: &Mail, place: &Place, n: usize, hit: &FileHit, w: f32) ->
     };
     let mime = ready.as_ref().and_then(|(_, d, _)| d.clone()).or(hit.detected.clone()).unwrap_or_else(|| hit.mime.clone());
     let (word, glyph) = kind(&mime, &hit.name);
-    let size = if hit.size == 0 { file_size(0) } else if hit.size_estimated && ready.is_none() { format!("about {}", file_size(hit.size)) } else { file_size(hit.size) };
+    let size = attachment_size(ready.as_ref().map_or(hit.size, |(_, _, bytes)| *bytes), hit.size_estimated && ready.is_none());
     let from = who(hit);
     let subject = crate::words::subject(&hit.subject);
     // Gmail says a part's size as its file's; an IMAP server says it encoded, so a download's
@@ -315,6 +339,16 @@ fn tile(k: &Kit, mail: &Mail, place: &Place, n: usize, hit: &FileHit, w: f32) ->
     if n == place.at {
         t = t.fill(i.selected);
     }
+    t = follow_pointer(t, n);
+    // A fetched file drags out to Finder or another app, as a copy under its own name.
+    if let Some((path, detected, _)) = ready.filter(|_| matches!(state.state(&hit.message, &hit.part), Some(files::State::Ready { .. }))) {
+        let (fname, detected) = (hit.name.clone(), detected.or(Some(hit.mime.clone())));
+        t = t.drag_out(move |_: &App| files::named_copy(&path, &fname, detected.as_deref()).map(|p| rune::DragItem::new().file(p)));
+    }
+    t
+}
+
+pub(super) fn follow_pointer(mut t: El, n: usize) -> El {
     // The pointer moves the cursor as a key does; only a move's new point counts, so a tile
     // that slides under a still pointer doesn't take it. Not under a finger, which has no hover.
     if !inbox_html_rune::touch() {
@@ -325,16 +359,11 @@ fn tile(k: &Kit, mail: &Mail, place: &Place, n: usize, hit: &FileHit, w: f32) ->
             }
         });
     }
-    // A fetched file drags out to Finder or another app, as a copy under its own name.
-    if let Some((path, detected, _)) = ready.filter(|_| matches!(state.state(&hit.message, &hit.part), Some(files::State::Ready { .. }))) {
-        let (fname, detected) = (hit.name.clone(), detected.or(Some(hit.mime.clone())));
-        t = t.drag_out(move |_: &App| files::named_copy(&path, &fname, detected.as_deref()).map(|p| rune::DragItem::new().file(p)));
-    }
     t
 }
 
 /// A small text button in a status line, as the reader's "Try again".
-fn quiet_button(k: &Kit, key: &str, words: &str, event: Event) -> El {
+pub(super) fn quiet_button(k: &Kit, key: &str, words: &str, event: Event) -> El {
     let i = theme::ink(k.dark);
     k.interactive(
         row()
@@ -361,10 +390,10 @@ fn count_words(n: usize, capped: bool) -> String {
 }
 
 /// The band's name for the place and how many files it holds.
-pub fn title(k: &Kit, mail: &Mail) -> El {
+pub fn title(k: &Kit, mail: &Mail, compact: bool) -> El {
     let i = theme::ink(k.dark);
     let Some(place) = mail.browse_place() else { return row().key("files-heading") };
-    let name = place.title.clone();
+    let name = if !compact { &place.title } else if mail.in_agenda() { "Agenda" } else { "Files" };
     let count = (place.answered && !place.failed && !place.files.is_empty()).then(|| {
         let n = place.total.max(place.files.len());
         let words = count_words(n, place.capped);
@@ -377,7 +406,8 @@ pub fn title(k: &Kit, mail: &Mail) -> El {
         .center_y()
         .min_w(0.0)
         .shrink()
-        .child(text(name.clone()).key("files-title").font(ty::TAB_ON).color(i.text).truncate().shrink().role("heading").label(name))
+        .child(text(name.to_owned()).key("files-title").font(ty::TAB_ON).color(i.text).truncate().shrink().role("heading")
+            .label(place.title.clone()).help(place.title.clone()))
         .children(count)
 }
 

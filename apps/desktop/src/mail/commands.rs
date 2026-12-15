@@ -12,52 +12,23 @@ const fn ch(c: char) -> Hotkey {
     Hotkey::plain(Key::Char(c))
 }
 
-const OPEN: &[Hotkey] = &[Hotkey::plain(Key::Enter), ch('o')];
-const REPLY: &[Hotkey] = &[ch('r')];
-const REPLY_ALL: &[Hotkey] = &[ch('a')];
 /// In an open conversation Return answers everyone.
-const REPLY_ALL_HERE: &[Hotkey] = &[Hotkey::plain(Key::Enter), ch('a')];
-const FORWARD: &[Hotkey] = &[ch('f')];
+const REPLY_ALL_HERE: Hotkey = Hotkey::plain(Key::Enter);
 /// Draft with OpenCode (write.rs), in the reader and the composer alike.
 const WRITE: &[Hotkey] = &[Hotkey::primary(Key::Char('j'))];
 /// Reply chips (mail/chips.rs): one key each, in order.
 const CHIPS: [&[Hotkey]; 3] = [&[ch('1')], &[ch('2')], &[ch('3')]];
-const NEW_MESSAGE: &[Hotkey] = &[ch('c')];
 const SEND: &[Hotkey] = &[Hotkey::primary(Key::Enter)];
 const SEND_DONE: &[Hotkey] = &[Hotkey { key: Key::Enter, shift: true, primary: true }];
-const ARCHIVE: &[Hotkey] = &[ch('e')];
-const UNARCHIVE: &[Hotkey] = &[Hotkey::shift(Key::Char('e'))];
-/// H, and B as in Gmail.
-const REMIND: &[Hotkey] = &[ch('h'), ch('b')];
-const SPAM: &[Hotkey] = &[ch('!')];
-/// In Spam the same key takes it back out, as moving back to the inbox does.
-const NOT_SPAM: &[Hotkey] = &[ch('!'), Hotkey::shift(Key::Char('e'))];
-const DELETE: &[Hotkey] = &[ch('#'), Hotkey::plain(Key::Delete), Hotkey::plain(Key::Backspace)];
-const STAR: &[Hotkey] = &[ch('s')];
-/// U alone: ⇧U is Superhuman's Unread filter (FILTER_UNREAD).
-const READ: &[Hotkey] = &[ch('u')];
-const UNDO: &[Hotkey] = &[ch('z'), Hotkey::primary(Key::Char('z'))];
-const REDO: &[Hotkey] = &[Hotkey { key: Key::Char('z'), shift: true, primary: false }, Hotkey { key: Key::Char('z'), shift: true, primary: true }];
-const NEXT: &[Hotkey] = &[ch('j'), Hotkey::plain(Key::Down)];
-const PREVIOUS: &[Hotkey] = &[ch('k'), Hotkey::plain(Key::Up)];
-const BACK: &[Hotkey] = &[Hotkey::plain(Key::Escape)];
 // The list takes these itself (parts/list.rs): Tab elsewhere moves the keyboard's focus.
 const NEXT_TAB: &[Hotkey] = &[Hotkey::plain(Key::Tab)];
 const PREVIOUS_TAB: &[Hotkey] = &[Hotkey::shift(Key::Tab)];
-const SETTINGS: &[Hotkey] = &[Hotkey::primary(Key::Char(','))];
 /// G starts a pair: the letter after it says where to go (`place_key`).
 const GO: Hotkey = ch('g');
 /// The folders' drawer, from the list.
 const FOLDERS: &[Hotkey] = &[Hotkey::plain(Key::Left)];
-const SIDEBAR: &[Hotkey] = &[Hotkey::primary(Key::Char('\\'))];
 /// Zen or Split view (mail/splitview.rs): \\ alone, and with ⌘.
 const VIEW_LAYOUT: &[Hotkey] = &[ch('\\'), Hotkey::primary(Key::Char('\\'))];
-const LABEL: &[Hotkey] = &[ch('l')];
-const FIND: &[Hotkey] = &[ch('/')];
-const MOVE: &[Hotkey] = &[ch('v')];
-/// A folder account's conversation has no labels: L files it too, as V does (round 18: "Move
-/// to…" and no "Label" for these accounts); the menu shows V.
-const MOVE_OR_LABEL: &[Hotkey] = &[ch('v'), ch('l')];
 // The composer's own key for it (⌥⌘C there too); the menu shows this one.
 const ADD_CC: &[Hotkey] = &[Hotkey { key: Key::Char('c'), shift: true, primary: true }];
 // Picking several conversations (mail/pick.rs).
@@ -69,15 +40,6 @@ const SELECT_ALL: &[Hotkey] = &[Hotkey::primary(Key::Char('a')), Hotkey { key: K
 const FIRST: &[Hotkey] = &[Hotkey::primary(Key::Up)];
 const LAST: &[Hotkey] = &[Hotkey::primary(Key::Down)];
 const CLEAR_PICKS: &[Hotkey] = &[Hotkey::plain(Key::Escape)];
-const CHECK_MAIL: &[Hotkey] = &[Hotkey { key: Key::Char('n'), shift: true, primary: true }];
-// Reading a conversation by keys (the reader's).
-const NEXT_MESSAGE: &[Hotkey] = &[ch('n')];
-const PREVIOUS_MESSAGE: &[Hotkey] = &[ch('p')];
-/// ⇧O as in Superhuman: every message of the conversation shown, or (all shown) folded.
-const ALL_MESSAGES: &[Hotkey] = &[Hotkey::shift(Key::Char('o'))];
-const MESSAGE_DETAILS: &[Hotkey] = &[ch('i')];
-const QUOTED_TEXT: &[Hotkey] = &[ch('q')];
-const COPY_SENDER: &[Hotkey] = &[Hotkey::shift(Key::Char('c'))];
 /// ⌘P is the Mac menu's File > Print… there (an offscreen web view and the system's print
 /// panel); elsewhere the command takes it, printing through the browser.
 #[cfg(not(target_os = "macos"))]
@@ -86,54 +48,45 @@ const PRINT: &[Hotkey] = &[Hotkey::primary(Key::Char('p'))];
 const PRINT: &[Hotkey] = &[];
 const FIRST_NEW: &[Hotkey] = &[Hotkey::shift(Key::Char('n'))];
 const NEWEST: &[Hotkey] = &[Hotkey::shift(Key::Char('l'))];
-/// "?" types as itself (Shift-/ on a US layout), as "#" and "!" do.
-const SHORTCUTS: &[Hotkey] = &[ch('?')];
-/// ⇧M as in Superhuman.
-const MUTE: &[Hotkey] = &[Hotkey::shift(Key::Char('m'))];
-/// Y as in Superhuman: the label in view comes off.
-const REMOVE_LABEL: &[Hotkey] = &[ch('y')];
-/// Superhuman's filters: search's own Unread and Starred on the place in view (`Event::Filter`).
-const FILTER_UNREAD: &[Hotkey] = &[Hotkey::shift(Key::Char('u'))];
-const FILTER_STARRED: &[Hotkey] = &[Hotkey::shift(Key::Char('s'))];
 
 /// The newest fresh sign-in's code, and its link (mail/signin.rs). While writing these are the
 /// composer's Add Cc and To, so they're offered only outside it.
 pub(crate) const SIGNIN_COPY: &[Hotkey] = &[Hotkey { key: Key::Char('c'), shift: true, primary: true }];
 pub(crate) const SIGNIN_OPEN: &[Hotkey] = &[Hotkey { key: Key::Char('o'), shift: true, primary: true }];
 
-/// Every single-letter command, whether or not it can run where the keys are: the keyboard
-/// tells a refused command (its letters after it mustn't act) from a letter that's no command.
-const LETTERS: &[&[Hotkey]] = &[OPEN, REPLY, REPLY_ALL, FORWARD, NEW_MESSAGE, ARCHIVE, DELETE, STAR, READ, UNDO, REDO, NEXT, PREVIOUS, BACK, UNARCHIVE, REMIND, SPAM, LABEL, FIND, MOVE, NEXT_MESSAGE, PREVIOUS_MESSAGE, MESSAGE_DETAILS, QUOTED_TEXT, COPY_SENDER, SHORTCUTS, MUTE, REMOVE_LABEL, FILTER_UNREAD, FILTER_STARRED, ALL_MESSAGES];
-
 /// Resolve the active customizable shortcuts for a canonical command ID from `keys.json`.
 fn kb(id: &str) -> Vec<Hotkey> {
     crate::keybindings::keys_for(id)
+}
+
+fn reply_all(reading: bool) -> Vec<Hotkey> {
+    let mut keys = kb("reply_all");
+    if reading && !keys.is_empty() && !keys.contains(&REPLY_ALL_HERE) {
+        keys.push(REPLY_ALL_HERE);
+    }
+    keys
 }
 
 /// Whether `key` is a single-letter command somewhere (not a ⌘ chord, not a named key).
 pub fn is_letter_command(key: Hotkey) -> bool {
     key == GO
         || crate::keybindings::is_letter_command(key)
-        || !key.primary && matches!(key.key, Key::Char(_)) && LETTERS.iter().any(|keys| keys.contains(&key))
         || !key.primary && crate::contributed::is_key(key)
 }
 
 /// Why a letter command that opens a field (a menu with words to type) can't run here, in one
 /// line; None for the rest, which are refused quietly.
-pub fn refused_why(key: Hotkey, anything: bool) -> Option<&'static str> {
-    if key.primary {
-        return None;
-    }
-    Some(match key.key {
-        Key::Char('l') if !anything => "Pick a conversation to label first.",
-        Key::Char('v') if !anything => "Pick a conversation to move first.",
-        Key::Char('v') => "This conversation can't be moved from here.",
-        Key::Char('r' | 'a') if !anything => "Pick a conversation to reply to first.",
-        Key::Char('f') if !anything => "Pick a conversation to forward first.",
+pub fn refused_why(id: &str, anything: bool) -> Option<&'static str> {
+    Some(match id {
+        "label" if !anything => "Pick a conversation to label first.",
+        "move" if !anything => "Pick a conversation to move first.",
+        "move" => "This conversation can't be moved from here.",
+        "reply" | "reply_all" if !anything => "Pick a conversation to reply to first.",
+        "forward" if !anything => "Pick a conversation to forward first.",
         // Offered only where the account can send: here it can't, and the reason is the same.
-        Key::Char('r' | 'a' | 'f') => crate::compose::CANT_SEND,
+        "reply" | "reply_all" | "forward" => crate::compose::CANT_SEND,
         // No account can send yet (C isn't offered then): why, and where to change it.
-        Key::Char('c') => crate::words::NO_ACCOUNT_SENDS,
+        "compose" => crate::words::NO_ACCOUNT_SENDS,
         _ => return None,
     })
 }
@@ -187,6 +140,8 @@ pub fn place_chord(key: char) -> &'static str {
         '!' => "G !",
         '#' => "G #",
         'h' => "G H",
+        'c' => "G C",
+        'f' => "G F",
         'l' => "G L",
         'o' => "G O",
         ';' => "G ;",
@@ -218,9 +173,9 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
         && s.finder().is_none()
         && let Some(d) = s.draft_rows().get(s.draft_at())
     {
-        out.push(cmd(Conversation, "Open draft", Event::OpenCursor, OPEN));
+        out.push(cmd(Conversation, "Open draft", Event::OpenCursor, kb("open")));
         if d.local {
-            out.push(cmd(Conversation, "Delete draft", Event::Delete, DELETE));
+            out.push(cmd(Conversation, "Delete draft", Event::Delete, kb("delete")));
         }
     }
     // Scheduled lists the scheduled messages: Return opens the cursor's.
@@ -239,17 +194,26 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     }
     match s.alone_target().map(|k| Item::Thread(k.clone())).or_else(|| s.cursor()).filter(|_| !covered && !(s.in_drafts() && s.finder().is_none() && s.list_shown())) {
         Some(Item::Thread(key)) => {
+            if !s.picking() || s.alone_target().is_some() {
+                out.push(cmd(Conversation, "Copy conversation link", Event::Link(super::links::Act::CopyConversation), NO_KEYS));
+                if s.open_key() == Some(&key)
+                    && let Some(id) = s.reader_keyed()
+                    && let Some(url) = key.mail_link(Some(id))
+                {
+                    out.push(cmd(Conversation, "Copy message link", Event::Link(super::links::Act::Copy(url, "Message link")), NO_KEYS));
+                }
+            }
             if let Some(t) = s.summary(&key) {
                 let rights = s.rights(&key);
                 if !matches!(s.selection(), Selection::Reading { .. }) {
-                    out.push(cmd(Conversation, w::OPEN, Event::OpenCursor, OPEN));
+                    out.push(cmd(Conversation, w::OPEN, Event::OpenCursor, kb("open")));
                 }
                 // Writing from an account that can't send isn't offered (a read-only Google
                 // account offers it, and asks to allow changes).
                 // Not while several are picked: a reply is to one (R says why: 4R1).
                 if !s.picking() && !matches!(s.reply(), Reply::Open { thread } if *thread == key) && crate::compose::can_compose(s.directory(), &key.account) != crate::compose::Can::No {
                     out.push(cmd(Conversation, w::REPLY, Event::Compose(crate::compose::Mode::Reply), kb("reply")));
-                    out.push(cmd(Conversation, w::REPLY_ALL, Event::Compose(crate::compose::Mode::ReplyAll), if matches!(s.selection(), Selection::Reading { .. }) && *s.reply() == Reply::Closed { let mut v = vec![Hotkey::plain(Key::Enter)]; v.extend(kb("reply_all")); v } else { kb("reply_all") }));
+                    out.push(cmd(Conversation, w::REPLY_ALL, Event::Compose(crate::compose::Mode::ReplyAll), reply_all(matches!(s.selection(), Selection::Reading { .. }) && *s.reply() == Reply::Closed)));
                     out.push(cmd(Conversation, w::FORWARD, Event::Compose(crate::compose::Mode::Forward), kb("forward")));
                     out.push(cmd(Conversation, w::WRITE_DRAFT, Event::Write(crate::write::Act::Start), WRITE));
                     for (n, words) in s.chips().iter().enumerate().take(CHIPS.len()) {
@@ -277,6 +241,12 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
                 if (!s.picking() || in_trash) && !in_spam && s.can_unarchive(&key) {
                     out.push(cmd(Conversation, w::UNARCHIVE, Event::Unarchive, kb("unarchive")));
                 }
+                if s.task_allowed(&key) {
+                    out.push(cmd(Conversation, if t.task.is_some() { "Edit task…" } else { "Add task…" }, Event::Task(super::tasks::Act::Edit), NO_KEYS));
+                    if let Some(task) = &t.task {
+                        out.push(cmd(Conversation, "Complete task", Event::Task(super::tasks::Act::Complete(key.clone(), task.clone())), NO_KEYS));
+                    }
+                }
                 // Reminders: the conversation leaves the inbox and comes back at a time. Its
                 // command isn't offered while a verb has the field: it would list itself.
                 if (s.can_remind(&key) || s.picking() && !held) && s.command_verb().is_empty() {
@@ -284,7 +254,7 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
                 }
                 // Remind me if no reply (a Gmail account's conversation), or no longer. While
                 // writing it's the message's, below.
-                if !s.picking() && !held && *s.reply() == Reply::Closed && s.can_follow_up(&key) {
+                if *s.reply() == Reply::Closed && s.followup_unavailable().is_none() {
                     out.push(cmd(Conversation, w::asking(w::FOLLOW_UP), Event::CommandsWith(FOLLOW_VERB.into()), NO_KEYS));
                     if s.followup_of(&key).is_some() {
                         out.push(cmd(Conversation, w::UNFOLLOW, Event::Unfollow, NO_KEYS));
@@ -301,7 +271,11 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
                         out.push(cmd(Conversation, if blocked { w::unblock(&name) } else { w::block(&name) }, Event::Block(!blocked), NO_KEYS));
                     }
                 }
-                out.push(if in_spam { cmd(Conversation, w::NOT_SPAM, Event::Spam(false), NOT_SPAM) } else { cmd(Conversation, w::SPAM, Event::Spam(true), SPAM) });
+                let mut spam = kb("spam");
+                if in_spam {
+                    spam.extend(kb("unarchive"));
+                }
+                out.push(cmd(Conversation, if in_spam { w::NOT_SPAM } else { w::SPAM }, Event::Spam(!in_spam), spam));
                 if rights.trash || says || (folder_missing && !held) {
                     out.push(cmd(Conversation, w::DELETE, Event::Delete, kb("delete")));
                 }
@@ -309,11 +283,23 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
                     out.push(cmd(Conversation, if t.facts.starred { w::UNSTAR } else { w::STAR }, Event::ToggleStar, kb("star")));
                 }
                 if rights.read || says {
-                    out.push(cmd(Conversation, if t.facts.unread { w::MARK_READ } else { w::MARK_UNREAD }, Event::ToggleRead, kb("read")));
-                out.push(cmd(Conversation, if s.is_thread_pinned(&key) { "Unpin" } else { "Pin" }, Event::TogglePinThread, kb("pin")));
-                if !s.picking() {
-                    out.push(cmd(Conversation, if s.is_watched(&key) { "Stop watching" } else { "Watch thread" }, Event::ToggleWatch, kb("watch")));
-                }
+                    let read = if s.picking() { !s.all_picked_marked(false) } else { t.facts.unread };
+                    let words = |read: bool| if read { w::MARK_READ } else { w::MARK_UNREAD };
+                    if let Some(pair) = crate::keybindings::gmail_read_keys() {
+                        // A selection can mix read and unread mail. Both directions
+                        // apply, even when the visible page is uniform.
+                        let mark = |v: bool| cmd(Conversation, words(v), Event::MarkRead(v), [pair[usize::from(v)]]);
+                        out.push(mark(read));
+                        if s.picking() {
+                            out.push(mark(!read));
+                        }
+                    } else {
+                        out.push(cmd(Conversation, words(read), Event::ToggleRead, kb("read")));
+                    }
+                    out.push(cmd(Conversation, if s.is_thread_pinned(&key) { "Unpin" } else { "Pin" }, Event::TogglePinThread, kb("pin")));
+                    if !s.picking() {
+                        out.push(cmd(Conversation, if s.is_watched(&key) { "Stop watching" } else { "Watch thread" }, Event::ToggleWatch, kb("watch")));
+                    }
                 }
                 // The account's labels or folders, by name, in this menu with the words typed.
                 // Offered even where the account can't label: L opens the menu, which says why
@@ -323,15 +309,17 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
                 // offered even where it can't move (the menu says why), never "Label…".
                 let folders = s.directory().folders(&key.account);
                 if s.command_query().is_empty() && !folders {
-                    out.push(cmd(Conversation, w::asking(w::LABEL), Event::CommandsWith("Label as ".into()), LABEL));
+                    out.push(cmd(Conversation, w::asking(w::LABEL), Event::CommandsWith("Label as ".into()), kb("label")));
                 }
                 // Move to: an IMAP account's folders; on Gmail (labels, no folders) its labels,
                 // where moving adds the label and takes off the one in view (3B2).
                 let labels_move = !rights.move_to && rights.label;
                 if s.command_query().is_empty() && folders {
-                    out.push(cmd(Conversation, w::asking(w::MOVE_TO), Event::CommandsWith("Move to ".into()), MOVE_OR_LABEL));
+                    let mut keys = kb("move");
+                    keys.extend(kb("label"));
+                    out.push(cmd(Conversation, w::asking(w::MOVE_TO), Event::CommandsWith("Move to ".into()), keys));
                 } else if (rights.move_to || labels_move) && s.command_query().is_empty() {
-                    out.push(cmd(Conversation, w::asking(w::MOVE_TO), Event::CommandsWith("Move to ".into()), MOVE));
+                    out.push(cmd(Conversation, w::asking(w::MOVE_TO), Event::CommandsWith("Move to ".into()), kb("move")));
                 }
                 // Y: the label in view comes off (a Gmail label; a folder account has none). With
                 // words typed the account's labels below offer it, with its key.
@@ -342,7 +330,7 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
                     && let Some(b) = s.directory().mailbox(id).filter(|b| b.account == key.account && super::dir::Role::of(&b.role) == super::dir::Role::Other)
                     && s.directory().account(&key.account).is_some_and(|a| a.write_rights.labels.contains(&b.id))
                 {
-                    out.push(cmd(Conversation, format!("Remove label {}", super::nav_name(b)), Event::Label { collection: b.id.clone(), apply: false }, REMOVE_LABEL));
+                    out.push(cmd(Conversation, format!("Remove label {}", super::nav_name(b)), Event::Label { collection: b.id.clone(), apply: false }, kb("remove_label")));
                 }
                 // An account's labels and folders, by name, once the menu has words to find them.
                 // Not for conversations picked in several accounts: a label is one account's, so
@@ -369,7 +357,7 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
                             if let Some(n) = name(id) {
                                 out.push(cmd(Conversation, format!("Label as {n}"), Event::Label { collection: id.clone(), apply: true }, NO_KEYS));
                                 if here.as_deref() == Some(id.as_str()) {
-                                    out.push(cmd(Conversation, format!("Remove label {n}"), Event::Label { collection: id.clone(), apply: false }, REMOVE_LABEL));
+                                    out.push(cmd(Conversation, format!("Remove label {n}"), Event::Label { collection: id.clone(), apply: false }, kb("remove_label")));
                                 }
                             }
                         }
@@ -406,13 +394,23 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
                 }
             }
         }
-        Some(Item::More(_)) => out.push(cmd(Conversation, "Show all", Event::OpenCursor, OPEN)),
+        Some(Item::FeedGroup(id)) => {
+            if let Some(g) = s.feed_projection().group(&id) {
+                let verb = if g.expanded { "Collapse" } else { "Expand" };
+                out.push(cmd(Conversation, format!("{verb} {}", g.name), Event::OpenCursor, kb("open")));
+            }
+        }
+        Some(Item::More(id)) if s.feed_grouped() => {
+            let label = super::feed_groups::more_label(id);
+            out.push(cmd(Conversation, label, Event::OpenCursor, kb("open")));
+        }
+        Some(Item::More(_)) => out.push(cmd(Conversation, "Show all", Event::OpenCursor, kb("open"))),
         Some(Item::Stack(id)) => {
             let name = spec.sections.iter().find(|x| x.id == id).map_or(id, |x| x.name);
             let open = spec.presentation == Presentation::Shelf && s.route().open.contains(&id);
-            out.push(cmd(Conversation, format!("{} {name}", if open { "Close" } else { "Open" }), Event::OpenCursor, OPEN));
+            out.push(cmd(Conversation, format!("{} {name}", if open { "Close" } else { "Open" }), Event::OpenCursor, kb("open")));
             if s.list().stack(id).is_some_and(|st| st.archivable) {
-                out.push(cmd(Conversation, format!("Mark all in {name} done"), Event::Archive, ARCHIVE));
+                out.push(cmd(Conversation, format!("Mark all in {name} done"), Event::Archive, kb("archive")));
             }
         }
         None => {}
@@ -436,8 +434,11 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
         if !s.directory().demo() {
             out.push(cmd(Conversation, w::asking(w::SEND_LATER), Event::CommandsWith(LATER_VERB.into()), NO_KEYS));
         }
+        if let Some(on) = s.receipt_draft {
+            out.push(cmd(Conversation, if on { "Remove read receipt request" } else { w::READ_RECEIPT }, Event::ReadReceipt(!on), NO_KEYS));
+        }
         // Remind me if no reply, once it has gone (a Gmail account's).
-        if s.directory().accounts.iter().any(|a| a.info.kind == "google") {
+        if s.followup_unavailable().is_none() {
             out.push(cmd(Conversation, w::asking(w::FOLLOW_UP), Event::CommandsWith(FOLLOW_VERB.into()), NO_KEYS));
         }
         out.push(cmd(Conversation, w::DISCARD_DRAFT, Event::DiscardDraft, NO_KEYS));
@@ -446,7 +447,7 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
             out.push(cmd(Conversation, w::insert_snippet(&snippet.name), Event::Snippet(crate::parts::snippets::Act::Insert(n)), NO_KEYS));
         }
     } else if s.directory().accounts.iter().any(|a| crate::compose::can_compose(s.directory(), &a.info.id) == crate::compose::Can::Yes) {
-        out.push(cmd(Conversation, "New message", Event::Compose(crate::compose::Mode::New), NEW_MESSAGE));
+        out.push(cmd(Conversation, "New message", Event::Compose(crate::compose::Mode::New), kb("compose")));
     }
     for (id, label) in s.new_drafts() {
         out.push(cmd(GoTo, format!("Draft: {label}"), Event::OpenDraft(id.clone()), NO_KEYS));
@@ -582,6 +583,16 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
         for (c, e) in s.go_places() {
             out.push(Command { chord: Some(place_chord(c)), ..choice(GoTo, e.label.clone(), Event::SetScope(e.scope.clone()), *current == e.scope) });
         }
+        for b in dir.unified.iter().filter(|b| b.id.starts_with(inbox_api::SPACE_SCOPE)) {
+            let scope = MailScope::Mailbox(inbox_core::model::MailboxId::new(b.id.clone()));
+            out.push(choice(GoTo, format!("{} space", b.name), Event::SetScope(scope.clone()), *current == scope));
+            if !s.command_query().is_empty() {
+                out.push(cmd(Settings, format!("Edit space: {}…", b.name), Event::Space(super::spaces::Act::Edit(b.name.clone())), NO_KEYS));
+            }
+        }
+        if dir.accounts.len() > 1 {
+            out.push(cmd(Settings, "New space…", Event::Space(super::spaces::Act::New), NO_KEYS));
+        }
         for a in dir.accounts.iter().filter(|_| dir.accounts.len() > 1) {
             if let Some(b) = dir.inbox_of(&a.info.id) {
                 let scope = MailScope::Mailbox(inbox_core::model::MailboxId::new(b.id.clone()));
@@ -627,11 +638,11 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     }
     // "/" opens search, and from its results goes back to its field.
     if s.plain() {
-        out.push(cmd(GoTo, if s.finder().is_some() { "Back to the search field" } else { "Search this mailbox" }, Event::FindOpen, FIND));
+        out.push(cmd(GoTo, if s.finder().is_some() { "Back to the search field" } else { "Search this mailbox" }, Event::FindOpen, kb("find")));
     }
     // Superhuman's filters: search's own on the place in view, ticked while on.
     if s.plain() && !covered && !matches!(s.selection(), Selection::Reading { .. }) && (s.list_shown() || s.finder().is_some()) {
-        for (words, filter, keys) in [(w::FILTER_UNREAD, super::find::UNREAD, FILTER_UNREAD), (w::FILTER_STARRED, super::find::STARRED, FILTER_STARRED)] {
+        for (words, filter, keys) in [(w::FILTER_UNREAD, super::find::UNREAD, kb("filter_unread")), (w::FILTER_STARRED, super::find::STARRED, kb("filter_starred"))] {
             let on = s.finder().is_some_and(|f| super::find::has(&f.query, filter));
             out.push(Command { checked: Some(on), ..cmd(GoTo, words, Event::Filter(filter), keys) });
         }
@@ -639,16 +650,23 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     if s.plain() {
         let bundles = if s.bundles() { "Turn bundles off" } else { "Turn bundles on" };
         out.push(cmd(Layout, bundles, Event::SetBundles(!s.bundles()), NO_KEYS));
+        if s.on_feed_list() && s.list_shown() {
+            let label = if s.feed_grouped() { "Show Feed as flat list" } else { "Group Feed by sender" };
+            out.push(cmd(Layout, label, Event::ToggleFeedGroups, NO_KEYS));
+        }
         // Zen or Split view: the one it would switch to (shell/split.rs).
         let split = s.settings().view_layout == inbox_core::settings::ViewLayout::Split;
         out.push(cmd(Layout, if split { w::TO_ZEN } else { w::TO_SPLIT }, Event::ToggleViewLayout, VIEW_LAYOUT));
-        // No right column to show or hide (shell/zen.rs, 2026-12-02).
+        // Optional collapsible left navigation sidebar (parts/sidebar.rs).
+        let sidebar = s.left_sidebar();
+        out.push(cmd(Layout, if sidebar { w::HIDE_SIDEBAR } else { w::SHOW_SIDEBAR }, Event::ToggleLeftSidebar, kb("sidebar")));
     } else if spec.navigator_rule == NavigatorRule::Optional {
         let label = if view.navigator { "Hide sidebar" } else { "Show sidebar" };
-        out.push(cmd(Layout, label, Event::SetNavigator(!view.navigator), SIDEBAR));
+        out.push(cmd(Layout, label, Event::SetNavigator(!view.navigator), kb("sidebar")));
     }
     // The morning brief's Hide, by the keys (F6 reaches its button too).
     if !s.picking() && s.morning().is_some() {
+        out.push(cmd(Layout, "Copy morning brief as Markdown", Event::Know(super::know::KnowEvent::CopyBrief), NO_KEYS));
         out.push(cmd(Layout, w::HIDE_BRIEF, Event::Know(super::know::KnowEvent::PutAway), NO_KEYS));
     }
     for d in inbox_core::Density::ALL {
@@ -676,16 +694,16 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
         out.push(choice(Group::Appearance, format!("Text size: {}", t.name()), Event::SetTextSize(t), settings.text_size == t));
     }
     if *s.overlay() != Overlay::Settings {
-        out.push(cmd(Group::Settings, "Open settings", Event::OpenSettings, SETTINGS));
+        out.push(cmd(Group::Settings, "Open settings", Event::OpenSettings, kb("settings")));
     }
     // Each section of Settings by name (round 17): the sheet opens scrolled to it.
-    for (words, heading) in [("Settings: Accounts", "accounts-heading"), ("Settings: Addresses you send from", "signatures"), (w::SETTINGS_SNIPPETS, SNIPPETS_SECTION), ("Settings: General", "mac-heading"), ("Settings: Appearance", "appearance-heading"), ("Settings: Inbox", "inbox-heading"), ("Settings: Images", "images"), ("Settings: Rules", super::rules::SECTION), (w::SETTINGS_ADVANCED, "advanced")] {
+    for (words, heading) in [("Settings: Accounts", "accounts-heading"), ("Settings: Addresses you send from", "signatures"), (w::SETTINGS_SNIPPETS, SNIPPETS_SECTION), ("Settings: General", "mac-heading"), ("Settings: Appearance", "appearance-heading"), ("Settings: Inbox", "inbox-heading"), ("Settings: Keyboard", "keyboard-heading"), ("Settings: Images", "images"), ("Settings: Rules", super::rules::SECTION), (w::SETTINGS_ADVANCED, "advanced")] {
         let chord = (heading == SNIPPETS_SECTION).then_some(place_chord(';'));
         out.push(Command { chord, ..cmd(Group::Settings, words, Event::OpenSettingsAt(heading), NO_KEYS) });
     }
     // Nothing to check before there's an account (the Mac's Mailbox menu reads this too).
     if !s.directory().demo() && !s.directory().none() {
-        out.push(cmd(GoTo, w::CHECK_MAIL, Event::CheckMail, CHECK_MAIL));
+        out.push(cmd(GoTo, w::CHECK_MAIL, Event::CheckMail, kb("check_mail")));
     }
     // Somewhere in a long mailbox by its date (the picker takes a month and year).
     // Not in the bundled inbox: the engine lands a sectioned layout at its end, and not over
@@ -759,10 +777,10 @@ pub type SheetGroup = (&'static str, Vec<(String, String)>);
 /// browser put their own keys first while they're on screen.
 pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
     use crate::keys::{label, mac};
-    let one = |h: &[Hotkey]| h.first().map(label).unwrap_or_default();
+    let one = |h: &[Hotkey]| h.first().map(label).unwrap_or_else(|| "Off".to_owned());
     let or = |a: &str, b: &str| format!("{a} or {b}");
     let pair = |a: &[Hotkey], b: &[Hotkey]| or(&one(a), &one(b));
-    let both = |h: &[Hotkey]| h.iter().take(2).map(label).collect::<Vec<_>>().join(" or ");
+    let both = |h: &[Hotkey]| if h.is_empty() { one(h) } else { h.iter().take(2).map(label).collect::<Vec<_>>().join(" or ") };
     let line = |words: &str, keys: String| (words.to_owned(), keys);
     let mut out: Vec<SheetGroup> = Vec::new();
     let here = if s.cleaning() {
@@ -772,7 +790,7 @@ pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
     } else if s.suggesting() {
         Some(("Suggestions", suggest_commands(s)))
     } else if s.browsing() {
-        Some(("Files", super::browse::commands(s)))
+        Some((if s.in_agenda() { "Agenda" } else { "Files" }, super::browse::commands(s)))
     } else {
         None
     };
@@ -794,7 +812,7 @@ pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
     ]));
     out.push(("Messages", vec![
         line("New message", one(&kb("compose"))),
-        line(w::REPLY_ALL, or(&one(&kb("reply_all")), &one(REPLY_ALL_HERE))),
+        line(w::REPLY_ALL, both(&reply_all(true))),
         line(w::REPLY, one(&kb("reply"))),
         line(w::FORWARD, one(&kb("forward"))),
         line(w::OPEN_ATTACHMENTS, one(&kb("open_files"))),
@@ -823,7 +841,11 @@ pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
         line(w::STAR, one(&kb("star"))),
         line("Pin or unpin", one(&kb("pin"))),
         line("Watch or stop watching", one(&kb("watch"))),
-        line("Mark as read or unread", one(&kb("read"))),
+        if let Some([unread, read]) = crate::keybindings::gmail_read_keys() {
+            line("Mark read or unread", or(&label(&read), &label(&unread)))
+        } else {
+            line("Mark as read or unread", one(&kb("read")))
+        },
         line(w::DELETE, both(&kb("delete"))),
         line(w::SPAM, one(&kb("spam"))),
         line(w::MUTE, one(&kb("mute"))),
@@ -838,6 +860,8 @@ pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
         line("Sent", go('t')),
         line("All mail or Done", or(&go('e'), "G A")),
         line(w::REMINDERS, go('h')),
+        line("Agenda", go('c')),
+        line("Files", go('f')),
         line(w::SNIPPETS, go(';')),
         line("Spam", go('!')),
         line("Trash", go('#')),
@@ -861,14 +885,15 @@ pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
         line("Insert snippet", or(";", &label(&Hotkey::primary(Key::Char(';'))))),
     ]));
     out.push(("Navigation", vec![
-        line("Next or previous conversation", pair(NEXT, PREVIOUS)),
-        line(w::OPEN, both(OPEN)),
-        line("Back", one(BACK)),
+        line("Next or previous conversation", pair(&kb("next"), &kb("previous"))),
+        line(w::OPEN, both(&kb("open"))),
+        line("Back", both(&kb("back"))),
         line("Next or previous tab", pair(NEXT_TAB, PREVIOUS_TAB)),
         line("First or last conversation", pair(FIRST, LAST)),
         line("Split or Zen view", both(VIEW_LAYOUT)),
-        line("Settings", one(SETTINGS)),
-        line(w::CHECK_MAIL, one(CHECK_MAIL)),
+        line("Show or hide sidebar", one(&kb("sidebar"))),
+        line("Settings", one(&kb("settings"))),
+        line(w::CHECK_MAIL, one(&kb("check_mail"))),
         line("Bigger or smaller text", (if mac() { "⌘+ or ⌘−" } else { "Ctrl+Plus or Ctrl+Minus" }).to_owned()),
         line("Actual size", label(&Hotkey::primary(Key::Char('0')))),
     ]));
@@ -976,14 +1001,24 @@ fn remind_when(clock: &inbox_core::LocalClock, at: i64) -> String {
 /// The verb "Remind me if no reply…" puts before the field.
 pub const FOLLOW_VERB: &str = "Remind me if no reply ";
 
+/// A typed follow-up starts like a plain reminder. Recognize it as soon as
+/// "if" is complete, without needing a trailing space to choose the right verb.
+pub fn followup_time(query: &str) -> Option<&str> {
+    let q = query.trim();
+    let verb = FOLLOW_VERB.trim_end();
+    let n = q.len().min(verb.len());
+    if n < "Remind me if".len() || !q.get(..n)?.eq_ignore_ascii_case(verb.get(..n)?) {
+        return None;
+    }
+    let rest = &q[n..];
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
 /// "Remind me if no reply …": in two days, three or a week (each at 8:00 AM), or a time typed as
 /// Remind me reads it. Set while writing, it's counted from when the message goes.
 pub(super) fn followup_matches(s: &Mail, query: &str) -> Option<Vec<Command>> {
-    let rest = query.strip_prefix(FOLLOW_VERB)?.trim().to_lowercase();
-    // The presets follow the command (commands::build): on a conversation, only where the person
-    // wrote last; while writing, the message will be the newest.
-    let writing = s.composing_new() || matches!(s.reply(), Reply::Open { .. });
-    if !writing && !matches!(s.cursor(), Some(Item::Thread(key)) if s.can_follow_up(&key)) {
+    let rest = followup_time(query)?.to_lowercase();
+    if s.followup_unavailable().is_some() {
         return Some(Vec::new());
     }
     let clock = s.clock();
@@ -1193,6 +1228,8 @@ fn alias(event: &Event) -> &'static str {
     match event {
         Event::Archive => "archive done",
         Event::Unarchive => "not done unarchive archive move back inbox",
+        Event::Task(super::tasks::Act::Edit) => "todo to-do agenda due reschedule",
+        Event::Task(super::tasks::Act::Complete(..)) => "finish task check off",
         Event::CommandsWith(v) if v == REMIND_VERB => "snooze later defer",
         Event::CommandsWith(v) if v == LATER_VERB => "schedule",
         Event::CommandsWith(v) if v == FOLLOW_VERB => "follow up nudge",
@@ -1206,7 +1243,7 @@ fn alias(event: &Event) -> &'static str {
         Event::Delete => "trash bin remove",
         Event::Spam(_) => "junk",
         Event::ToggleStar => "flag favourite favorite",
-        Event::ToggleRead => "seen",
+        Event::ToggleRead | Event::MarkRead(_) => "seen",
         Event::Compose(Mode::New) => "compose write new email draft",
         Event::Compose(Mode::Reply) => "respond answer",
         Event::Compose(Mode::ReplyAll) => "respond answer everyone",
@@ -1236,7 +1273,9 @@ fn alias(event: &Event) -> &'static str {
         Event::FindOpen => "find look for",
         Event::Filter(_) => "show only",
         Event::SetBundles(_) => "group newsletters bundle",
+        Event::ToggleFeedGroups => "feed group sender newsletter bundle collapse expand",
         Event::ToggleViewLayout | Event::SetViewLayout(_) => "layout reading pane side by side columns three pane outlook list beside full width",
+        Event::ToggleLeftSidebar | Event::SetLeftSidebar(_) => "sidebar left navigation panel mailboxes labels folders gmail outlook rail",
         Event::SetDensity(_) => "spacing compact comfortable rows",
         Event::SetAppearance(_) => "mode theme night",
         Event::SetTheme(_) => "theme colours colors palette scheme look",
@@ -1250,9 +1289,10 @@ fn alias(event: &Event) -> &'static str {
         Event::OpenSettingsAt("mac-heading") => "preferences notifications notify new mail sound badge dock open at login startup email links default mail app keep running background",
         Event::OpenSettingsAt("appearance-heading") => "preferences theme dark light mode accent colour color density text size font",
         Event::OpenSettingsAt("inbox-heading") => "preferences bundles sign-in codes",
+        Event::OpenSettingsAt("keyboard-heading") => "preferences customize shortcuts hotkeys keybindings preset gmail superhuman",
         Event::OpenSettingsAt("images") => "preferences pictures remote images load trackers privacy",
         Event::OpenSettingsAt("advanced") => "preferences opencode agents mcp servers google client devices remote access browser",
-        Event::OpenSettingsAt(h) if *h == super::rules::SECTION => "preferences filters automation autopilot",
+        Event::OpenSettingsAt(h) if *h == super::rules::SECTION => "preferences filters automation autopilot thunderbird import",
         Event::CheckMail => "refresh sync fetch reload get new mail",
         Event::MarkAllRead(_) | Event::MarkSplitRead => "clear unread",
         Event::LabelNew(_) => "create tag folder",
@@ -1264,7 +1304,7 @@ fn alias(event: &Event) -> &'static str {
         Event::Clean(super::clean::Act::Open) => "cleanup tidy senders newsletters unsubscribe",
         Event::Screen(super::screen::Act::Turn(_)) => "screener new senders first-time unknown",
         Event::Screen(super::screen::Act::Open) => "screener new senders",
-        Event::Suggest(super::suggest::Act::Open) => "suggestions recommendations adaptive triage demote promote",
+        Event::Suggest(super::suggest::Act::Open) => "suggestions recommendations adaptive triage demote promote unsubscribe newsletters",
         Event::SetNavigator(_) => "sidebar column right person contact",
         Event::ToggleSwitcher => "folders switch mailbox sidebar menu drawer labels",
         Event::Write(_) => "ai write reply compose opencode help",
@@ -1274,9 +1314,12 @@ fn alias(event: &Event) -> &'static str {
         Event::Split(_) => "tab split saved search filter tab",
         Event::Glance(crate::mail::smart::Act::CopyCode(..)) => "otp 2fa verification sign-in login passcode",
         Event::Glance(crate::mail::smart::Act::SignIn(..)) => "magic link sign-in login log in verify",
+        Event::Link(super::links::Act::CopyConversation | super::links::Act::Copy(_, "Message link")) => "url crypt citation source permalink deep link",
         Event::Link(_) => "url address web",
         Event::CommandsWith(v) if v == super::links::PICK_VERB => "url address web",
         Event::Contributed(id) => crate::contributed::words(id),
+        Event::Files(super::browse::Act::ExportAgenda(_)) => "export calendar icalendar ics save",
+        Event::Files(super::browse::Act::Agenda) => "calendar schedule invitations meetings snoozed reminders follow ups tasks todo",
         Event::Files(_) => "attachments documents pictures photos",
         Event::ForwardAttachment => "eml original",
         _ => "",
@@ -1294,7 +1337,7 @@ const CLEAN_CLOSE: &[Hotkey] = &[Hotkey::plain(Key::Escape)];
 const SCREEN_YES: &[Hotkey] = &[ch('y')];
 const SCREEN_NO: &[Hotkey] = &[ch('n')];
 
-/// The screener's commands, for the sender under its cursor (mail/screen.rs keys them too).
+/// Keys for the suggestion under the cursor (mail/suggest.rs).
 fn suggest_commands(s: &Mail) -> Vec<Command> {
     use super::suggest::Act;
     use Group::*;
@@ -1304,23 +1347,26 @@ fn suggest_commands(s: &Mail) -> Vec<Command> {
             Conversation,
             format!("{} ({})", super::suggest::kind_action_label(r.kind), r.name),
             Event::Suggest(Act::Primary),
-            &[],
+            CLEAN_SHOW,
         ));
         out.push(cmd(
             Conversation,
             format!("Dismiss suggestion for {}", r.name),
             Event::Suggest(Act::Dismiss),
-            &[],
+            &[ch('d')],
         ));
         out.push(cmd(
             Conversation,
             format!("Show mail from {}", r.name),
             Event::Suggest(Act::Show),
-            &[],
+            &[ch('v')],
         ));
     }
+    if matches!(s.notice_undo(), super::UndoRef::Send(_)) {
+        out.push(cmd(Conversation, "Undo", Event::Undo, kb("undo")));
+    }
     out.push(cmd(GoTo, "Back to the inbox", Event::Suggest(Act::Close), CLEAN_CLOSE));
-    out.push(cmd(Settings, w::KEYBOARD_SHORTCUTS, Event::ToggleShortcuts, SHORTCUTS));
+    out.push(cmd(Settings, w::KEYBOARD_SHORTCUTS, Event::ToggleShortcuts, kb("shortcuts")));
     out
 }
 
@@ -1335,7 +1381,7 @@ fn screen_commands(s: &Mail) -> Vec<Command> {
     }
     out.push(cmd(GoTo, "Back to the inbox", Event::Screen(Act::Close), CLEAN_CLOSE));
     out.push(cmd(Settings, "Stop screening new senders", Event::Screen(Act::Turn(false)), NO_KEYS));
-    out.push(cmd(Settings, w::KEYBOARD_SHORTCUTS, Event::ToggleShortcuts, SHORTCUTS));
+    out.push(cmd(Settings, w::KEYBOARD_SHORTCUTS, Event::ToggleShortcuts, kb("shortcuts")));
     out
 }
 
@@ -1353,7 +1399,7 @@ fn clean_commands(s: &Mail) -> Vec<Command> {
         out.push(cmd(Conversation, format!("Show mail from {}", g.name), Event::Clean(Act::Show), CLEAN_SHOW));
     }
     out.push(cmd(GoTo, "Close Cleanup", Event::Clean(Act::Close), CLEAN_CLOSE));
-    out.push(cmd(Settings, w::KEYBOARD_SHORTCUTS, Event::ToggleShortcuts, SHORTCUTS));
+    out.push(cmd(Settings, w::KEYBOARD_SHORTCUTS, Event::ToggleShortcuts, kb("shortcuts")));
     out
 }
 
@@ -1409,7 +1455,7 @@ impl Mail {
                 };
             }
             // The first run's page has the Settings button: its key too.
-            Overlay::AddAccount { .. } if self.directory().none() && SETTINGS.contains(&key) => return Some(Event::OpenSettings),
+            Overlay::AddAccount { .. } if self.directory().none() && crate::keybindings::matches("settings", key) => return Some(Event::OpenSettings),
             Overlay::Settings | Overlay::AddAccount { .. } => return (key.key == Key::Escape).then_some(Event::CloseOverlay),
             // The rule sheet: Escape shrinks Delete's confirm back, else closes (to Settings when
             // it came from there); ⌘↩ presses its primary button.
@@ -1446,14 +1492,17 @@ impl Mail {
             Overlay::Shortcuts => {
                 return match key.key {
                     Key::Escape => Some(Event::CloseOverlay),
-                    _ if SHORTCUTS.contains(&key) => Some(Event::ToggleShortcuts),
+                    _ if crate::keybindings::matches("shortcuts", key) => Some(Event::ToggleShortcuts),
                     _ => None,
                 };
             }
         }
-        // Cleanup, the screener, or suggestions on screen: their keys alone.
+        // A visible send hold keeps its Undo shortcut in sender reviews.
         if self.sender_overlay() {
-            if SHORTCUTS.contains(&key) {
+            if matches!(self.notice_undo(), super::UndoRef::Send(_)) && kb("undo").contains(&key) {
+                return Some(Event::Undo);
+            }
+            if crate::keybindings::matches("shortcuts", key) {
                 return Some(Event::ToggleShortcuts);
             }
             return if self.cleaning() {
@@ -1482,9 +1531,9 @@ impl Mail {
         };
         found.or_else(|| {
             // A key that does nothing in Trash or Spam says where the conversation is.
-            let letters = [ARCHIVE, REMIND, DELETE];
+            let letters = ["archive", "remind", "delete"];
             let here = matches!(self.cursor(), Some(Item::Thread(k)) if self.in_trash(&k) || self.in_spam(&k));
-            (here && !self.composing_new() && *self.reply() == Reply::Closed && letters.iter().any(|l| l.contains(&key))).then_some(Event::HeldHere)
+            (here && !self.composing_new() && *self.reply() == Reply::Closed && letters.iter().any(|id| crate::keybindings::matches(id, key))).then_some(Event::HeldHere)
         }).or_else(|| {
             // Escape with nothing else to close or go back from: the notice goes.
             (key == Hotkey::plain(Key::Escape) && matches!(self.notice(), super::Notice::Shown { .. }) && !self.notice_covered()).then_some(Event::DismissNotice)

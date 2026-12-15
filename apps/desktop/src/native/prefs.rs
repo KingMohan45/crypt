@@ -24,7 +24,7 @@ impl Notify {
         match self {
             Notify::All => "All mail",
             Notify::People => "People",
-            Notify::Watched => "Watched only",
+            Notify::Watched => "Watched",
             Notify::Off => "Off",
         }
     }

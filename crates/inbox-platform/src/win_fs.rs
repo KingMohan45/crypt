@@ -300,6 +300,110 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
+/// Local files explicitly selected for compose suggestions. Metadata probes never
+/// request file data; only an accepted document is opened with read access.
+pub mod local_files {
+    use super::{Component, HANDLE, PCWSTR, Path, PathBuf, Prefix, wide};
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+        GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    };
+
+    pub struct Info {
+        pub identity: (u64, u64),
+        pub modified: i64,
+        pub changed: i64,
+        pub size: u64,
+    }
+
+    const NO_RECALL: u32 = FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_OPEN_NO_RECALL.0;
+
+    pub fn info(file: &File, directory: bool) -> Option<Info> {
+        let handle = HANDLE(file.as_raw_handle());
+        let mut raw = BY_HANDLE_FILE_INFORMATION::default();
+        let mut times = FILE_BASIC_INFO::default();
+        // SAFETY: file owns the handle for both calls. Each output points to a live,
+        // correctly sized Win32 struct matching the requested information class.
+        unsafe {
+            GetFileInformationByHandle(handle, &mut raw).ok()?;
+            GetFileInformationByHandleEx(handle, FileBasicInfo, (&raw mut times).cast(), size_of::<FILE_BASIC_INFO>() as u32).ok()?;
+        }
+        let attr = raw.dwFileAttributes;
+        if attr & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_OFFLINE.0 |
+            FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0) != 0
+            || (attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != directory
+            || (!directory && (raw.nNumberOfLinks != 1 || attr & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0))
+        {
+            return None;
+        }
+        let pair = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
+        Some(Info {
+            identity: (u64::from(raw.dwVolumeSerialNumber), pair(raw.nFileIndexHigh, raw.nFileIndexLow)),
+            modified: times.LastWriteTime,
+            changed: times.ChangeTime,
+            size: pair(raw.nFileSizeHigh, raw.nFileSizeLow),
+        })
+    }
+
+    /// Hold every directory without delete sharing, so no ancestor can be renamed
+    /// or swapped while enumerating the chosen folder or opening its document.
+    pub struct Directory {
+        pub path: PathBuf,
+        holds: Vec<File>,
+    }
+
+    impl Directory {
+        pub fn open(path: &Path) -> Option<Self> {
+            let mut parts = path.components();
+            let Component::Prefix(drive) = parts.next()? else { return None };
+            if !matches!(drive.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) || parts.next()? != Component::RootDir {
+                return None;
+            }
+            let mut path = PathBuf::from(drive.as_os_str());
+            path.push(r"\");
+            let root = wide(&path);
+            // SAFETY: root is a live, NUL-terminated drive root. Only removable,
+            // fixed and RAM disks are local; skip mapped network drives.
+            if !matches!(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }, 2 | 3 | 6) {
+                return None;
+            }
+            let mut holds = Vec::new();
+            for part in parts {
+                let Component::Normal(name) = part else { return None };
+                path.push(name);
+                let dir = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0)
+                    .custom_flags(NO_RECALL | FILE_FLAG_BACKUP_SEMANTICS.0)
+                    .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0).open(&path).ok()?;
+                info(&dir, true)?;
+                holds.push(dir);
+            }
+            Some(Self { path, holds })
+        }
+
+        pub fn stamp(&self) -> Option<((u64, u64), i64)> {
+            let m = info(self.holds.last()?, true)?;
+            Some((m.identity, m.modified))
+        }
+
+        pub fn document(&self, name: &str, read: bool) -> Option<File> {
+            if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
+                || name.contains(':') || name.ends_with(['.', ' '])
+            {
+                return None;
+            }
+            let mut open = OpenOptions::new();
+            open.custom_flags(NO_RECALL).share_mode(FILE_SHARE_READ.0);
+            if read { open.read(true); } else { open.access_mode(FILE_READ_ATTRIBUTES.0); }
+            open.open(self.path.join(name)).ok()
+        }
+    }
+}
+
 /// The Win32 code behind a `windows` error: `windows` wraps it with `HRESULT_FROM_WIN32`, which
 /// keeps the code in the low 16 bits.
 fn win32_code(err: windows::core::Error) -> u32 {

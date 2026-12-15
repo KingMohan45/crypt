@@ -75,11 +75,15 @@ impl Worker {
                 Ok::<_, Fault>((list, thread_ids(&raw)))
             }
             .await;
-            Done::Invitations { id, key, answer, result }
+            Done::Invitations { id, key, message, answer, result }
         });
         Ok(())
     }
-    pub(super) fn finish_invitations(&mut self, id: u64, key: Key, answer: Option<(String, invite::Partstat)>, result: Result<Read>) {
+    pub(super) fn finish_invitations(&mut self, id: u64, key: Key, message: String, answer: Option<(String, invite::Partstat)>, result: Result<Read>) {
+        if let Ok((list, _)) = &result {
+            // A failed cache write must not break viewing or answering the invitation.
+            crate::log::ok_or_note("agenda: recording invitation", self.store.remember_events(&key.account, &message, "", list));
+        }
         let r = result.and_then(|(list, ids)| match answer {
             None => list.into_iter().map(|i| { let kept = self.store.invite_answer(&key.account, &i.uid, &instance(&i))?; Ok(facts(i, kept)) }).collect::<Result<Vec<_>>>().map(Answer::Invitations),
             Some((uid, part)) => self.answer_invitation(&key, &list, ids, &uid, part),
@@ -135,7 +139,7 @@ impl Worker {
         let mut att = super::outfiles::row("reply.ics", "text/calendar; method=REPLY; charset=UTF-8".into(), t.blob, t.size, inbox_mail::AttachState::Ready, None);
         att.sha256 = t.sha256;
         let d = self.store.add_attachment(&d.id, att)?;
-        let o = self.freeze_submission(&d, None)?;
+        let o = self.freeze_submission(&d, None, None)?;
         self.store.set_invite_answer(&key.account, uid, &rid, &inbox_store::identity::InviteAnswer {
             answer: kept.into(),
             at_ms: submission::now(),

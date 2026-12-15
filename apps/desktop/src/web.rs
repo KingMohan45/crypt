@@ -301,13 +301,28 @@ pub fn drop_tab() {
     }
 }
 
-/// An HTML page of the app's own making, by an address this page alone can use.
-fn page_url(html: &str) -> Option<String> {
-    let parts = js_sys::Array::of1(&JsValue::from_str(html));
+/// Local content, by an address this page alone can use.
+fn blob_url(text: &str, mime: &str) -> Option<String> {
+    let parts = js_sys::Array::of1(&JsValue::from_str(text));
     let options = web_sys::BlobPropertyBag::new();
-    options.set_type("text/html;charset=utf-8");
+    options.set_type(mime);
     let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &options).ok()?;
     web_sys::Url::create_object_url_with_blob(&blob).ok()
+}
+
+fn page_url(html: &str) -> Option<String> {
+    blob_url(html, "text/html;charset=utf-8")
+}
+
+/// A calendar download stays on this client, even when the mail service is remote.
+pub fn download_calendar(text: &str, name: &str) -> bool {
+    let Some(url) = blob_url(text, "text/calendar;charset=utf-8") else { return false };
+    download(&url, name);
+    let release = Closure::once_into_js(move || {
+        web_sys::Url::revoke_object_url(&url).ok();
+    });
+    let _timer = window().set_timeout_with_callback_and_timeout_and_arguments_0(release.unchecked_ref(), 60_000);
+    true
 }
 
 /// A message as a page, in a new tab.

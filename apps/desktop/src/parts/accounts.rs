@@ -1058,15 +1058,16 @@ fn role_row<S: Host>(k: &Kit, key: String, role: &'static str, folders: &[(Strin
         .cursor(rune::Cursor::Pointer)
         .child(text(shown).font(ty::CONTROL).color(if current.is_some() { i.text } else { i.muted }).truncate().shrink().min_w(0.0).a11y_hidden())
         .child(rune::icon(&crate::icons::CHEVRON_DOWN, 12.0).color(i.muted).a11y_hidden())
-        .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
-            use rune::{PopupItem, PopupMenu};
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            use crate::popup::Menu as PopupMenu;
+            use rune::PopupItem;
             let mut menu = PopupMenu::new();
             for (id, name) in &items {
                 menu = menu.item(PopupItem::new(id.as_str(), name.as_str()));
             }
             menu = menu.separator().item(PopupItem::new("-", "None"));
             let pick = pick.clone();
-            tx.popup_menu(menu, anchor.as_str(), move |s: &mut S, picked, tx| {
+            s.popup_menu(tx, menu, anchor.as_str(), move |s: &mut S, picked, tx| {
                 if let Some(p) = picked {
                     let mailbox = (p != "-").then(|| p.to_string());
                     s.account((pick)(mailbox), tx);

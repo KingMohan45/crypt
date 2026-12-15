@@ -31,6 +31,7 @@ use crate::{keys, theme};
 mod control;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_control;
+mod agenda;
 mod followup;
 mod quiet;
 // When each conversation waiting in Reminders comes back (app/reminders.rs).
@@ -51,6 +52,7 @@ const DRAIN: Duration = Duration::from_millis(2);
 
 pub struct App {
     pub mail: Mail,
+    pub(crate) popup: Option<crate::popup::Open>,
     engine: Option<Mailer>,
     /// The engine's word on messages on their way (subscribed before they're listed).
     outgoing_sub: Option<crate::mailer::OutgoingSubscription>,
@@ -124,6 +126,8 @@ pub struct App {
     /// window last laid out had Split's room.
     pub split_drag: std::cell::Cell<Option<f32>>,
     pub split_fits: std::cell::Cell<Option<bool>>,
+    /// Whether the window last laid out had room for the docked left sidebar.
+    pub sidebar_fits: std::cell::Cell<Option<bool>>,
     /// The reader's height as the last frame laid it out (the window less the band).
     pub window_height: std::cell::Cell<f32>,
     /// A key to give the keys to at the next poll (asked for where there was no Tx).
@@ -189,8 +193,8 @@ pub struct App {
     google_saved: Option<std::path::PathBuf>,
     profile: Profile,
     pub(crate) headless: bool,
-    /// The conversation Quick Look was opened over, while it may be up (headless: as if it were).
-    quick_look_over: Option<inbox_api::Key>,
+    /// Which reader or Files visit owns the current preview.
+    quick_look_over: Option<LookOver>,
     /// Inbox's own Quick Look, where the system has no panel (preview.rs).
     pub(crate) preview: Option<crate::preview::Preview>,
     /// The preview's picture and whether it had finished decoding at the last poll: the frame
@@ -238,6 +242,7 @@ pub struct App {
     /// Microsoft accounts other profiles remember (kept as they are when this one saves), and
     /// whether this profile's changed since the last save.
     ms_other: Vec<(String, String, String)>,
+    spaces_other: Vec<(String, inbox_api::InboxSpace)>,
     ms_dirty: bool,
     /// An account was just added and the directory doesn't list it yet: the first run's sheet
     /// isn't opened again meanwhile ("no accounts" for a moment).
@@ -279,9 +284,28 @@ struct Metrics {
 const TOWARD_LIMIT: Duration = Duration::from_secs(10);
 #[cfg(not(target_arch = "wasm32"))]
 const TOWARD_AGAIN: Duration = Duration::from_secs(30);
-/// The largest file one request carries to another Mac.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_CARRIED: u64 = 22 * 1024 * 1024;
+
+/// Files can open a panel without any conversation in the reader.
+enum LookOver {
+    Files(u64),
+    Reader(inbox_api::Key),
+}
+
+impl LookOver {
+    fn current(mail: &Mail) -> Option<Self> {
+        if mail.browsing() {
+            return Some(Self::Files(mail.browse_place()?.round));
+        }
+        mail.reader().key.clone().map(Self::Reader)
+    }
+
+    fn still_here(&self, mail: &Mail) -> bool {
+        match self {
+            Self::Files(round) => mail.browsing() && mail.browse_place().is_some_and(|place| place.round == *round),
+            Self::Reader(key) => !mail.browsing() && mail.reader().key.as_ref() == Some(key),
+        }
+    }
+}
 
 /// A request that went with the server that alone could answer it.
 enum Parted {
@@ -301,6 +325,8 @@ struct Toward {
 /// A file between this Mac and the one the mail is read through.
 #[cfg(not(target_arch = "wasm32"))]
 enum Carried {
+    Calendar(bool),
+    Filters(u64, crate::mail::rules::thunderbird::Loaded),
     Here(Box<(Req, Result<Answer, Fault>)>),
     There(Box<(Option<Command>, Pending)>),
 }
@@ -380,6 +406,7 @@ impl App {
             onboard: crate::onboard::Onboard::default(),
             signing_in: None,
             ms_other: Vec::new(),
+            spaces_other: Vec::new(),
             ms_dirty: false,
             just_added: false,
             focus_list_tries: 0,
@@ -387,6 +414,7 @@ impl App {
             checked: None,
             transfers,
             mail: Mail::new(settings, local_clock(), &synced),
+            popup: None,
             engine,
             pending: HashMap::new(),
             servers,
@@ -424,6 +452,7 @@ impl App {
             window_width: std::cell::Cell::new(0.0),
             split_drag: std::cell::Cell::new(None),
             split_fits: std::cell::Cell::new(None),
+            sidebar_fits: std::cell::Cell::new(None),
             window_height: std::cell::Cell::new(0.0),
             focus_next: None,
             asked: None,
@@ -484,11 +513,15 @@ impl App {
         app.sync_drafts();
         if let Some(frame) = frame {
             app.mail.set_nav_hidden(frame.nav_hidden);
+            app.mail.set_left_sidebar(frame.left_sidebar);
+            app.mail.restore_feed_groups(frame.group_feed);
             app.mail.set_bundles(frame.bundles);
             app.mail.set_recent(frame.recent.clone());
             app.mail.set_labels(frame.labels.clone());
             // Only this profile's: an id from another profile's database means something else there.
             let here = app.profile.path.display().to_string();
+            app.mail.restore_spaces(frame.spaces.iter().filter(|(p, _)| *p == here).map(|(_, g)| g.clone()).collect());
+            app.spaces_other = frame.spaces.iter().filter(|(p, _)| *p != here).cloned().collect();
             let ops: Vec<i64> = frame.ops_following.iter().filter(|(p, _)| *p == here).map(|(_, op)| *op).collect();
             app.mail.follow_ops(&ops);
             app.welcomed = frame.welcomed;
@@ -600,7 +633,8 @@ impl App {
 
     /// Keeps the frame as the person left it (store::Frame).
     pub fn save_panes(&self) {
-        self.store.save_frame(crate::store::Frame { nav_hidden: self.mail.nav_hidden(), bundles: self.mail.bundles(), recent: self.mail.recent().to_vec(), welcomed: self.welcomed, labels: self.mail.labels().clone(), ops_following: self.mail.ops_waiting().into_iter().map(|op| (self.profile.path.display().to_string(), op)).collect(), signing_in: self.waiting_address().map(|a| (self.profile.path.display().to_string(), a)).into_iter().collect(), microsoft: self.ms_other.iter().cloned().chain(self.accounts.ms_accounts.iter().map(|(n, id)| (self.profile.path.display().to_string(), n.clone(), id.clone()))).collect(), agent_unsubscribe: self.mail.agent_unsub_ok(), coached: self.coached });
+        let spaces = self.spaces_other.iter().cloned().chain(self.mail.spaces().iter().map(|g| (self.profile.path.display().to_string(), g.clone()))).collect();
+        self.store.save_frame(crate::store::Frame { spaces, nav_hidden: self.mail.nav_hidden(), left_sidebar: self.mail.left_sidebar(), bundles: self.mail.bundles(), group_feed: self.mail.group_feed(), recent: self.mail.recent().to_vec(), welcomed: self.welcomed, labels: self.mail.labels().clone(), ops_following: self.mail.ops_waiting().into_iter().map(|op| (self.profile.path.display().to_string(), op)).collect(), signing_in: self.waiting_address().map(|a| (self.profile.path.display().to_string(), a)).into_iter().collect(), microsoft: self.ms_other.iter().cloned().chain(self.accounts.ms_accounts.iter().map(|(n, id)| (self.profile.path.display().to_string(), n.clone(), id.clone()))).collect(), agent_unsubscribe: self.mail.agent_unsub_ok(), coached: self.coached });
     }
 
     /// A notice that came where none was up isn't drawn until the next frame (`notice_entering`).
@@ -654,7 +688,7 @@ impl App {
             && self.send_notice.is_none_or(|(n, ..)| n != id)
         {
             let held = self.composer.outbox.outgoing.iter().any(|o| o.id == out && matches!(o.state, SendState::Held { .. }) && o.progress.is_none());
-            self.send_notice = (held && !self.composer.outbox.is_answer(out)).then_some((id, out, due));
+            self.send_notice = (held && !self.composer.outbox.generated(out)).then_some((id, out, due));
         }
         let Some((_, out, ends)) = self.send_notice.filter(|(n, ..)| *n == id) else { return };
         let state = self.composer.outbox.outgoing.iter().find(|o| o.id == out).filter(|o| o.progress.is_none()).map(|o| o.state.clone());
@@ -780,7 +814,7 @@ impl App {
         // Scrolling and focus need a frame's Tx: without one (an answer taken while headless
         // runs settle) they wait for the next frame instead of being lost.
         let effects = if tx.is_none() {
-            let (later, now): (Vec<Effect>, Vec<Effect>) = effects.into_iter().partition(|e| matches!(e, Effect::RevealMessage(_) | Effect::KeepMessage(_) | Effect::FocusMessage(_) | Effect::FocusKey(_) | Effect::RevealKey(..) | Effect::ScrollReader(_) | Effect::ConfirmUnsubscribe(..) | Effect::RevealMatch(..)));
+            let (later, now): (Vec<Effect>, Vec<Effect>) = effects.into_iter().partition(|e| matches!(e, Effect::RevealMessage(_) | Effect::KeepMessage(_) | Effect::FocusMessage(_) | Effect::FocusKey(_) | Effect::RevealKey(..) | Effect::ScrollReader(_) | Effect::ConfirmUnsubscribe(..) | Effect::ExportAgenda(_) | Effect::RevealMatch(..)));
             self.deferred.extend(later);
             now
         } else {
@@ -790,6 +824,18 @@ impl App {
         };
         for effect in effects {
             match effect {
+                #[cfg(not(target_arch = "wasm32"))]
+                Effect::ReadFilters(token, path) => {
+                    let (done, wake) = (self.carried.0.clone(), self.wake_up());
+                    let started = std::thread::Builder::new().name("inbox-filters".into()).spawn(move || {
+                        let result = crate::mail::rules::thunderbird::read(&path);
+                        let _gone = done.send(Carried::Filters(token, result));
+                        wake();
+                    });
+                    if started.is_err() && let Some(import) = &mut self.mail.rules_mut().import {
+                        import.loaded = Some(Err("Couldn’t read filters. Try again."));
+                    }
+                }
                 Effect::Save => {
                     self.store.save(self.mail.settings());
                     // Senders whose pictures show without asking: the engine's list once it has
@@ -881,6 +927,7 @@ impl App {
                     let Some(at) = pressed else { continue };
                     let named: Vec<std::path::PathBuf> = copies.iter().map(|(p, _)| p.clone()).collect();
                     let own = || crate::preview::Preview::new(copies.clone(), at);
+                    self.quick_look_over = LookOver::current(&self.mail);
                     // The last look, at the copies by their real names: a copy the panel would
                     // draw with a web view, or a kind it has no safe viewer for, shows in Inbox's
                     // own preview instead; Space never opens a file in its app.
@@ -891,12 +938,10 @@ impl App {
                             // One panel at a time: Inbox's own replaces the system's.
                             inbox_mac::quick_look_close();
                         }
-                        self.quick_look_over = self.mail.reader().key.clone();
                         self.preview = Some(own());
                         continue;
                     }
                     let rect = thread::file_rect(&part);
-                    self.quick_look_over = self.mail.reader().key.clone();
                     if self.headless {
                         eprintln!("inbox: quick look {} ({} of {}) at {:?}", named[at].display(), at + 1, named.len(), rect);
                         self.preview = Some(own());
@@ -910,7 +955,7 @@ impl App {
                 }
                 // N or P with the panel up: it follows to the message's first file here.
                 Effect::QuickLookFollow { files, at, part } => {
-                    if self.quick_look_up() {
+                    if self.quick_look_up() && self.quick_look_over.as_ref().is_some_and(|over| over.still_here(&self.mail)) {
                         let named: Vec<std::path::PathBuf> = files.iter().filter_map(|(p, n, d)| crate::mail::files::named_copy(p, n, d.as_deref())).collect();
                         if named.len() == files.len() && named.iter().all(|p| crate::mail::files::quick_look_copy_ok(p)) {
                             let rect = thread::file_rect(&part);
@@ -936,14 +981,12 @@ impl App {
                         Err(e) => eprintln!("inbox: save dialog: {e}"),
                     });
                 }
-                // The engine can't yet unsubscribe (it doesn't expose List-Unsubscribe or send
-                // the one-click POST): a stub says what it would do.
                 // The same question from every way in, at the message's own link.
                 Effect::ConfirmUnsubscribe(id, way) => {
                     if let Some(tx) = tx.as_deref_mut() {
                         let menu = crate::mail::unsub::confirm_menu(&way, self.mail.agent_unsub_ok());
                         let anchor = format!("unsubscribe-{id}");
-                        tx.popup_menu(menu, anchor, move |s: &mut App, picked, tx| match picked {
+                        self.popup_menu(tx, menu, anchor, move |s: &mut App, picked, tx| match picked {
                             Some("yes") => s.send(Event::UnsubscribeNow(id.clone()), tx),
                             Some("page") => s.send(Event::UnsubscribePage(id.clone()), tx),
                             _ => {}
@@ -1044,8 +1087,9 @@ impl App {
                         // While searching, the row to show is a result's, not the mailbox's
                         // underneath.
                         if self.mail.browsing() {
-                            // The attachment browser's tiles: the row of them it's in.
-                            if let Some(row) = crate::parts::browse::reveal_key(&key) {
+                            if self.mail.in_agenda() {
+                                tx.scroll_into_view_in(crate::parts::browse::GRID_KEY, key);
+                            } else if let Some(row) = crate::parts::browse::reveal_key(&key) {
                                 tx.scroll_into_view(format!("{}/{row}", crate::parts::browse::ROWS_KEY));
                             }
                         } else if self.mail.searching() {
@@ -1079,6 +1123,16 @@ impl App {
                         && self.composer.draft.is_some()
                     {
                         crate::parts::compose::show_cc(self, crate::compose::Field::Cc, tx);
+                    }
+                }
+                Effect::ExportAgenda(how) => {
+                    if let Some(tx) = tx.as_deref_mut() {
+                        self.export_agenda(how, tx);
+                    }
+                }
+                Effect::AgendaTop => {
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.scroll_to_instant(crate::parts::browse::GRID_KEY, 0.0, 0.0);
                     }
                 }
                 Effect::FindTop => {
@@ -1170,6 +1224,7 @@ impl App {
         let mut changed = false;
         let mut more = false;
         let mut need_aux_drain = false;
+        let mut reader = self.mail.revisions().reader;
         loop {
             if started.elapsed() > DRAIN && (!self.headless || self.realtime) {
                 more = true;
@@ -1294,8 +1349,42 @@ impl App {
                         }
                         self.run(fx, tx.as_deref_mut());
                     }
+                    // A cursor move warms the reader even on the list alone. Its page and
+                    // opening position draw nothing there (place_page). Ignore only this
+                    // answer's reader bump, not another change in the same poll.
+                    Some(Pending::Mail(req)) if matches!(*req, Req::Reader { .. } | Req::Body { .. })
+                        && self.mail.list_shown() && !reader_shown(&self.mail) && !self.mail.sched_open()
+                        && self.mail.finder().is_none() && !self.mail.browsing() && *self.mail.overlay() == Overlay::None => {
+                        changed |= reader != self.mail.revisions().reader;
+                        let fx = self.mail.answer(*req, result, now);
+                        reader = self.mail.revisions().reader;
+                        changed |= fx.iter().any(|e| !matches!(e, Effect::ScrollReader(_) | Effect::RevealMessage(_)));
+                        self.run(fx, tx.as_deref_mut());
+                    }
                     Some(Pending::Mail(req)) => {
                         changed = true;
+                        let mut result = result;
+                        // The demo outbox lives beside the engine. Its rows and counts belong
+                        // to the same account scope as this answer, including after relaunch.
+                        match (&*req, &mut result) {
+                            (Req::Directory, Ok(Answer::Directory(page))) => {
+                                for draft in self.composer.outbox.profile_drafts().filter(|d| page.accounts.iter().any(|a| a.info.kind == "synthetic" && a.info.id == d.account)) {
+                                    for b in page.unified.iter_mut().chain(&mut page.boxes).filter(|b| b.role == "drafts" && (b.account.is_empty() || b.account == draft.account)) {
+                                        b.count.total += 1;
+                                    }
+                                }
+                            }
+                            (Req::DraftRows { account }, Ok(Answer::DraftRows(rows))) => {
+                                let before = rows.len();
+                                rows.extend(self.composer.outbox.profile_drafts()
+                                    .filter(|d| account.as_ref().is_none_or(|a| *a == d.account) && self.mail.directory().account(&d.account).is_some_and(|a| a.info.kind == "synthetic"))
+                                    .map(crate::compose::Draft::profile_row));
+                                if rows.len() > before {
+                                    rows.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.id.cmp(&a.id)));
+                                }
+                            }
+                            _ => {}
+                        }
                         let fx = self.mail.answer(*req, result, now);
                         self.run(fx, tx.as_deref_mut());
                     }
@@ -1304,6 +1393,18 @@ impl App {
                         // A draft the engine couldn't keep (a full disk): quitting asks first.
                         if let crate::compose::Ask::Save { .. } = &ask {
                             self.native.draft_unsaved = result.is_err();
+                            if result.is_ok() {
+                                self.mail.refresh_drafts();
+                            }
+                        }
+                        match &result {
+                            Ok(Answer::Submission(o)) if o.unsubscribe => self.mail.note_unsub_mail(o.id, &o.state),
+                            Ok(Answer::OutgoingList(list)) => {
+                                for o in list.iter().filter(|o| o.unsubscribe) {
+                                    self.mail.note_unsub_mail(o.id, &o.state);
+                                }
+                            }
+                            _ => {}
                         }
                         self.composer.outbox.answer(ask, result, crate::compose::now_ms());
                         self.composer.revision += 1;
@@ -1503,7 +1604,7 @@ impl App {
         if self.metrics.landed.is_none() && self.mail.ready() {
             self.metrics.landed = Some(self.metrics.launched.elapsed());
         }
-        (changed, more)
+        (changed || reader != self.mail.revisions().reader, more)
     }
 
     /// Where the mail is kept, for the screen that says it couldn't be opened.
@@ -2695,6 +2796,9 @@ impl App {
         if now == Overlay::Settings && *before != Overlay::Settings {
             self.fill_signatures();
             self.ask_opencode();
+            if !matches!(before, Overlay::Rule { .. }) {
+                self.mail.rules_mut().issue = None;
+            }
             self.mail.rules_mut().want_list(inbox_core::time::now_ms());
         }
         if form(&now) && !form(before) {
@@ -2908,7 +3012,15 @@ impl App {
                         }
                         d
                     }
-                    None => self.begin_draft(mode, thread.as_ref()),
+                    None => match self.begin_draft(mode, thread.as_ref()) {
+                        Ok(d) => d,
+                        Err(why) => {
+                            self.mail.compose_closed();
+                            let fx = self.mail.compose_notice(NoticeKind::Failed, why.to_owned(), None, UndoRef::None, crate::mail::NOTICE_SECS, now);
+                            self.run(fx, None);
+                            return;
+                        }
+                    },
                 };
                 self.composer.load(draft);
                 self.say_why_not_sent();
@@ -2958,6 +3070,7 @@ impl App {
                 }
             }
             ComposeAct::FollowUp(at) => self.followup_event(at),
+            ComposeAct::ReadReceipt(on) => self.composer.request_read_receipt(on),
             ComposeAct::SendNow(id) => {
                 if let Some(out) = self.composer.outbox.send_now(id, crate::compose::now_ms()) {
                     self.composer.revision += 1;
@@ -3213,16 +3326,24 @@ impl App {
 
     /// A new draft, filled in from the conversation: who it goes to, the subject, the original
     /// quoted below.
-    fn begin_draft(&mut self, mode: Mode, thread: Option<&inbox_api::Key>) -> crate::compose::Draft {
+    fn begin_draft(&mut self, mode: Mode, thread: Option<&inbox_api::Key>) -> Result<crate::compose::Draft, &'static str> {
         let dir = self.mail.directory();
         // A new message goes from the account whose mailbox is in view, when it can send (as in
         // Mail; round 13: from beta's inbox it went from alpha), else the first that can.
         let can = |id: &str| crate::compose::can_compose(dir, id) == crate::compose::Can::Yes;
-        let in_view = dir.account_of(&self.mail.route().scope).map(|a| a.info.id.clone()).filter(|id| can(id));
+        let scope = &self.mail.route().scope;
+        let in_view = if let Some(space) = self.mail.space_for(scope) {
+            dir.accounts.iter().find(|a| space.accounts.contains(&a.info.id) && can(&a.info.id)).map(|a| a.info.id.clone())
+        } else {
+            dir.account_of(scope).map(|a| a.info.id.clone()).filter(|id| can(id))
+        };
         let account = thread.map(|t| t.account.clone()).or(in_view).or_else(|| dir.accounts.iter().find(|a| can(&a.info.id)).map(|a| a.info.id.clone())).unwrap_or_default();
         let page = self.mail.reader().page.as_ref().filter(|p| Some(&p.key) == thread);
         // The message the person replied to from its header, else the newest.
         let answered = page.and_then(|p| self.mail.reply_parent().and_then(|id| p.messages.iter().find(|m| m.header.id == id)).or(p.messages.last()));
+        if matches!(mode, Mode::Reply | Mode::ReplyAll) && answered.is_some_and(|m| m.headers.reply_to_unavailable) {
+            return Err("Couldn't read the reply addresses. Start a new message instead.");
+        }
         let engine = dir.account(&account).is_some_and(|a| a.info.kind != "synthetic");
         let own = dir.account(&account).and_then(|a| a.info.address.clone()).unwrap_or_default();
         // Filled in at once from what's on screen, so writing starts now; an account of the
@@ -3242,45 +3363,33 @@ impl App {
             // account's (the engine decides the same from delivery addresses; this is the screen's
             // guess until it answers, and what an offline reply that goes as new keeps).
             if mode != Mode::New
-                && let Some(to_me) = h.to.iter().chain(&h.cc).filter_map(|x| x.address.as_deref()).find(|a| mine.iter().any(|m| m.eq_ignore_ascii_case(a)))
+                && let Some(to_me) = h.arrived_at.as_deref().into_iter()
+                    .chain(h.to.iter().chain(&h.cc).filter_map(|x| x.address.as_deref()))
+                    .find(|a| mine.iter().any(|m| m.eq_ignore_ascii_case(a)))
             {
                 f.from = to_me.to_owned();
             }
             let token = |n: &str, a: &str| if n.is_empty() || n == a { a.to_owned() } else { format!("{n} <{a}>") };
             let from = h.from.address.clone().unwrap_or_default();
-            // The person's own addresses never stay in a reply's To or Cc (`without_own`); a
-            // reply to their own message goes to its recipients.
-            // The sending account's addresses; the person's other accounts stay where they were.
-            let mut owned = crate::compose::own_addresses_of(dir, &account);
-            if !own.is_empty() {
-                owned.push(own.to_lowercase());
-            }
-            let original: Vec<String> = h.to.iter().filter_map(|x| x.address.as_ref().map(|a| token(&x.name, a))).collect();
             if matches!(mode, Mode::Reply | Mode::ReplyAll) {
-                if !last.from_me && !from.is_empty() {
-                    f.to = vec![token(&h.from.name, &from)];
-                }
-                if mode == Mode::ReplyAll {
-                    // To stays To and Cc stays Cc, as Gmail, Outlook and Apple Mail keep them.
-                    for x in &h.to {
-                        if let Some(a) = x.address.as_ref()
-                            && !f.to.iter().any(|t| crate::compose::address_of(t).eq_ignore_ascii_case(a))
-                        {
-                            f.to.push(token(&x.name, a));
-                        }
-                    }
-                    f.cc = h.cc.iter().filter_map(|x| x.address.as_ref().map(|a| token(&x.name, a))).collect();
-                }
-                crate::compose::without_own(&mut f.to, &mut f.cc, &owned, &original);
+                let owned = crate::compose::own_addresses_of(dir, &account);
+                let addresses = |people: &[inbox_api::mail::Person]| people.iter()
+                    .filter_map(|x| x.address.as_ref().map(|a| token(&x.name, a)))
+                    .collect::<Vec<_>>();
+                let original = addresses(&h.to);
+                (f.to, f.cc) = inbox_api::reply_recipients(
+                    &owned, h.arrived_at.as_slice(), &token(&h.from.name, &from),
+                    &last.headers.reply_to, &original, &addresses(&h.cc), mode == Mode::ReplyAll,
+                );
                 f.show_cc = !f.cc.is_empty();
+                // Only a reply to our own message can fall back to its To list.
+                self.composer.original = if last.from_me { original } else { Vec::new() };
             }
-            self.composer.original = original;
             // "Re: " or "Fwd: " once; the sender's own prefixes stay (`compose::prefixed`).
             f.subject = crate::compose::prefixed(mode, &p.title);
             f.given_subject = f.subject.clone();
-            // The message as the person reads it: its text, else its formatted body as text,
-            // else the start the list shows.
-            let text = h.text.clone().filter(|t| !t.trim().is_empty()).or_else(|| self.mail.html_body(&h.id).map(|b| inbox_core::html_to_text(&String::from_utf8_lossy(&b.html)))).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| h.preview.clone());
+            // Quote the body the reader actually has, never an incomplete list preview.
+            let text = h.text.clone().filter(|t| !t.trim().is_empty()).or_else(|| self.mail.html_body(&h.id).map(|b| inbox_core::html_to_text(&String::from_utf8_lossy(&b.html)))).filter(|t| !t.trim().is_empty()).unwrap_or_default();
             // With its year: the mail is read elsewhere and later.
             let when = self.mail.clock().mail_date(h.date);
             // The person who wrote it by name: the header's, else a name seen for that address,
@@ -3296,6 +3405,8 @@ impl App {
             }
             f.quote = if mode == Mode::Forward {
                 self.forward_block(&p.title, h)
+            } else if text.is_empty() {
+                String::new()
             } else {
                 // The person by name, and their address, as careful clients write it.
                 let who = if who.eq_ignore_ascii_case(&from) || from.is_empty() { who } else { format!("{who} <{from}>") };
@@ -3313,10 +3424,10 @@ impl App {
             let parent = answered.map(|m| m.header.id.clone());
             // What's filled in now is replaced by the engine's lists when it answers.
             self.composer.prefill = Some([f.to.clone(), f.cc.clone(), f.bcc.clone()]);
-            return self.composer.outbox.begin(&account, true, mode, thread, parent, f);
+            return Ok(self.composer.outbox.begin(&account, true, mode, thread, parent, f));
         }
         self.composer.prefill = None;
-        self.composer.outbox.begin(&account, false, mode, thread, None, f)
+        Ok(self.composer.outbox.begin(&account, false, mode, thread, None, f))
     }
 
     /// The forwarded-message block: From, Date, Subject and To over the message's text, unquoted.
@@ -3441,8 +3552,12 @@ impl App {
                 match sub.try_recv() {
                     Ok(ch) => {
                         changed |= self.composer.outbox.draft_changed(ch);
+                        self.mail.refresh_drafts();
                     }
-                    Err(crate::mailer::SubscriptionError::Lagged(_)) => self.composer.outbox.relist_drafts(),
+                    Err(crate::mailer::SubscriptionError::Lagged(_)) => {
+                        self.composer.outbox.relist_drafts();
+                        self.mail.refresh_drafts();
+                    }
                     Err(_) => break,
                 }
             }
@@ -3745,7 +3860,7 @@ impl App {
         let (done, wake) = (self.carried.0.clone(), self.wake_up());
         let spawned = std::thread::Builder::new().name("inbox-file".into()).spawn(move || {
             // Over what a request may carry, it isn't read.
-            let bytes = std::fs::metadata(&path).ok().filter(|m| m.len() <= MAX_CARRIED).and_then(|_| std::fs::read(&path).ok());
+            let bytes = std::fs::metadata(&path).ok().filter(|m| m.len() <= crate::compose::MAX_CARRIED).and_then(|_| std::fs::read(&path).ok());
             let _gone = done.send(Carried::There(Box::new((bytes.map(|bytes| Command::AttachBytes { draft, name, mime: mime.unwrap_or_default(), bytes, id: None }), p))));
             wake();
         });
@@ -3760,6 +3875,12 @@ impl App {
         while let Ok(c) = self.carried.1.try_recv() {
             any = true;
             match c {
+                Carried::Calendar(saved) => self.calendar_result(saved, now, tx.as_deref_mut()),
+                Carried::Filters(token, result) => {
+                    if let Some(import) = &mut self.mail.rules_mut().import && import.token == token {
+                        import.loaded = Some(result);
+                    }
+                }
                 Carried::Here(here) => {
                     let (req, result) = *here;
                     let fx = self.mail.answer(req, result, now);
@@ -4002,6 +4123,7 @@ impl App {
             Happened::Answered(out, words, secs) => notice(self, NoticeKind::Sent, words, UndoRef::Send(out), secs),
             Happened::TakenBack(eid) => {
                 self.mail.invite_taken_back(eid);
+                self.mail.note_unsub_mail(eid, "canceled");
                 self.undo_settled(true, now);
             }
             Happened::Note(line) => late_notice(self, NoticeKind::Failed, &line, UndoRef::None, crate::mail::NOTICE_SECS),
@@ -4088,6 +4210,8 @@ impl App {
     }
 
     fn sync_drafts(&mut self) {
+        self.mail.receipt_draft = self.composer.draft.as_ref().filter(|d| d.engine && !crate::compose::sent_elsewhere(d)).map(|d| d.fields.request_read_receipt);
+        self.mail.followup_draft = self.composer.draft.as_ref().and_then(|d| self.mail.directory().account(&d.account)).is_some_and(|a| a.info.kind == "google");
         let threads = self.composer.outbox.threads();
         let new = self.composer.outbox.new_drafts().map(|d| (d.id.clone(), d.label())).collect();
         self.mail.set_drafts(threads, new, self.composer.outbox.unclear());
@@ -4921,6 +5045,9 @@ impl App {
 }
 
 impl Host for App {
+    fn popup_menu(&mut self, tx: &mut Tx, menu: crate::popup::Menu, anchor: impl Into<rune::PopupAnchor>, pick: impl FnOnce(&mut Self, Option<&str>, &mut Tx) + 'static) {
+        self.popup = menu.open(tx, anchor.into(), pick);
+    }
     fn mail(&self) -> &Mail {
         &self.mail
     }
@@ -5172,6 +5299,7 @@ impl Host for App {
         // Another address, another signature (unless the person edited this one).
         self.match_signature();
         self.pump_compose();
+        self.sync_drafts();
     }
     fn html_mut(&mut self) -> &mut Html {
         &mut self.html
@@ -5251,7 +5379,7 @@ impl Host for App {
                     eprintln!("inbox: link menu {}", m.link.as_deref().unwrap_or("(selection)"));
                 }
                 let (href, words, selection) = (m.link.unwrap_or_default(), m.words, m.selection);
-                tx.popup_menu(menu, m.at, move |s: &mut App, picked, tx| match picked {
+                self.popup_menu(tx, menu, m.at, move |s: &mut App, picked, tx| match picked {
                     Some("copy") => {
                         if let Some(text) = selection {
                             s.run(vec![crate::mail::Effect::Copy(text)], Some(tx));
@@ -5347,7 +5475,9 @@ impl Host for App {
         }
         // Zen and Split take each other's place in one frame (shell/split.rs), and Split view's
         // reader cuts to the row chosen.
-        if matches!(event, Event::SetViewLayout(_) | Event::ToggleViewLayout | Event::SplitShow(_)) {
+        if matches!(event, Event::SetViewLayout(_) | Event::ToggleViewLayout | Event::SplitShow(_)
+            | Event::SetLeftSidebar(_) | Event::ToggleLeftSidebar | Event::ToggleFeedGroups | Event::SetFeedGroups(_)
+            | Event::Activate(crate::mail::Item::FeedGroup(_))) {
             tx.instant();
         }
         // Rows leave or come back by the person's hand: the lists that land after it keep that
@@ -6146,28 +6276,27 @@ impl App {
         if self.mail.composing_new() {
             return;
         }
+        let Some(id) = field_command(key) else { return };
         let anything = self.mail.open_key().is_some() || self.mail.cursor().is_some();
-        // V on a Gmail conversation: Gmail has labels where other mail has folders.
+        // Move on a Gmail conversation: Gmail has labels where other mail has folders.
         let here = self.mail.open_key().cloned().or_else(|| match self.mail.cursor() {
             Some(crate::mail::Item::Thread(k)) => Some(k),
             _ => None,
         });
         let gmail = here.as_ref().and_then(|k| self.mail.directory().account(&k.account)).is_some_and(|a| a.info.kind == "google");
-        let why = match key.key {
+        let why = match id {
             // Several picked: a reply or a forward is to one conversation (4R1).
-            inbox_core::Key::Char('r' | 'a') if self.mail.picking() && !key.primary => Some(if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) { "Replies go to one conversation." } else { "Replies go to one conversation. Escape lets the selection go." }),
-            inbox_core::Key::Char('f') if self.mail.picking() && !key.primary => Some(if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) { "Forward one conversation at a time." } else { "Forward one conversation at a time. Escape lets the selection go." }),
-            inbox_core::Key::Char('v') if anything && gmail && !key.primary => Some("Gmail has labels, not folders: L adds or changes one."),
+            "reply" | "reply_all" if self.mail.picking() => Some(if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) { "Replies go to one conversation." } else { "Replies go to one conversation. Escape lets the selection go." }),
+            "forward" if self.mail.picking() => Some(if matches!(self.mail.selection(), crate::mail::Selection::Reading { .. }) { "Forward one conversation at a time." } else { "Forward one conversation at a time. Escape lets the selection go." }),
+            "move" if anything && gmail => Some("Gmail uses labels. Choose Label to add or change one."),
             // No Gmail account: there are only folders, and L files as V does.
-            inbox_core::Key::Char('l') if !anything && !key.primary && !self.mail.directory().any_labels() => crate::mail::commands::refused_why(inbox_core::Hotkey::plain(inbox_core::Key::Char('v')), false),
-            _ => crate::mail::commands::refused_why(key, anything),
+            "label" if !anything && !self.mail.directory().any_labels() => crate::mail::commands::refused_why("move", false),
+            _ => crate::mail::commands::refused_why(id, anything),
         };
         if let Some(why) = why {
             // The rest of the word meant for the field that didn't open goes nowhere (4W3); only
             // with this line saying why, and only for a key that would have opened a field.
-            if opens_field(key) {
-                self.swallow_until = now + SWALLOW_SECS;
-            }
+            self.swallow_until = now + SWALLOW_SECS;
             let fx = self.mail.compose_notice(NoticeKind::Failed, why.to_owned(), None, UndoRef::None, 3.0, now);
             self.run(fx, Some(tx));
             tx.announce(why, rune::LiveRegion::Polite);
@@ -6182,7 +6311,7 @@ impl App {
         if matches!(ev.key, rune::Key::Modifier { .. }) {
             return false;
         }
-        let same = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && typed(ev).is_some_and(|t| t.chars().eq(std::iter::once(c)));
+        let same = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && keys::hotkey(ev).is_some_and(|k| k.key == inbox_core::Key::Char(c));
         if same && (tx.key_repeat() || !released || self.asked.is_some()) {
             return true;
         }
@@ -6333,7 +6462,7 @@ enum Holder {
 /// Whether the list and the reader have the keys (`holder` says App): the menu bar's single-key
 /// items act only then (`native::menu`).
 pub(crate) fn app_has_keys(s: &App, tx: &Tx) -> bool {
-    matches!(holder(s, tx), Holder::App)
+    s.popup.is_none() && matches!(holder(s, tx), Holder::App)
 }
 
 fn holder(s: &App, tx: &Tx) -> Holder {
@@ -6374,6 +6503,14 @@ fn holder(s: &App, tx: &Tx) -> Holder {
 
 /// Keys the focused control passed on, or every key while nothing has focus.
 pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // The modal has first refusal on navigation. Never pass a letter through to the mail below it.
+    if s.popup.is_some() {
+        if ev.key == rune::Key::Escape { s.popup = None; }
+        return true;
+    }
+    if s.mail.shortcuts.recording.is_some() {
+        return crate::parts::settings::shortcut_key(s, ev, tx);
+    }
     // The key that just opened a field doesn't type into it (4N7, 4B2): held, or pressed twice.
     if s.blocks_opener(ev, tx) {
         return true;
@@ -6397,6 +6534,19 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // open the copy fields, a letter goes to the field it belongs in (or nowhere), and of the
     // rest only Escape and ⌘ chords (Send, the command menu, Settings) go on.
     if let Holder::Search = holder(s, tx) {
+        // Removing the last match can leave focus on a filter or nowhere.
+        // The visible Undo still belongs to the results. Actual text fields
+        // are Holder::Field and keep ordinary typing and text undo.
+        if s.mail.finder().is_some_and(|f| f.hits.is_empty() && !f.in_field)
+            && crate::parts::notice::action_key(&s.mail) == Some("undo")
+            && let Some(key) = keys::hotkey(layout_key(ev, tx).as_ref().unwrap_or(ev))
+            && matches!(s.mail.event_for_key(key), Some(Event::Undo))
+        {
+            if !tx.key_repeat() {
+                s.send(Event::Undo, tx);
+            }
+            return true;
+        }
         if let Some(text) = typed(ev) {
             s.find.focused = true;
             let end = s.find.text.len();
@@ -6499,8 +6649,9 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if typing(tx) && !(key.primary || key.key == inbox_core::Key::Escape) {
         return false;
     }
-    // A contributed command's key (⇧⌘T too) is the field's while a field has the keys.
-    if typing(tx) && crate::contributed::is_key(key) {
+    // Custom chords, including those with Command, never act on the mail
+    // behind the search box, a reply or a draft.
+    if typing(tx) && (crate::contributed::is_key(key) || crate::keybindings::custom_mail_key(key)) {
         return false;
     }
     let letter = !typing(tx) && crate::mail::commands::is_letter_command(key);
@@ -6536,16 +6687,16 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let before = notice_id(&s.mail);
     s.send(event, tx);
     // A letter that opened a field: its repeats and a quick second press don't type there.
-    if opens_field(key)
-        && s.wanted_field().is_some()
+    if s.wanted_field().is_some()
+        && field_command(key).is_some()
         && let inbox_core::Key::Char(c) = key.key
     {
         s.opener = Some((c, false));
     }
     // One that ran and was refused (its notice says why) stops the typing after it the same way.
     if letter
-        && opens_field(key)
         && notice_id(&s.mail) != before
+        && field_command(key).is_some()
         && matches!(s.mail.notice(), crate::mail::Notice::Shown { kind: crate::mail::NoticeKind::Failed, .. })
     {
         s.swallow_until = tx.clock() + SWALLOW_SECS;
@@ -6556,7 +6707,7 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// The opener letter came back up (`App::blocks_opener`): a later press of it is a new one.
 pub(crate) fn on_key_up(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if let Some((c, false)) = s.opener
-        && typed(ev).is_some_and(|t| t.chars().eq(std::iter::once(c)))
+        && keys::hotkey(ev).is_some_and(|k| k.key == inbox_core::Key::Char(c))
     {
         s.opener = Some((c, true));
     }
@@ -6619,7 +6770,7 @@ fn forwarded_files(p: &inbox_api::ReaderPage, h: &inbox_api::Header) -> Vec<crat
 }
 
 /// The key as the commands should see it on this layout (`on_key`): None when it's already right.
-fn layout_key(ev: &KeyEvent, tx: &Tx) -> Option<KeyEvent> {
+pub(crate) fn layout_key(ev: &KeyEvent, tx: &Tx) -> Option<KeyEvent> {
     let rune::Key::Text(t) = &ev.key else { return None };
     let mut chars = t.chars();
     let (Some(c), None) = (chars.next(), chars.next()) else { return None };
@@ -6645,15 +6796,19 @@ fn is_latin(c: char) -> bool {
 
 /// Letter commands that open a field or a menu with words to type: refused, the word typed
 /// after them is swallowed for a moment; run, they don't type into what they opened.
-fn opens_field(key: inbox_core::Hotkey) -> bool {
-    !key.primary && !key.shift && matches!(key.key, inbox_core::Key::Char('c' | 'r' | 'a' | 'f' | 'h' | 'b' | 'l' | 'v' | '/'))
+fn field_command(key: inbox_core::Hotkey) -> Option<&'static str> {
+    if key.primary { return None; }
+    ["compose", "reply", "reply_all", "forward", "remind", "label", "move", "find"]
+        .into_iter().find(|id| crate::keybindings::matches(id, key))
 }
 
 /// Keys whose auto-repeat is honoured: moving the cursor, a range, a message or a tab, in the
 /// mailbox, the command menu and the switcher alike.
 fn moves(key: inbox_core::Hotkey) -> bool {
     use inbox_core::Key;
-    !key.primary && matches!(key.key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Char('j' | 'k' | 'n' | 'p')) && !(key.shift && matches!(key.key, Key::Char('n')))
+    (!key.primary && (matches!(key.key, Key::Left | Key::Right)
+        || key.shift && matches!(key.key, Key::Up | Key::Down | Key::Char('j' | 'k'))))
+        || ["next", "previous", "next_message", "previous_message"].iter().any(|id| crate::keybindings::matches(id, key))
 }
 
 fn notice_id(m: &Mail) -> Option<u64> {
@@ -6898,8 +7053,10 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         tx.animated();
     }
     let started = Instant::now();
-    let before = (s.mail.revisions(), s.accounts.revision);
+    let mut before = (s.mail.revisions(), s.accounts.revision);
     let (changed, more) = s.drain(now, Some(tx));
+    // drain accounted for reader changes up to here, including off-screen previews.
+    before.0.reader = s.mail.revisions().reader;
     #[cfg(not(target_arch = "wasm32"))]
     let changed = control::tick(s, tx) | native_control::tick(s, tx) | changed;
     // A theme file changed: the frame draws it.
@@ -6998,7 +7155,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.writes_settle();
     // After a new account's sheet closed: the list, until it has the keys (or something else is
     // opened meanwhile).
-    if s.focus_list_tries > 0 {
+    if s.focus_list_tries > 0 && !s.onboard.shown {
         let k = crate::parts::list::KEY;
         let has = tx.focused().is_some_and(|f| f == k || f.ends_with(&format!("/{k}")) || f.contains(&format!("{k}/")));
         if has || *s.mail.overlay() != Overlay::None {
@@ -7042,11 +7199,9 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    // An unsubscribe message's fate, from the composer's outbox.
+    // An invitation's answer, from the composer's outbox.
     {
         let out = &s.composer.outbox.outgoing;
-        s.mail.note_unsub_mail(|o| out.iter().find(|x| x.engine_id() == Some(o)).map(|x| (x.state == crate::compose::SendState::Sent, x.undoing())));
-        // An invitation's answer, the same way (round 19, the reader's).
         s.mail.note_invite_mail(|o| {
             use crate::compose::SendState as St;
             use crate::mail::invite::Fate;
@@ -7158,6 +7313,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         s.mail.refresh_all();
     }
     tx.wake_at(s.ticker.next_minute(now));
+    #[cfg(any(unix, windows))]
+    let changed = s.composer.poll_suggestion(tx) | changed;
     if let Some(words) = s.composer.said.take() {
         tx.announce(words, rune::LiveRegion::Polite);
     }
@@ -7208,8 +7365,8 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if let Some(due) = s.mail.drawer_wake() {
         tx.wake_at(due.max(now));
     }
-    // Another conversation in the reader: Quick Look over the last one's files closes.
-    if s.quick_look_over.is_some() && s.quick_look_over.as_ref() != s.mail.reader().key.as_ref() {
+    // The panel belongs to the place it was opened over, even with no reader.
+    if s.quick_look_over.as_ref().is_some_and(|over| !over.still_here(&s.mail)) {
         s.close_quick_look();
     }
     s.sync_notice();
@@ -7296,6 +7453,8 @@ pub(crate) fn setup(s: &mut App, waker: Waker) {
     if let Ok(mut slot) = s.waker.lock() {
         *slot = Some(waker.clone());
     }
+    #[cfg(any(unix, windows))]
+    s.composer.suggestion.set_waker(waker.clone());
     // Pictures of fetched image attachments decode off the main thread and wake it when done.
     s.mail.files_mut().set_images(rune::ImageCache::new(waker.clone()));
     // Inbox's own Quick Look decodes its pictures the same way (preview.rs).
@@ -7341,20 +7500,19 @@ fn dirs_downloads() -> Option<std::path::PathBuf> {
 }
 
 impl App {
-    /// Quick Look may be up over the open conversation (the system's panel says so; headless,
-    /// as if it had opened).
+    /// Quick Look may be open over the reader or Files.
     fn quick_look_up(&mut self) -> bool {
         // Inbox's own is up (preview.rs).
         if self.preview.is_some() {
             return true;
         }
-        if !self.headless && !inbox_mac::quick_look_shown() {
+        if self.headless || !inbox_mac::quick_look_shown() {
             self.quick_look_over = None;
         }
         self.quick_look_over.is_some()
     }
     /// Closes Quick Look if it's up.
-    fn close_quick_look(&mut self) {
+    pub(crate) fn close_quick_look(&mut self) {
         if self.quick_look_up() {
             self.quick_look_over = None;
             self.preview = None;

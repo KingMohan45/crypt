@@ -222,6 +222,9 @@ impl Imap {
             (true, _) if to.all_mail => Original,
             // Out of All Mail is a copy: it's there still, and where it was to go.
             (true, [(n, _)]) if from.all_mail => Destination(format!("{dest}:{dest_gen}:{n}")),
+            // UIDNEXT bounds the search but cannot prove which client made a copy.
+            // Report what we saw without retrying COPY or removing the source.
+            (true, [_, ..]) if !from.all_mail => Both,
             _ => Ambiguous,
         })
     }

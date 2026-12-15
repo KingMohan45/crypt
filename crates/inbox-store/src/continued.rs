@@ -83,7 +83,7 @@ impl Store {
                 .collect::<rusqlite::Result<_>>()?)
         };
         Ok(ProviderDraft {
-            fields: Fields { to: addr("to")?, cc: addr("cc")?, bcc, subject, body },
+            fields: Fields { to: addr("to")?, cc: addr("cc")?, bcc, subject, body, request_read_receipt: false },
             thread: Some(conversation),
             refs,
             from: from.map(|f| f.trim().to_string()).filter(|f| !f.is_empty()),

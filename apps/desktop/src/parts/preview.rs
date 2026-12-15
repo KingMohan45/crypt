@@ -21,8 +21,6 @@ const HEAD: f32 = 44.0;
 const PAD: f32 = 16.0;
 /// What the window keeps clear of the panel, each way.
 const MARGIN: f32 = 96.0;
-/// A picture's box while it decodes and its size isn't known.
-const WAITING: [f32; 2] = [480.0, 320.0];
 /// Pictures decode at 2x: two pixels to a point.
 const SCALE: f32 = 2.0;
 /// The panel's narrowest, so a small picture still leaves its name room.
@@ -33,27 +31,29 @@ const FALLBACK: [f32; 2] = [1200.0, 800.0];
 /// The preview while it's up: a scrim and the file over the window.
 pub fn layer(s: &App, k: &Kit) -> Option<El> {
     let p = s.preview.as_ref()?;
-    let file = p.current()?;
+    let scrim = el().key("preview-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden();
+    let layer = col().key("preview-layer").absolute(0.0, 0.0).w_full().h_full().center().transition(rune::Transition::none()).child(scrim);
+    let modal = |view: El| view.modal(true, App::close_quick_look).modal_click_outside(true).focusable(true).autofocus().no_focus_ring().on_key(keys);
+    // Take the keys immediately. Mount the panel just once, at its final size.
+    let Some((at, shown)) = p.shows() else {
+        return Some(layer.child(modal(el().key("preview-waiting").role("status").label("Loading preview").size(1.0, 1.0))));
+    };
+    let file = p.files.get(at)?;
     let i = theme::ink(k.dark);
     let [win_w, win_h] = rune::memo::layout_size("window").unwrap_or(FALLBACK);
     // The file's largest: the window less the margin each way, less the header and the padding.
     let room = [(win_w - MARGIN - 2.0 * PAD).max(120.0), (win_h - MARGIN - HEAD - 2.0 * PAD).max(80.0)];
-    let (body, body_w) = match p.shows() {
-        Some(Shows::Picture(img)) => match img.size() {
-            Some([w, h]) if img.is_ready() => {
+    let (body, body_w) = match shown {
+        Shows::Picture(img) => match img.size() {
+            Some([w, h]) => {
                 let [w, h] = fit([w as f32 / SCALE, h as f32 / SCALE], room);
                 let picture = el().key("preview-picture").size(w, h).radius(8.0).pixels(img.pixels()).role("img").label(format!("{}, picture", file.name));
                 (picture, w)
             }
             // Decoded with no size: it couldn't be read as a picture, so it's told as any file.
-            _ if img.is_ready() => other(k, file),
-            // Still decoding: its place held, still.
-            _ => {
-                let [w, h] = fit(WAITING, room);
-                (el().key("preview-waiting").size(w, h).radius(8.0).fill(i.sidebar).a11y_hidden(), w)
-            }
+            None => other(k, file),
         },
-        Some(Shows::Text { text: words, cut }) => {
+        Shows::Text { text: words, cut } => {
             let w = 720.0_f32.min(room[0]);
             let tall = (win_h - 160.0).max(120.0);
             let mut content = col().key("preview-text-content").w_full().gap(12.0).child(text(words).key("preview-words").font(ty::UI).color(i.text).wrap().w_full().selectable(true).selection_color(k.selection()));
@@ -63,7 +63,7 @@ pub fn layer(s: &App, k: &Kit) -> Option<El> {
             let scroll = col().key(TEXT_KEY).w(w).max_h(tall).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(20.0).child(content);
             (scroll, w)
         }
-        Some(Shows::Other) | None => other(k, file),
+        Shows::Other => other(k, file),
     };
     let width = (body_w + 2.0 * PAD).max(NARROWEST).min((win_w - MARGIN).max(NARROWEST));
     let mut head = row()
@@ -75,9 +75,8 @@ pub fn layer(s: &App, k: &Kit) -> Option<El> {
         .center_y()
         .child(text(file.name.clone()).key("preview-name").role("heading").font(ty::UI_MEDIUM).color(i.text).truncate().grow(1.0).shrink().min_w(0.0));
     if p.files.len() >= 2 {
-        head = head.child(text(format!("{} of {}", p.at + 1, p.files.len())).key("preview-at").font(ty::META).color(i.faint));
+        head = head.child(text(format!("{} of {}", at + 1, p.files.len())).key("preview-at").font(ty::META).color(i.faint));
     }
-    let close = |s: &mut App| s.preview = None;
     let panel = col()
         .key(KEY)
         .role("dialog")
@@ -87,21 +86,12 @@ pub fn layer(s: &App, k: &Kit) -> Option<El> {
         .fill(i.raised)
         .border(1.0, i.edge)
         .clip_rounded(theme::depth::SHEET)
-        // Whole the frame it opens and gone the frame it closes, as the command menu is; a step
-        // to the next file lands at once too.
+        // Whole the frame it opens and gone the frame it closes, as the command menu is.
         .transition(rune::Transition::none())
         .instant_changes()
-        .modal(true, close)
-        .modal_click_outside(true)
-        .focusable(true)
-        .autofocus()
-        .no_focus_ring()
-        .on_key(keys)
         .child(head)
         .child(col().key("preview-body").w_full().padding(PAD).items_center().child(body));
-    let panel = k.elevate(panel, &k.elevation.overlay);
-    let scrim = el().key("preview-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden();
-    Some(col().key("preview-layer").absolute(0.0, 0.0).w_full().h_full().center().transition(rune::Transition::none()).child(scrim).child(panel))
+    Some(layer.child(k.elevate(modal(panel), &k.elevation.overlay)))
 }
 
 /// `size` made to fit `room` whole, never larger than it is.
@@ -135,7 +125,7 @@ fn keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let Some(p) = s.preview.as_mut() else { return false };
-    let text = matches!(ev.key, Key::PageUp | Key::PageDown | Key::Home | Key::End) && matches!(p.shows(), Some(Shows::Text { .. }));
+    let text = matches!(ev.key, Key::PageUp | Key::PageDown | Key::Home | Key::End) && matches!(p.shows(), Some((_, Shows::Text { .. })));
     match &ev.key {
         Key::Left => {
             p.step(-1);
@@ -150,12 +140,12 @@ fn keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::End if text => tx.scroll_page(TEXT_KEY, 1000),
         // The press that opened it, held, doesn't close it: a repeat does nothing.
         Key::Escape | Key::Text(_) if tx.key_repeat() => {}
-        Key::Escape => s.preview = None,
-        Key::Text(t) if t == " " => s.preview = None,
+        Key::Escape => s.close_quick_look(),
+        Key::Text(t) if t == " " => s.close_quick_look(),
         // A held Return opens it once, and only when the reader's decision for it is Open:
         // never a page, a shortcut or Outlook's wrapper.
         Key::Enter if !tx.key_repeat() => {
-            if let Some(f) = p.current() {
+            if p.shows().is_some_and(|(at, _)| at == p.at) && let Some(f) = p.current() {
                 let open = files::hand(&f.name, f.mime.as_deref().unwrap_or(""), f.mime.as_deref(), Some(&f.path), false, false) == files::Hand::Open;
                 let path = f.path.clone();
                 if open {
@@ -164,7 +154,7 @@ fn keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     } else {
                         crate::app::open_file(&path);
                     }
-                    s.preview = None;
+                    s.close_quick_look();
                 }
             }
         }

@@ -78,6 +78,95 @@ pub struct StoredByMid {
 /// A stored message as by_entry reads it: entry, conversation, author, address, refs, subject, mid.
 type EntryRow = (String, String, String, Option<String>, String, String, String);
 impl Store {
+    /// Resolve only the immediate RFC reference. A subject match, a shared
+    /// domain or a missing parent further up the chain cannot join mail.
+    pub fn reply_context(&self, key: &inbox_api::Key, current: &inbox_api::Header, reference: &str, owners: &[String]) -> Result<Option<inbox_api::ReplyContext>> {
+        let Some(mid) = inbox_mail::bare_id(reference) else { return Ok(None) };
+        let Some(sender) = current.from.address.as_deref() else { return Ok(None) };
+        let mine = |address: &str| owners.iter().any(|a| a.eq_ignore_ascii_case(address));
+        let visible = |address: &str| current.to.iter().chain(&current.cc)
+            .any(|p| p.address.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(address)));
+        if mine(sender) || current.automated.is_some() || current.problem.is_some() || current.unsubscribe.is_some()
+            || !owners.iter().any(|a| visible(a)) {
+            return Ok(None);
+        }
+
+        // compose_mid is indexed by account and exact Message-ID. Fail closed
+        // on duplicates, even if only one of the copies is visible.
+        let mut find = self.db.prepare_cached(
+            "SELECT e.id,e.conversation,e.endpoint,h.subject,e.date_ms,e.author
+             FROM compose_headers h CROSS JOIN entries e ON (e.a,e.id)=(h.a,h.entry)
+             WHERE h.a=?1 AND h.mid=?2 LIMIT 2")?;
+        let mut hits = find.query(params![key.account, mid])?;
+        let Some(row) = hits.next()? else { return Ok(None) };
+        let message: String = row.get(0)?;
+        let conversation: String = row.get(1)?;
+        let Some(from) = row.get::<_, Option<String>>(2)? else { return Ok(None) };
+        let subject: String = row.get(3)?;
+        if message == current.id || row.get::<_, i64>(4)? > current.date
+            || crate::text::relayed(&row.get::<_, String>(5)?) || hits.next()?.is_some() {
+            return Ok(None);
+        }
+        // A live thread may still contain a draft or a trashed message.
+        let allowed: bool = self.db.prepare_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box)
+                 WHERE m.a=?1 AND m.entry IN (?2,?3) AND b.role IN ('junk','trash','drafts'))
+                AND EXISTS(SELECT 1 FROM scope_slot WHERE (scope,a,id)=('@live',?1,?4))
+                AND EXISTS(SELECT 1 FROM scope_slot WHERE (scope,a,id)=('@live',?1,?5))")?
+            .query_row(params![key.account, current.id, message, key.id, conversation], |r| r.get(0))?;
+        if !allowed { return Ok(None) }
+        let mut signals = self.db.prepare_cached("SELECT bits FROM mail_signals WHERE a=?1 AND entry IN (?2,?3)")?;
+        for bits in signals.query_map(params![key.account, current.id, message], |r| r.get(0))? {
+            let s = inbox_source::Signals::from_bits(bits?);
+            if s.list || s.bulk || s.auto || s.unsubscribe || s.campaign || s.calendar || s.reply_token {
+                return Ok(None);
+            }
+        }
+
+        // Only the actual public envelope of a small conversation. Neither a
+        // delivery header nor the account's private Bcc list is a participant.
+        let prior = self.db.prepare_cached(
+            "SELECT endpoint FROM recipients WHERE a=?1 AND entry=?2 AND role IN ('to','cc')
+                 AND endpoint IS NOT NULL ORDER BY role,ordinal LIMIT 13")?
+            .query_map(params![key.account, message], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if prior.len() > 12 || (!mine(&from) && !prior.iter().any(|a| mine(a)))
+            || (!from.eq_ignore_ascii_case(sender) && !prior.iter().any(|a| a.eq_ignore_ascii_case(sender))) {
+            return Ok(None);
+        }
+        let mut missing = Vec::<String>::new();
+        for address in prior {
+            if mine(&address) || address.eq_ignore_ascii_case(sender) || visible(&address)
+                || missing.iter().any(|v| v.eq_ignore_ascii_case(&address)) {
+                continue;
+            }
+            // Only offer one plain address per action, never a display name
+            // or a string that the compose parser might split into several.
+            let Some((local, domain)) = address.split_once('@') else { continue };
+            if address.len() > 254 || local.is_empty() || !domain.contains('.') || domain.starts_with('.') || domain.ends_with('.')
+                || !local.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-_".contains(&b))
+                || !domain.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) {
+                continue;
+            }
+            missing.push(address);
+        }
+        if !missing.is_empty() {
+            // A second account or an alias is not a forgotten colleague.
+            let mut own = self.db.prepare_cached(
+                "SELECT endpoint FROM accounts WHERE endpoint IS NOT NULL UNION ALL SELECT address FROM send_as
+                 UNION ALL SELECT username FROM imap_accounts WHERE username LIKE '%@%'")?;
+            for addr in own.query_map([], |r| r.get::<_, String>(0))? {
+                let addr = addr?;
+                missing.retain(|v| !v.eq_ignore_ascii_case(&addr));
+            }
+        }
+        if missing.len() > 3 { missing.clear(); }
+        if conversation == key.id && missing.is_empty() { return Ok(None) }
+        Ok(Some(inbox_api::ReplyContext {
+            conversation, message, subject: crate::text::preview(&subject, 180), missing,
+        }))
+    }
+
     pub fn by_mid(&self, a: &str, mid: &str) -> Result<Vec<StoredByMid>> {
         let mid = mid.trim().trim_start_matches('<').trim_end_matches('>').to_ascii_lowercase();
         let rows: Vec<(String, String, String, Option<String>, String, String)> = self.db.prepare("SELECT e.id,e.conversation,e.author,e.endpoint,h.refs,coalesce(h.subject,'') FROM entries e JOIN compose_headers h ON (h.a,h.entry)=(e.a,e.id) WHERE e.a=?1 AND lower(trim(h.mid,'<>'))=?2 ORDER BY e.date_ms")?

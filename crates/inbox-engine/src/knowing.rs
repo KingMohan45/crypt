@@ -22,7 +22,7 @@ pub(crate) fn read(st: &Store, k: Know) -> Result<KnowAnswer, Fault> {
             asked.can_write = false;
             Ok(KnowAnswer::Asked(asked))
         }
-        Know::Morning { since_ms } => Ok(KnowAnswer::Morning(morning(st, since_ms)?)),
+        Know::Morning { since_ms, accounts } => Ok(KnowAnswer::Morning(morning(st, since_ms, accounts)?)),
         // The worker's (a model reads it); a read has no reading to give.
         Know::Interpret { text } => Ok(KnowAnswer::Interpreted { text, query: None, read: false }),
     }
@@ -124,21 +124,47 @@ pub(crate) fn written(a: &Asked, reply: &str) -> Option<(String, Vec<usize>)> {
 }
 
 /// The morning brief from the store: names cleaned, today read in the person's zone.
-fn morning(st: &Store, since_ms: i64) -> Result<Morning, Fault> {
+fn morning(st: &Store, since_ms: i64, accounts: Option<Vec<String>>) -> Result<Morning, Fault> {
     let clock = LocalClock::now();
-    let start = clock.start_of_day(clock.now_ms);
-    let day = (start, clock.day_start(clock.now_ms, 1));
-    let mut owners: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    let m = st.morning(since_ms, day, clock.now_ms, &mut |a, entry, author, address, preview| doubted(st, &mut owners, a, entry, author, address, preview))?;
+    let selected: Vec<_> = st.shown_accounts()?.into_iter().map(|a| a.id)
+        .filter(|id| accounts.as_ref().is_none_or(|ids| ids.contains(id))).collect();
+    if selected.is_empty() {
+        return Ok(Morning::default());
+    }
+    let mut owners = std::collections::HashMap::new();
+    let m = st.morning(since_ms, &selected, clock.now_ms, &mut |a, entry, author, address, preview| doubted(st, &mut owners, a, entry, author, address, preview))?;
     let named = |v: Vec<inbox_store::know::Named>| -> Vec<Named> {
         v.into_iter()
             .map(|n| {
-                let who = if n.address.is_some() { inbox_store::text::best_name(&n.who, n.address.as_deref()) } else { n.who };
-                Named { key: Key::new(n.account, n.conversation), who, subject: n.subject, at_ms: n.at_ms }
+                let who = inbox_store::text::best_name(&n.who, n.address.as_deref());
+                Named { key: Key::new(n.account, n.conversation), who, subject: n.subject, at_ms: n.at_ms, all_day: false }
             })
             .collect()
     };
-    Ok(Morning { overnight: named(m.overnight), overnight_total: m.overnight_total, today: named(m.today), back: named(m.back), waiting: named(m.waiting), waiting_total: m.waiting_total })
+    let mut brief = Morning {
+        overnight: named(m.overnight), overnight_total: m.overnight_total,
+        waiting: named(m.waiting), waiting_total: m.waiting_total,
+        ..Morning::default()
+    };
+    // Use Agenda's resolved occurrences, not raw invites. A cancellation,
+    // recurrence exception or moved meeting must agree on both surfaces.
+    let today = clock.at(0, 0, 0);
+    let agenda = st.agenda(&selected, today, clock.at(1, 0, 0), today, |t| clock.resolve_wall(t))?;
+    for item in agenda.items {
+        if !item.all_day && item.start_ms < clock.now_ms {
+            continue;
+        }
+        let list = match item.kind {
+            inbox_api::AgendaKind::Event { .. } => &mut brief.today,
+            inbox_api::AgendaKind::Reminder => &mut brief.back,
+            inbox_api::AgendaKind::FollowUp => &mut brief.followups,
+            inbox_api::AgendaKind::Task { .. } => &mut brief.tasks,
+        };
+        if list.len() < 2 {
+            list.push(Named { key: item.key, who: String::new(), subject: item.title, at_ms: item.start_ms, all_day: item.all_day });
+        }
+    }
+    Ok(brief)
 }
 
 /// Whether the impostor guard flags message `entry` of account `a`, read as the reader reads it

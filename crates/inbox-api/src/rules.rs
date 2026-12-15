@@ -36,6 +36,7 @@ impl MailKind {
     }
     /// A bundle's name back; anything else is mail from a person.
     pub fn from_bundle(bundle: &str) -> MailKind {
+        if bundle == "Sales" { return MailKind::Promotion; }
         MailKind::ALL.into_iter().find(|k| k.bundle() == bundle).unwrap_or_default()
     }
     /// How a rule names it after "When": "A receipt", "A newsletter", "Mail from a person".
@@ -52,10 +53,82 @@ impl MailKind {
     }
 }
 
+/// Thunderbird's operators compare literal header values. In particular, `is`
+/// isn't a substring test and a leading @ in `contains` is significant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Header {
+    From,
+    To,
+    Cc,
+    ToOrCc,
+    Subject,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Compare {
+    Contains,
+    Is,
+    Begins,
+    Ends,
+}
+
+impl Header {
+    pub fn label(self, test: Compare) -> String {
+        let header = match self {
+            Self::From => "From",
+            Self::To => "To",
+            Self::Cc => "Cc",
+            Self::ToOrCc => "To or Cc",
+            Self::Subject => "Subject",
+        };
+        let op = match test {
+            Compare::Contains => "contains",
+            Compare::Is => "is",
+            Compare::Begins => "starts with",
+            Compare::Ends => "ends with",
+        };
+        format!("{header} {op}")
+    }
+
+    fn matches(self, test: Compare, value: &str, f: &Facts) -> bool {
+        let needle = value.to_lowercase();
+        if needle.trim().is_empty() {
+            return false;
+        }
+        let check = |s: &str| {
+            let s = s.to_lowercase();
+            match test {
+                Compare::Contains => s.contains(&needle),
+                Compare::Is => s == needle,
+                Compare::Begins => s.starts_with(&needle),
+                Compare::Ends => s.ends_with(&needle),
+            }
+        };
+        match self {
+            Self::Subject => check(&f.subject),
+            Self::From => check(&f.from_address) || check(&f.from_name),
+            _ => f.recipients.iter().any(|r| {
+                (self == Self::ToOrCc || (self == Self::Cc) == (r.role == "cc"))
+                    && (check(&r.address) || check(&r.name))
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Recipient {
+    pub role: String,
+    pub name: String,
+    pub address: String,
+}
+
 /// One thing a message must be for a rule to act on it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "is", content = "value", rename_all = "camelCase")]
 pub enum Condition {
+    Header { field: Header, test: Compare, value: String },
     /// The sender's address or name contains this, ignoring case: "github.com", "Stripe".
     From(String),
     /// An address it came to (To or Cc) contains this, ignoring case.
@@ -64,6 +137,8 @@ pub enum Condition {
     Subject(String),
     /// The subject or the start of the text contains this, ignoring case.
     Words(String),
+    /// Text in the downloaded message body, excluding the subject and attachments.
+    Body(String),
     /// It was filed as this kind of mail.
     Kind(MailKind),
     /// It came through a mailing list (List-Id) or offers a way to unsubscribe.
@@ -82,6 +157,8 @@ pub enum Action {
     /// Put the label of this name on (a Gmail account); on a folder account, move it to the folder
     /// of this name.
     Label(String),
+    /// Move to an existing folder or label with this exact path.
+    Move(String),
     /// Mark done: out of the inbox.
     Done,
     Star,
@@ -90,15 +167,34 @@ pub enum Action {
     /// Remind me: out of the inbox until this time, said as a person says it ("tomorrow 9", "in 3
     /// days", "monday"), read when the rule acts (`LocalClock::parse_when`).
     Remind(String),
+    /// Move the conversation to Important locally, without starring it at the provider.
+    Important,
     /// Quiet to Other split (never Spam or Trash, so nothing is lost).
     Quiet,
+    /// Only the fixed, delayed expiration rule. Never a general Trash action.
+    TrashExpired,
+}
+
+/// A move names an exact, unique destination in this account. Never fall
+/// back to a matching leaf or a system folder.
+pub fn move_target<'a>(boxes: impl Iterator<Item = &'a crate::BoxInfo>, path: &str) -> Option<&'a crate::BoxInfo> {
+    let mut matches = boxes.filter(|b| b.name == path);
+    let b = matches.next()?;
+    (!b.hidden && b.role == "custom" && !matches!(b.suggested_role.as_deref(), Some("trash" | "junk"))
+        && matches.next().is_none()).then_some(b)
 }
 
 /// A rule as kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
-    /// The client's own uuid: put again with it, the same rule.
+    /// The client's stable id: put again with it, the same rule.
     pub id: String,
+    /// Optional filter name, distinct from the editable sentence.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Apply to the matching message only, even when it belongs to a longer thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_only: bool,
     /// The sentence as the person typed it; empty when it was built by hand.
     pub said: String,
     /// Every one must hold. A rule with none matches nothing.
@@ -119,8 +215,8 @@ pub struct Rule {
 pub struct Facts {
     pub from_name: String,
     pub from_address: String,
-    /// The addresses it came to (To and Cc).
-    pub to: Vec<String>,
+    /// Visible To and Cc recipients, retaining which header they appeared in.
+    pub recipients: Vec<Recipient>,
     pub subject: String,
     pub kind: MailKind,
     /// It came through a list (List-Id) or offers List-Unsubscribe.
@@ -177,6 +273,7 @@ pub struct RuleMatches {
 pub const MATCHES_SHOWN: usize = 50;
 /// How many of the inboxes' newest conversations a dry run looks at.
 pub const DRY_RUN_SCAN: usize = 2000;
+pub const IMPORT_LIMIT: usize = 500;
 
 /// A sentence read as a rule: what was understood, and what wasn't.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,13 +364,20 @@ fn halves(said: &str) -> Option<(String, String)> {
 }
 
 /// The punctuation that ends the when-part: a comma, semicolon, colon, arrow, or the word "then".
-/// A colon after "subject" is the subject's own ("subject: invoice"), not the end of the when-part.
+/// A colon after a field name ("subject: invoice") is not the end of the when-part.
 fn separator(said: &str) -> Option<(usize, usize)> {
     let bytes = said.as_bytes();
+    let mut quoted = false;
     for (at, c) in said.char_indices() {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        if quoted {
+            continue;
+        }
         match c {
             ',' | ';' => return Some((at, 1)),
-            ':' if !after_subject(&said[..at]) => return Some((at, 1)),
+            ':' if !after_field(&said[..at]) => return Some((at, 1)),
             '→' => return Some((at, c.len_utf8())),
             '-' if bytes.get(at + 1) == Some(&b'>') => return Some((at, 2)),
             _ => {}
@@ -288,13 +392,8 @@ fn separator(said: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// Whether the text before a colon is "subject".
-fn after_subject(before: &str) -> bool {
-    let before = before.trim_end().to_lowercase();
-    match before.strip_suffix("subject") {
-        Some(rest) => rest.is_empty() || rest.ends_with(char::is_whitespace),
-        None => false,
-    }
+fn after_field(before: &str) -> bool {
+    before.split_whitespace().next_back().is_some_and(|w| w.eq_ignore_ascii_case("subject") || w.eq_ignore_ascii_case("body"))
 }
 
 /// A sentence that starts with the action ("archive promotions"): the mail it names, and the action.
@@ -302,10 +401,10 @@ fn verb_first(ws: &[String]) -> Option<(String, String)> {
     let verb = bare(ws.first()?);
     let rest = &ws[1..];
     match verb.as_str() {
-        "archive" | "star" | "quiet" => Some((rest.join(" "), verb)),
+        "archive" | "star" | "quiet" | "prioritize" | "prioritise" => Some((rest.join(" "), verb)),
         "mark" => {
             let last = bare(rest.last()?);
-            if !matches!(last.as_str(), "read" | "done") {
+            if !matches!(last.as_str(), "read" | "done" | "important") {
                 return None;
             }
             let mut cut = rest.len() - 1;
@@ -434,7 +533,7 @@ fn condition_at(words: &[String], at: usize) -> Option<(Condition, usize)> {
     if let Some((condition, used)) = to_at(words, at) {
         return Some((condition, used));
     }
-    if let Some((condition, used)) = subject_at(words, at) {
+    if let Some((condition, used)) = text_field_at(words, at) {
         return Some((condition, used));
     }
     if let Some((condition, used)) = words_at(words, at) {
@@ -595,13 +694,13 @@ fn to_at(words: &[String], at: usize) -> Option<(Condition, usize)> {
     Some((Condition::To(value), cue + 2 - at))
 }
 
-/// "the subject contains X", "titled X", "with X in the subject".
-fn subject_at(words: &[String], at: usize) -> Option<(Condition, usize)> {
+/// "the subject contains X", "body: X", "titled X", "with X in the subject".
+fn text_field_at(words: &[String], at: usize) -> Option<(Condition, usize)> {
     let word = words.get(at)?;
     let cue = bare(word);
     let mut after = at + 1;
     match cue.as_str() {
-        "subject" => {
+        "subject" | "body" => {
             if !word.ends_with(':') {
                 let next = words.get(after);
                 if !next.is_some_and(|w| w.starts_with(':') || matches!(bare(w).as_str(), "contains" | "has" | "includes" | "says" | "mentions" | "is")) {
@@ -623,7 +722,8 @@ fn subject_at(words: &[String], at: usize) -> Option<(Condition, usize)> {
     if value.is_empty() {
         return None;
     }
-    Some((Condition::Subject(value), after - at + used))
+    let condition = if cue == "body" { Condition::Body(value) } else { Condition::Subject(value) };
+    Some((condition, after - at + used))
 }
 
 /// "mentions X", "contains X", "about X": the words it says.
@@ -778,6 +878,8 @@ fn action(phrase: &[String]) -> Option<Action> {
         "label" | "tag" => label(rest, &["as", "with"]),
         "file" => label(rest, &["under", "in", "into"]),
         "put" => label(rest, &["in", "into"]),
+        "prioritize" | "prioritise" if alone(phrase) => Some(Action::Important),
+        "move" if is_phrase(phrase, "move to important") || is_phrase(phrase, "move it to important") => Some(Action::Important),
         "quiet" if alone(phrase) => Some(Action::Quiet),
         "move" if is_phrase(phrase, "move to other") || is_phrase(phrase, "move it to other") => Some(Action::Quiet),
         "move" => label(rest, &["to", "into"]),
@@ -795,6 +897,7 @@ fn action(phrase: &[String]) -> Option<Action> {
                 return None;
             }
             match bare(phrase.get(at)?).as_str() {
+                "important" => Some(Action::Important),
                 "read" => Some(Action::Read),
                 "done" => Some(Action::Done),
                 _ => None,
@@ -879,31 +982,50 @@ fn is_span(words: &[String]) -> bool {
 }
 
 /// Whether a message is one the conditions describe: every one holds, and there is at least one.
-pub fn matches(when: &[Condition], f: &Facts) -> bool {
+/// Fetch long bodies only after all cheaper conditions pass. Existing Words rules keep
+/// their original subject / 2,000-character preview semantics, even in a mixed rule.
+pub fn matches<E>(when: &[Condition], f: &Facts, body: impl FnOnce() -> Result<String, E>) -> Result<bool, E> {
     fn has(hay: &str, needle: &str) -> bool {
         let n = needle.trim().trim_start_matches('@').to_lowercase();
         !n.is_empty() && hay.to_lowercase().contains(&n)
     }
-    !when.is_empty()
+    let needs_body = when.iter().any(|c| matches!(c, Condition::Body(_)));
+    let matched = !when.is_empty()
         && when.iter().all(|c| match c {
             Condition::From(x) => has(&f.from_address, x) || has(&f.from_name, x),
-            Condition::To(x) => f.to.iter().any(|t| has(t, x)),
+            Condition::Header { field, test, value } => field.matches(*test, value, f),
+            Condition::To(x) => f.recipients.iter().any(|r| has(&r.address, x)),
             Condition::Subject(x) => has(&f.subject, x),
-            Condition::Words(x) => has(&f.subject, x) || has(&f.text, x),
+            // An explicit body rule can also mention the preview. Defer both
+            // until the same message's text has arrived.
+            Condition::Words(x) => needs_body || has(&f.subject, x) || has(&f.text, x),
+            Condition::Body(_) => true,
             Condition::Kind(k) => f.kind == *k,
             Condition::List => f.list,
             Condition::Attachment => f.attachment,
-            Condition::Outreach => f.cold_outreach,
-        })
+            Condition::Outreach => needs_body || f.cold_outreach,
+        });
+    if !matched || !needs_body {
+        return Ok(matched);
+    }
+    let text = body()?.to_lowercase();
+    Ok(when.iter().all(|c| match c {
+        Condition::Body(x) => !x.trim().is_empty() && text.contains(&x.trim().to_lowercase()),
+        Condition::Words(x) => has(&f.subject, x) || has(&f.text, x),
+        Condition::Outreach => f.cold_outreach,
+        _ => true,
+    }))
 }
 
 /// A condition as one line after "When": "From github.com", "A receipt".
 pub fn describe_when(c: &Condition) -> String {
     match c {
+        Condition::Header { field, test, value } => format!("{} “{value}”", field.label(*test)),
         Condition::From(x) => format!("From {x}"),
         Condition::To(x) => format!("To {x}"),
         Condition::Subject(x) => format!("The subject has “{x}”"),
         Condition::Words(x) => format!("It mentions “{x}”"),
+        Condition::Body(x) => format!("The body contains “{x}”"),
         Condition::Kind(k) => k.name().to_owned(),
         Condition::List => "Sent to a mailing list".to_owned(),
         Condition::Attachment => "It has a file attached".to_owned(),
@@ -914,24 +1036,30 @@ pub fn describe_when(c: &Condition) -> String {
 /// An action as one line after "Then": "Label Receipts", "Mark done".
 pub fn describe_action(a: &Action) -> String {
     match a {
+        Action::Move(x) => format!("Move to {x}"),
         Action::Label(x) => format!("Label {x}"),
         Action::Done => "Mark done".to_owned(),
         Action::Star => "Star".to_owned(),
         Action::Read => "Mark as read".to_owned(),
         Action::Remind(x) => format!("Remind me {x}"),
+        Action::Important => "Move to Important".to_owned(),
         Action::Quiet => "Move to Other".to_owned(),
+        Action::TrashExpired => "Trash expired offers".to_owned(),
     }
 }
 
 /// What an action did, for the list of what rules did lately: "Labeled Receipts", "Marked done".
 pub fn describe_did(a: &Action) -> String {
     match a {
+        Action::Move(x) => format!("Moved to {x}"),
         Action::Label(x) => format!("Labeled {x}"),
         Action::Done => "Marked done".to_owned(),
         Action::Star => "Starred".to_owned(),
         Action::Read => "Marked as read".to_owned(),
         Action::Remind(x) => format!("Reminder {x}"),
+        Action::Important => "Moved to Important".to_owned(),
         Action::Quiet => "Moved to Other".to_owned(),
+        Action::TrashExpired => "Trashed expired offers".to_owned(),
     }
 }
 
@@ -956,6 +1084,10 @@ pub enum RuleProblem {
     /// It has no condition, so it would match nothing (never everything).
     NoCondition,
     NoAction,
+    /// One rule can't put mail in two different splits.
+    SplitConflict,
+    /// Snooze and split changes affect the entire conversation.
+    ConversationAction,
     /// A condition or action has no words where it needs them ("From" with nothing after it).
     Empty,
     /// A reminder's words aren't a time ahead.
@@ -972,8 +1104,14 @@ pub fn problem(rule: &Rule, when_ok: impl Fn(&str) -> bool) -> Option<RuleProble
     if rule.then.is_empty() {
         return Some(RuleProblem::NoAction);
     }
-    let empty_when = rule.when.iter().any(|c| matches!(c, Condition::From(x) | Condition::To(x) | Condition::Subject(x) | Condition::Words(x) if blank(x)));
-    let empty_then = rule.then.iter().any(|a| matches!(a, Action::Label(x) | Action::Remind(x) if blank(x)));
+    if rule.then.contains(&Action::Important) && rule.then.contains(&Action::Quiet) {
+        return Some(RuleProblem::SplitConflict);
+    }
+    if rule.message_only && rule.then.iter().any(|a| matches!(a, Action::Quiet | Action::Important | Action::Remind(_))) {
+        return Some(RuleProblem::ConversationAction);
+    }
+    let empty_when = rule.when.iter().any(|c| matches!(c, Condition::Header { value: x, .. } | Condition::From(x) | Condition::To(x) | Condition::Subject(x) | Condition::Words(x) | Condition::Body(x) if blank(x)));
+    let empty_then = rule.then.iter().any(|a| matches!(a, Action::Move(x) | Action::Label(x) | Action::Remind(x) if blank(x)));
     if empty_when || empty_then {
         return Some(RuleProblem::Empty);
     }
@@ -981,6 +1119,30 @@ pub fn problem(rule: &Rule, when_ok: impl Fn(&str) -> bool) -> Option<RuleProble
         return Some(RuleProblem::NotATime);
     }
     None
+}
+
+pub const EXPIRED_OFFERS_ID: &str = "builtin-expired-offers";
+
+pub fn expired_offers(on: bool) -> Rule {
+    Rule {
+        id: EXPIRED_OFFERS_ID.to_owned(),
+        when: vec![Condition::Kind(MailKind::Promotion)],
+        then: vec![Action::TrashExpired],
+        on,
+        revision: 1,
+        ..Rule::default()
+    }
+}
+
+impl Rule {
+    /// This switch cannot be turned into a general-purpose delete rule, or
+    /// run immediately on existing mail. Its only input is a new arrival.
+    pub fn expires_offers(&self) -> bool {
+        self.id == EXPIRED_OFFERS_ID && self.account.is_none() && self.said.is_empty()
+            && self.name.is_empty() && !self.message_only
+            && self.when == [Condition::Kind(MailKind::Promotion)]
+            && self.then == [Action::TrashExpired]
+    }
 }
 
 /// Built-in Autopilot template id for the deterministic cold-sales outreach rule.
@@ -991,6 +1153,8 @@ pub const COLD_SALES_TEMPLATE_ID: &str = "builtin-quiet-cold-sales";
 pub fn cold_sales_template(on: bool) -> Rule {
     Rule {
         id: COLD_SALES_TEMPLATE_ID.to_owned(),
+        name: String::new(),
+        message_only: false,
         said: "Quiet cold sales outreach".to_owned(),
         when: vec![Condition::Outreach],
         then: vec![Action::Quiet],
@@ -1054,11 +1218,7 @@ const SALES_MAILERS: &[&str] = &[
 const OUTREACH_OPT_OUT: &[&str] = &[
     "opt out of future emails",
     "opt-out of future emails",
-    "opt out of receiving",
-    "stop receiving these emails",
     "stop receiving emails from me",
-    "stop receiving",
-    "unsubscribe from future emails",
     "let me know if you'd rather not hear",
     "let me know if you prefer not to hear",
     "if you'd rather not hear from me",
@@ -1066,11 +1226,15 @@ const OUTREACH_OPT_OUT: &[&str] = &[
     "reply stop",
     "reply \"stop\"",
     "reply 'stop'",
-    "remove me from your list",
-    "no longer want to receive",
-    "not the right person",
-    "click here to opt out",
     "prefer not to be contacted",
+];
+
+const GENERIC_OPT_OUT: &[&str] = &[
+    "opt out of receiving",
+    "stop receiving",
+    "unsubscribe from future emails",
+    "no longer want to receive",
+    "click here to opt out",
 ];
 
 /// Cold-outreach pitch phrases (only ever used alongside opt-out or tracking pixel, never alone).
@@ -1090,37 +1254,39 @@ const COLD_PITCH_CUES: &[&str] = &[
     "open to a brief",
 ];
 
-/// Pure deterministic cold-sales outreach classifier (zero AI).
-///
-/// Requires a first-time external sender (0 prior replies, not same org) PLUS either:
-/// - a known outbound sales sequencer header/mailer (Apollo, Outreach, Salesloft, Instantly, Smartlead, etc.), OR
-/// - an outreach opt-out phrase ("opt out of future emails", "stop receiving", etc.), OR
-/// - a tracking pixel combined with a cold-outreach pitch cue.
+/// A named tool in someone's message is not evidence that it sent the mail.
+/// Use sequencer header names or whole domains, including subdomains.
+fn sales_mailer(headers: &str) -> bool {
+    let fields = headers.to_ascii_lowercase();
+    let named = fields.lines().filter_map(|line| line.split_once(':')).any(|(name, _)| {
+        SALES_MAILERS.iter().any(|sig| sig.starts_with("x-") && name.trim_start().starts_with(sig))
+    });
+    named || fields.split('@').skip(1).any(|part| {
+        let domain = part.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-')).next().unwrap_or_default();
+        SALES_MAILERS.iter().any(|sig| !sig.starts_with("x-")
+            && (domain == *sig || domain.strip_suffix(sig).is_some_and(|before| before.ends_with('.'))))
+    })
+}
+
+/// Match a sender's own opt-out, not a delivery footer or an ordinary
+/// sentence like “I’m not the right person”. Generic opt-outs need a pitch.
 pub fn is_cold_outreach(s: &OutreachSignals) -> bool {
-    if s.prior_reply || s.same_org {
+    if s.prior_reply || s.same_org || inbox_core::signin::intent(&s.subject, &s.text) {
         return false;
     }
-    let headers = s.headers.to_ascii_lowercase();
-    let from = s.from_address.to_ascii_lowercase();
+    if sales_mailer(&s.headers) {
+        return true;
+    }
     let subject = s.subject.to_ascii_lowercase();
-    let text = s.text.to_ascii_lowercase();
-
-    let sales_mailer = SALES_MAILERS
-        .iter()
-        .any(|sig| headers.contains(sig) || from.contains(sig) || text.contains(sig));
-    if sales_mailer {
+    let text = s.text.to_ascii_lowercase().replace(['‘', '’'], "'").replace(['“', '”'], "\"");
+    let phrase = |p: &&str| text.match_indices(p).any(|(start, hit)| {
+        !text[..start].ends_with(char::is_alphanumeric) && !text[start + hit.len()..].starts_with(char::is_alphanumeric)
+    });
+    if OUTREACH_OPT_OUT.iter().any(phrase) {
         return true;
     }
-
-    let opt_out = OUTREACH_OPT_OUT.iter().any(|p| text.contains(p));
-    if opt_out {
-        return true;
-    }
-
-    let pitch = COLD_PITCH_CUES
-        .iter()
-        .any(|p| subject.contains(p) || text.contains(p));
-    s.has_tracking_pixel && pitch
+    let pitch = COLD_PITCH_CUES.iter().any(|p| subject.contains(p) || text.contains(p));
+    pitch && (s.has_tracking_pixel || GENERIC_OPT_OUT.iter().any(phrase))
 }
 
 #[cfg(test)]

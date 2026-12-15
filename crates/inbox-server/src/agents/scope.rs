@@ -80,11 +80,11 @@ fn policy(name: &str) -> Policy {
     match name {
         "status" => Policy::Status,
         "list_mailboxes" | "split_counts" => Policy::Places,
-        "list_conversations" | "search_mail" | "search_messages" | "new_mail" | "events_list" => Policy::Rows,
+        "list_conversations" | "search_mail" | "search_messages" | "new_mail" | "events_list" | "list_tasks" | "list_agenda" | "list_pinned" | "list_watched_threads" => Policy::Rows,
         "read_conversation" | "reply" | "forward" => Policy::Conversation,
         "read_message" | "list_message_links" | "list_attachments" | "read_attachment" | "save_attachments" | "save_message_eml" | "snooze_conversation" | "unsnooze_conversation" | "mute_conversation"
-        | "set_follow_up" | "cancel_follow_up" | "unsubscribe" => Policy::Keyed,
-        "account_state" | "list_identities" | "sync_account" => Policy::Account,
+        | "set_follow_up" | "cancel_follow_up" | "unsubscribe" | "set_task" | "complete_task" | "watch_thread" => Policy::Keyed,
+        "account_state" | "list_identities" | "sync_account" | "read_morning_brief" => Policy::Account,
         "update_conversations" => Policy::Update,
         "write_draft" | "send_email" => Policy::Write,
         "send_draft" | "send_later" | "attach_bytes" | "attach_file" | "discard_draft" | "read_draft" | "remove_attachment" => Policy::OwnDraft,
@@ -248,6 +248,11 @@ impl<'a> Guard<'a> {
                         Err(Fault::Invalid) if scope != "@everywhere" => break,
                         Ok(_) | Err(_) => return None,
                     };
+                    // An unrecognized folder or category matches no rows. It
+                    // cannot establish that the agent may see everything.
+                    if !page.rejected.is_empty() {
+                        return None;
+                    }
                     found.extend(page.hits.iter().map(|hit| (hit.row.key.account.clone(), hit.row.key.id.clone())));
                     after = page.next;
                     pages += 1;
@@ -322,8 +327,9 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
             if matches!(name, "search_mail" | "search_messages") {
                 arguments["remote"] = json!(false);
             }
+            let limit = arguments["limit"].as_u64().unwrap_or(100) as usize;
             let mut result = tools::dispatch(served, agents, caller, name, arguments).await?;
-            if let Err(refused) = rows(&guard, name, &mut result).await {
+            if let Err(refused) = rows(&guard, name, limit, &mut result).await {
                 return Ok(refused);
             }
             Ok(result)
@@ -353,10 +359,34 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
             if wrote(content) || content["messages"].as_array().is_some_and(|messages| messages.iter().any(wrote)) {
                 return Ok(none(caller));
             }
-            remember(agents, caller, &result);
-            if name == "read_conversation" {
-                rebuild(&mut result, |content| content["scoped"] = json!(true));
+            if matches!(name, "read_conversation" | "read_message") {
+                // A visible reply doesn't grant access to a separate conversation
+                // it references. Check the other side before emitting any of it.
+                let sources = std::iter::once(content).chain(content["messages"].as_array().into_iter().flatten())
+                    .filter_map(|m| m["reply_context"]["conversation"].as_str())
+                    .map(|id| Key::new(&key.account, id)).collect::<Vec<_>>();
+                let allowed = match guard.visible(&sources).await {
+                    Ok(rows) => rows,
+                    Err(refused) => return Ok(refused),
+                };
+                rebuild(&mut result, |content| {
+                    let filter = |m: &mut Value| {
+                        let Some(ctx) = m.get_mut("reply_context") else { return };
+                        if !sources.iter().zip(&allowed).any(|(k, ok)| *ok && ctx["conversation"] == k.id) {
+                            if let Some(row) = m.as_object_mut() { row.remove("reply_context"); }
+                        } else if let Some(prior) = ctx["previously_included"].as_array_mut() {
+                            prior.retain(|v| v.as_str().is_some_and(|a| !scope.blocks_sender(a)));
+                        }
+                    };
+                    if name == "read_conversation" {
+                        content["scoped"] = json!(true);
+                        if let Some(rows) = content["messages"].as_array_mut() { rows.iter_mut().for_each(filter); }
+                    } else {
+                        filter(content);
+                    }
+                });
             }
+            remember(agents, caller, &result);
             Ok(result)
         }
         Policy::Account => {
@@ -476,7 +506,63 @@ async fn update(served: &Served, agents: &Agents, caller: &Caller, guard: &Guard
 }
 
 /// Cuts a listing tool's rows to the ones the client may see, and takes out what counts them.
-async fn rows(guard: &Guard<'_>, name: &str, result: &mut Value) -> Result<(), Value> {
+async fn rows(guard: &Guard<'_>, name: &str, limit: usize, result: &mut Value) -> Result<(), Value> {
+    if matches!(name, "list_pinned" | "list_watched_threads") {
+        let Some(answer) = result.get("structuredContent").and_then(|c| c.get("answer")) else { return Ok(()) };
+        let field = if name == "list_pinned" { "Pinned" } else { "Watched" };
+        let keys: Vec<Key> = serde_json::from_value(answer[field].clone()).map_err(|_| refusal("Couldn't check these conversations."))?;
+        let mut kept = Vec::new();
+        for page in keys.chunks(200) {
+            let visible = guard.visible(page).await?;
+            kept.extend(page.iter().zip(visible).filter_map(|(key, show)| show.then_some(key)));
+        }
+        rebuild(result, |content| content["answer"] = json!({(field): kept}));
+        return Ok(());
+    }
+    // A full page may contain only hidden tasks. Fill it from the following
+    // pages so the caller can advance by the last *visible* revision. Never
+    // return a hidden conversation, cursor or count.
+    if name == "list_tasks" {
+        let Some(answer) = result.get("structuredContent").and_then(|c| c.get("answer")) else { return Ok(()) };
+        let unsure = || refusal("Couldn't check these tasks.");
+        let mut page: Vec<inbox_api::TaskRow> = serde_json::from_value(answer["Tasks"].clone()).map_err(|_| unsure())?;
+        let mut kept = Vec::new();
+        let mut size = limit;
+        for n in 0..PAGES {
+            let full = page.len() == size;
+            let keys = page.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+            let seen = guard.visible(&keys).await?;
+            let next = page.last().map(|r| (r.key.account.clone(), r.task.revision));
+            kept.extend(page.into_iter().zip(seen).filter(|(_, show)| *show).map(|(r, _)| r).take(limit - kept.len()));
+            if kept.len() == limit || !full { break; }
+            if n + 1 == PAGES { return Err(unsure()); }
+            let (account, after) = next.ok_or_else(unsure)?;
+            size = 200;
+            page = match ask(guard.served, Command::Tasks { account, after, limit: size }).await {
+                Ok(Answer::Tasks(rows)) => rows,
+                _ => return Err(unsure()),
+            };
+        }
+        rebuild(result, |content| {
+            content["answer"] = json!({"Tasks": kept});
+            content["scoped"] = json!(true);
+        });
+        return Ok(());
+    }
+    // Never pass through Agenda's pending invitation message IDs or totals.
+    if name == "list_agenda" {
+        let Some(answer) = result.get("structuredContent").and_then(|c| c.get("answer")) else { return Ok(()) };
+        let Some(items) = answer["Agenda"]["items"].as_array() else { return Err(refusal("Couldn't check this mail.")) };
+        let keys = items.iter().map(|r| serde_json::from_value::<Key>(r["key"].clone()))
+            .collect::<Result<Vec<_>, _>>().map_err(|_| refusal("Couldn't check this mail."))?;
+        let seen = guard.visible(&keys).await?;
+        let kept: Vec<_> = items.iter().zip(seen).filter(|(_, show)| *show).map(|(r, _)| r.clone()).collect();
+        rebuild(result, |content| {
+            content["answer"] = json!({"Agenda": {"items": kept}});
+            content["scoped"] = json!(true);
+        });
+        return Ok(());
+    }
     let list = match name {
         "list_conversations" | "search_mail" => "conversations",
         "search_messages" | "new_mail" => "messages",

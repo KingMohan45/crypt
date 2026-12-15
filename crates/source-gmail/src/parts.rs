@@ -54,6 +54,36 @@ fn invalid(reason: &'static str) -> Error {
     ))
 }
 impl Node {
+    fn attached(&self) -> bool {
+        self.filename.as_deref().is_some_and(|v| !v.is_empty())
+            || self.header("Content-Disposition").is_some_and(|d| {
+                d.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("attachment")
+            })
+    }
+
+    fn expanded_message(&self) -> bool {
+        !self.parts.is_empty() && self.mime_type.eq_ignore_ascii_case("message/rfc822")
+    }
+
+    /// Record ordinal and sibling count at every step, so the raw parser
+    /// must agree with Gmail about which part was selected.
+    fn locate<'a>(&'a self, id: &str, path: &mut Vec<(usize, usize)>) -> Option<&'a Node> {
+        if self.part_id == id {
+            return Some(self);
+        }
+        if path.len() == 16 {
+            return None;
+        }
+        for (i, child) in self.parts.iter().enumerate() {
+            path.push((i, self.parts.len()));
+            if let Some(found) = child.locate(id, path) {
+                return Some(found);
+            }
+            path.pop();
+        }
+        None
+    }
+
     pub(crate) fn header(&self, key: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -403,11 +433,13 @@ pub(crate) async fn materialize(
     let mut wanted = std::collections::BTreeSet::new();
     let mut inline_cid_depths = BTreeSet::new();
     let mut unsafe_depths = std::collections::BTreeSet::new();
-    let mut scan = vec![(&tree, 0usize, false)];
+    let mut scan = vec![(&tree, 0usize, false, false)];
+    let mut preview: Option<(String, usize, bool)> = None;
+    let mut has_body = false;
     let mut max_depth = 0;
     let mut visited = 0;
     let mut ids = BTreeSet::new();
-    while let Some((n, d, parent_file)) = scan.pop() {
+    while let Some((n, d, parent_file, nested)) = scan.pop() {
         visited += 1;
         if !ids.insert(n.part_id.as_str()) {
             trace.set(&n.part_id, "duplicatePart");
@@ -422,27 +454,27 @@ pub(crate) async fn materialize(
             return Err(Error::Limit);
         }
         max_depth = max_depth.max(d);
-        let file = parent_file
-            || (!n.parts.is_empty() && !n.mime_type.to_ascii_lowercase().starts_with("multipart/"))
-            || n.filename.as_deref().is_some_and(|v| !v.is_empty())
-            || n.header("Content-Disposition").is_some_and(|h| {
-                h.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("attachment")
-            });
+        // Gmail expands inline forwarded mail into a MIME subtree. Keep the
+        // enclosing .eml as a file, but if the envelope has no body of its own,
+        // let its first readable nested message supply a plain-text preview.
+        let nested = nested || n.expanded_message();
+        let file = parent_file || n.attached()
+            || (!n.parts.is_empty() && !n.expanded_message() && !n.mime_type.to_ascii_lowercase().starts_with("multipart/"));
+        let text = !file && (n.mime_type.eq_ignore_ascii_case("text/plain") || n.mime_type.eq_ignore_ascii_case("text/html"));
+        if text && nested {
+            let plain = n.mime_type.eq_ignore_ascii_case("text/plain");
+            if preview.as_ref().is_none_or(|(_, _, was_plain)| plain && !was_plain) {
+                preview = Some((n.part_id.clone(), d, plain));
+            }
+        } else if text {
+            has_body = true;
+        }
         if n.parts.is_empty() && n.body.attachment_id.is_none() {
-            if !file
-                && matches!(
-                    n.mime_type.to_ascii_lowercase().as_str(),
-                    "text/html" | "text/plain"
-                )
-            {
-                if !combined && !(fast && d == 0 && root_data.is_some()) {
+            if text {
+                if !nested && !combined && !(fast && d == 0 && root_data.is_some()) {
                     wanted.insert(d);
                 }
-            } else if !parent_file
+            } else if !parent_file && !nested
                 && inbox_mail::html_body::raster(&n.mime_type.to_ascii_lowercase())
                 && n.header("Content-ID")
                     .and_then(inbox_mail::html_body::cid)
@@ -454,7 +486,11 @@ pub(crate) async fn materialize(
                 unsafe_depths.insert(d);
             }
         }
-        scan.extend(n.parts.iter().map(|p| (p, d + 1, file)));
+        scan.extend(n.parts.iter().rev().map(|p| (p, d + 1, file, nested)));
+    }
+    let preview = preview.filter(|(_, d, _)| !has_body && (combined || (!unsafe_depths.contains(d) && !inline_cid_depths.contains(d))));
+    if !combined && let Some((_, depth, _)) = &preview {
+        wanted.insert(*depth);
     }
     if !demand && !wanted.is_disjoint(&inline_cid_depths) {
         return Err(Error::Limit);
@@ -496,14 +532,21 @@ pub(crate) async fn materialize(
             return Err(Error::Limit);
         }
         let mime = n.mime_type.to_ascii_lowercase();
-        let attachment = n.filename.as_deref().is_some_and(|v| !v.is_empty())
-            || n.header("Content-Disposition").is_some_and(|d| {
-                d.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("attachment")
-            });
+        let attachment = n.attached();
+        let expanded = n.expanded_message();
+        if expanded && !attachment && let Some((id, d, _)) = &preview {
+            // Don't expose siblings, named attachments, nested markup or CID
+            // images as the outer message's own content.
+            let mut inside = std::mem::take(&mut n.parts);
+            while let Some(child) = inside.pop() {
+                if child.part_id == *id {
+                    stack.push((child, *d));
+                    break;
+                }
+                inside.extend(child.parts);
+            }
+        }
+        let inner = preview.as_ref().is_some_and(|(id, _, _)| n.part_id == *id);
         if !attachment && mime.starts_with("multipart/") {
             stack.extend(n.parts.into_iter().rev().map(|p| (p, depth + 1)));
             continue;
@@ -518,8 +561,8 @@ pub(crate) async fn materialize(
             .header("Content-Type")
             .and_then(inbox_mail::html_body::charset);
         let mut part = Part {
-            // Gmail gives each part's decoded size.
-            size_estimated: false,
+            // An expanded .eml has no declared file size until downloaded.
+            size_estimated: expanded && n.body.size == 0,
             cid: cid.clone(),
             charset: charset.clone(),
             key: format!("gpart:{}", n.part_id),
@@ -597,7 +640,7 @@ pub(crate) async fn materialize(
             }
             part.bytes = bytes.len() as u64;
             let t = inbox_mail::html_body::gmail_decode(&bytes, charset.as_deref());
-            if mime == "text/html" {
+            if !inner && mime == "text/html" {
                 refs.extend(inbox_mail::html_body::references(&t));
             }
             let display = if mime == "text/html" {
@@ -615,13 +658,20 @@ pub(crate) async fn materialize(
                     "none"
                 },
             );
-            let used = bytes.len() + display.len();
+            let used = if inner && mime == "text/html" { 2 * display.len() } else { bytes.len() + display.len() };
             if used > budget {
                 trace.set(&n.part_id, "byteLimit");
                 return Err(Error::Limit);
             }
             budget -= used;
-            Some((bytes, display))
+            if inner && mime == "text/html" {
+                part.media_type = "text/plain".into();
+                part.charset = Some("utf-8".into());
+                part.bytes = display.len() as u64;
+                Some((display.as_bytes().to_vec(), display))
+            } else {
+                Some((bytes, display))
+            }
         } else {
             None
         };
@@ -776,18 +826,57 @@ fn attachment_key(s: &str) -> Result<&str> {
     }
 }
 
+/// Unlike a leaf, an expanded message/rfc822 part has no body.data or
+/// attachmentId. Only a request for the file reads the bounded original.
+/// Follow its exact multipart path and return the sender's bytes, including
+/// headers and MIME boundaries. Never substitute the outer message.
+async fn enclosed(api: &Api, id: &str, path: &[(usize, usize)], cap: usize) -> Result<Vec<u8>> {
+    let raw = original(api, id, cap).await?;
+    let mail = mail_parser::MessageParser::new().parse(&raw).ok_or(Error::Protocol)?;
+    let mut part = mail.root_part();
+    for &(index, siblings) in path {
+        if part.children().len() != siblings {
+            return Err(invalid("messagePartPath"));
+        }
+        part = part.children().nth(index).ok_or_else(|| invalid("messagePartPath"))?;
+    }
+    if !part.is_content_type("message", "rfc822") {
+        return Err(invalid("messagePartType"));
+    }
+    let (bytes, errors) = part.decoded_checked();
+    if !errors.is_empty() || bytes.is_empty() {
+        return Err(invalid("messagePartData"));
+    }
+    if bytes.len() > cap {
+        return Err(Error::Limit);
+    }
+    Ok(bytes.into_owned())
+}
+
+pub(crate) async fn original(api: &Api, id: &str, cap: usize) -> Result<Vec<u8>> {
+    // format=raw: 60 units; a get never marks the message read.
+    let r: crate::Raw = api
+        .get(&format!("messages/{}", valid(id)?), &query(&[("format", "raw"), ("fields", "raw")]), 60, cap / 3 * 4 + 64 * 1024)
+        .await?;
+    let bytes = URL_SAFE_NO_PAD.decode(r.raw.trim_end_matches('=')).map_err(|_| Error::Protocol)?;
+    if bytes.len() > cap {
+        return Err(Error::Limit);
+    }
+    Ok(bytes)
+}
+
 /// The decoded bytes of one part ("gpart:ID"), whatever its type: find it in a data-free
 /// structure read, then read its data (the attachment endpoint for large parts, the part's own
 /// depth for small ones). Refuses parts larger than the cap.
 pub(crate) async fn part_bytes(api: &Api, id: &str, key: &str, cap: usize) -> Result<Vec<u8>> {
     let part_id = key.strip_prefix("gpart:").ok_or(Error::Gone)?;
-    if part_id.is_empty() || part_id.len() > 128 || !part_id.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if part_id.len() > 128 || !part_id.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return Err(Error::Gone);
     }
     let path = format!("messages/{}", valid(id)?);
     let mut sel = String::new();
     for _ in 0..=16 {
-        sel = if sel.is_empty() { "partId,body(size,attachmentId)".into() } else { format!("partId,body(size,attachmentId),parts({sel})") };
+        sel = if sel.is_empty() { "partId,mimeType,body(size,attachmentId)".into() } else { format!("partId,mimeType,body(size,attachmentId),parts({sel})") };
     }
     let m: Message = api
         .get(&path, &query(&[("format", "full"), ("fields", &format!("id,threadId,payload({sel})"))]), 60, 4 * 1024 * 1024)
@@ -795,24 +884,22 @@ pub(crate) async fn part_bytes(api: &Api, id: &str, key: &str, cap: usize) -> Re
     if m.id != id {
         return Err(Error::Protocol);
     }
-    let mut stack = vec![(m.payload.ok_or_else(|| invalid("missingPayload"))?, 0usize)];
-    let mut target = None;
-    while let Some((n, d)) = stack.pop() {
-        if d > 32 {
-            return Err(Error::Limit);
-        }
-        if n.part_id == part_id {
-            target = Some((n.body, d));
-            break;
-        }
-        stack.extend(n.parts.into_iter().map(|p| (p, d + 1)));
+    let tree = m.payload.ok_or_else(|| invalid("missingPayload"))?;
+    let mut route = Vec::new();
+    let n = tree.locate(part_id, &mut route).ok_or(Error::Gone)?;
+    if n.expanded_message() && n.body.attachment_id.is_none() {
+        return enclosed(api, id, &route, cap).await;
     }
-    let (body, depth) = target.ok_or(Error::Gone)?;
+    if part_id.is_empty() && n.body.attachment_id.is_none() {
+        return Err(Error::Gone);
+    }
+    let depth = route.len();
+    let body = &n.body;
     if body.size as usize > cap {
         return Err(Error::Limit);
     }
     let (data, aid) = if body.attachment_id.is_some() {
-        (None, body.attachment_id)
+        (None, body.attachment_id.clone())
     } else {
         let got = depth_data(api, &path, id, &BTreeSet::from([depth]), depth, cap).await?;
         let b = got.into_iter().find(|(k, _)| k == part_id).map(|(_, b)| b).unwrap_or_default();
@@ -824,14 +911,18 @@ pub(crate) async fn part_bytes(api: &Api, id: &str, key: &str, cap: usize) -> Re
             let b: Body = api
                 .get(&format!("{path}/attachments/{}", attachment_key(&aid)?), &query(&[("fields", "data,size")]), 20, cap.div_ceil(3) * 4 + 16384)
                 .await?;
-            b.data.unwrap_or_default()
+            b.data.or_else(|| (body.size == 0 && b.size == 0).then(String::new)).ok_or_else(|| invalid("missingPartData"))?
         }
-        (None, None) => String::new(),
+        (None, None) if body.size == 0 => String::new(),
+        (None, None) => return Err(invalid("missingPartData")),
     };
     let bytes = URL_SAFE_NO_PAD
         .decode(data.trim_end_matches('='))
         .or_else(|_| URL_SAFE.decode(&data))
         .map_err(|_| invalid("partData"))?;
+    if bytes.is_empty() && body.size > 0 {
+        return Err(invalid("missingPartData"));
+    }
     if bytes.len() > cap {
         return Err(Error::Limit);
     }

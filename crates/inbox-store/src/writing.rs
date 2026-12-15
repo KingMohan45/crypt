@@ -61,6 +61,13 @@ const BODY: &str = "(SELECT p.readable FROM parts p WHERE (p.a,p.entry)=(e.a,e.i
 /// SQL: message `e` is in Spam or Trash (as verdict.rs leaves them out).
 const PUT_AWAY: &str = "EXISTS(SELECT 1 FROM memberships jm CROSS JOIN collections jb ON (jb.a,jb.id)=(jm.a,jm.box) WHERE (jm.a,jm.entry)=(e.a,e.id) AND jb.role IN ('junk','trash'))";
 impl Store {
+    fn writing_addresses(&self, a: &str) -> Result<Vec<String>> {
+        Ok(self.verified_addresses(a)?
+            .into_iter()
+            .map(|v| v.trim().to_lowercase())
+            .filter(|v| !v.is_empty())
+            .collect())
+    }
     /// What a reply to the conversation's message is written from: its messages oldest first, the
     /// person it is from and the others on it. Without a conversation, the person alone.
     pub fn writing_context(
@@ -69,11 +76,7 @@ impl Store {
         conversation: Option<&str>,
         message: Option<&str>,
     ) -> Result<Context> {
-        let own: Vec<String> = self.own_addresses(a)?
-            .into_iter()
-            .map(|v| v.trim().to_lowercase())
-            .filter(|v| !v.is_empty())
-            .collect();
+        let own = self.writing_addresses(a)?;
         let me_address = self
             .db
             .prepare_cached("SELECT endpoint FROM accounts WHERE id=?1")?
@@ -223,22 +226,16 @@ impl Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let own: Vec<String> = self.own_addresses(a)?
-            .into_iter()
-            .map(|v| v.trim().to_lowercase())
-            .filter(|v| !v.is_empty())
-            .collect();
+        let own = self.writing_addresses(a)?;
         let mine = json_list(&own)?;
         let theirs = json_list(to)?;
-        // A Sent collection's messages come from its index; without one the account's own
-        // addresses on every message find them.
+        // Sent is a search scope, not proof of authorship: anyone's mail can be moved there.
+        // Require an address of this account before ranking or reading example bodies.
         let sent = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM collections WHERE a=?1 AND role='sent')",
             [a],
             |r| r.get::<_, bool>(0),
         )?;
-        // The step's own parameter: ?3 with a Sent collection, else ?4 after its own addresses.
-        let step = if sent { "?3" } else { "?4" };
         let mut seen = BTreeSet::new();
         let mut examples = Vec::new();
         // To someone being written to, newest first.
@@ -246,10 +243,10 @@ impl Store {
             let sql = candidates(
                 sent,
                 false,
-                &format!("AND EXISTS(SELECT 1 FROM recipients r WHERE (r.a,r.entry)=(e.a,e.id) AND r.endpoint IS NOT NULL AND lower(r.endpoint) IN (SELECT lower(value) FROM json_each({step})))"),
+                "AND EXISTS(SELECT 1 FROM recipients r WHERE (r.a,r.entry)=(e.a,e.id) AND r.endpoint IS NOT NULL AND lower(r.endpoint) IN (SELECT lower(value) FROM json_each(?4)))",
                 "e.date_ms DESC,e.id DESC",
             );
-            let rows = self.step_rows(&sql, sent, a, &mine, except, Some(theirs.as_str()))?;
+            let rows = self.step_rows(&sql, a, &mine, except, Some(theirs.as_str()))?;
             self.keep_examples(a, rows, limit, &mut seen, &mut examples)?;
         }
         // Like this one: its words, ranked (a nicety: never an error), when there's room left.
@@ -265,10 +262,10 @@ impl Store {
                 .unwrap_or(false)
         {
             let sql = format!(
-                "WITH hit AS MATERIALIZED (SELECT rowid,bm25(mail_fts,40.0,8.0,30.0,1.0) r FROM mail_fts WHERE mail_fts MATCH {step} ORDER BY r LIMIT 200) {}",
+                "WITH hit AS MATERIALIZED (SELECT rowid,bm25(mail_fts,40.0,8.0,30.0,1.0) r FROM mail_fts WHERE mail_fts MATCH ?4 ORDER BY r LIMIT 200) {}",
                 candidates(sent, true, "", "hit.r")
             );
-            if let Ok(rows) = self.step_rows(&sql, sent, a, &mine, except, Some(expr.as_str())) {
+            if let Ok(rows) = self.step_rows(&sql, a, &mine, except, Some(expr.as_str())) {
                 self.keep_examples(a, rows, limit, &mut seen, &mut examples)?;
             }
         }
@@ -280,7 +277,7 @@ impl Store {
                 "",
                 "(lower(coalesce(h.subject,c.title,'')) LIKE 're:%' OR EXISTS(SELECT 1 FROM entries o WHERE o.a=e.a AND o.conversation=e.conversation AND o.row_id<>e.row_id)) DESC,e.date_ms DESC,e.id DESC",
             );
-            let rows = self.step_rows(&sql, sent, a, &mine, except, None)?;
+            let rows = self.step_rows(&sql, a, &mine, except, None)?;
             self.keep_examples(a, rows, limit, &mut seen, &mut examples)?;
         }
         Ok(examples)
@@ -289,12 +286,7 @@ impl Store {
     /// settle: someone else's, addressed To one of the account's own addresses, not from a program or
     /// a list, with a '?' in its own words and at most 1,500 characters of them. Its entry id.
     pub fn invites_reply(&self, a: &str, conversation: &str) -> Result<Option<String>> {
-        let own: Vec<String> = self
-            .own_addresses(a)?
-            .into_iter()
-            .map(|v| v.trim().to_lowercase())
-            .filter(|v| !v.is_empty())
-            .collect();
+        let own = self.writing_addresses(a)?;
         let sql = format!(
             "SELECT e.id,e.endpoint,coalesce({BODY},e.preview)
      FROM entries e
@@ -357,11 +349,10 @@ impl Store {
         Ok(Some(entry))
     }
     /// One style_examples step's rows: ?1 the account, ?2 the conversation left out, then its own
-    /// addresses (only without a Sent collection) and the step's own.
+    /// addresses and the step's own.
     fn step_rows(
         &self,
         sql: &str,
-        sent: bool,
         a: &str,
         mine: &str,
         except: Option<&str>,
@@ -371,10 +362,8 @@ impl Store {
         let mut args = vec![
             Value::Text(a.to_string()),
             except.map_or(Value::Null, |v| Value::Text(v.to_string())),
+            Value::Text(mine.to_string()),
         ];
-        if !sent {
-            args.push(Value::Text(mine.to_string()));
-        }
         if let Some(step) = step {
             args.push(Value::Text(step.to_string()));
         }
@@ -519,11 +508,8 @@ fn search_expr(text: &str) -> Option<String> {
 }
 /// SQL: the messages style_examples may pick from: what the person sent, with text here (its
 /// body, else its preview), not a draft, not in Spam or Trash, not in the conversation left out.
-/// The bodies themselves are read for the rows kept alone. With a Sent collection the query
-/// starts from it (its
-/// index finds its messages), else from every message of an own address. `hits` joins the rows to
-/// a `hit` CTE of search matches. ?1: the account, ?2: the conversation left out. Without a Sent
-/// collection ?3 is its own addresses (JSON) and ?4 the step's own; with one the step's own is ?3.
+/// Start from Sent's index when available. `hits` joins to the ranked search matches.
+/// ?1: account, ?2: excluded conversation, ?3: verified addresses, ?4: recipient list or words.
 fn candidates(sent: bool, hits: bool, extra: &str, order: &str) -> String {
     let from = match (sent, hits) {
         (true, false) => "collections b INDEXED BY by_role JOIN memberships m INDEXED BY in_scope ON (m.a,m.box)=(b.a,b.id) JOIN entries e ON (e.a,e.id)=(m.a,m.entry)",
@@ -531,16 +517,13 @@ fn candidates(sent: bool, hits: bool, extra: &str, order: &str) -> String {
         (false, false) => "entries e",
         (false, true) => "hit CROSS JOIN entries e ON e.row_id=hit.rowid",
     };
-    let within = if sent {
-        "b.a=?1 AND b.role='sent'"
-    } else {
-        "e.a=?1 AND lower(coalesce(e.endpoint,'')) IN (SELECT lower(value) FROM json_each(?3))"
-    };
+    let within = if sent { "b.a=?1 AND b.role='sent'" } else { "e.a=?1" };
     format!(
         "SELECT e.id,coalesce(h.subject,c.title,''),coalesce(e.preview,'')
      FROM {from}
      LEFT JOIN compose_headers h ON (h.a,h.entry)=(e.a,e.id) LEFT JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
      WHERE {within} AND (?2 IS NULL OR e.conversation<>?2)
+       AND lower(trim(e.endpoint)) IN (SELECT value FROM json_each(?3))
        AND NOT {}
        AND (trim(coalesce(e.preview,''))<>'' OR EXISTS(SELECT 1 FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL AND p.readable IS NOT NULL))
        AND NOT {PUT_AWAY}

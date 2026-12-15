@@ -26,6 +26,8 @@ pub(super) enum Action {
     },
     /// Read one account from Directory, including its history inventory.
     Account,
+    /// The local morning snapshot alone, without granting access to other Know requests.
+    MorningBrief,
     AgentList,
     Views,
     AttachmentBytes,
@@ -305,6 +307,7 @@ pub(super) fn matches_schema(value: &Value, schema: &Value) -> bool {
         || schema["enum"].as_array().is_some_and(|vs| !vs.contains(value))
         || schema["type"].as_str().is_some_and(|t| !kind(t))
         || schema["type"].as_array().is_some_and(|ts| !ts.iter().any(|t| t.as_str().is_some_and(kind)))
+        || schema.get("not").is_some_and(|s| matches_schema(value, s))
         || schema["oneOf"].as_array().is_some_and(|ss| ss.iter().filter(|s| matches_schema(value, s)).count() != 1)
         || schema["anyOf"].as_array().is_some_and(|ss| !ss.iter().any(|s| matches_schema(value, s)))
     {
@@ -348,22 +351,15 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
     }
     match &spec.action {
         Action::Preference { key, default, write } => {
-            let result =
-                if *write { agents.preferences.update(&json!({*key: arguments["value"]}), false).await } else { agents.preferences.snapshot().await };
-            if *write && result.is_ok() {
-                if *key == "auto_archive_signin_codes"
-                    && let Some(on) = arguments["value"].as_bool()
-                {
-                    let _synced = ask(served, Command::SetAutoArchiveSignin(on)).await;
-                }
-                if *key == "keybindings_preset"
-                    && let Some(name) = arguments["value"].as_str()
-                    && let Some(preset) = inbox_core::KeymapPreset::from_id(name)
-                {
-                    let mut cfg = load_keybindings(&agents.profile);
-                    cfg.preset = preset;
-                    let _saved = save_keybindings(&agents.profile, &cfg);
-                }
+            let result = if *write {
+                agents.preferences.update(&json!({*key: arguments["value"]}), false).await
+            } else {
+                agents.preferences.snapshot().await
+            };
+            if *write && result.is_ok() && *key == "auto_archive_signin_codes"
+                && let Some(on) = arguments["value"].as_bool()
+            {
+                let _synced = ask(served, Command::SetAutoArchiveSignin(on)).await;
             }
             Ok(match result {
                 Ok(snapshot) => ok(json!({"value":snapshot["values"].get(*key).unwrap_or(default), "revision":snapshot["revision"]})),
@@ -371,15 +367,18 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
             })
         }
         Action::Keybindings { write } => {
+            let Ok(before) = read_keybindings(&agents.profile) else {
+                return Ok(refusal("Couldn’t read shortcuts."));
+            };
             if !*write {
-                let cfg = load_keybindings(&agents.profile);
+                let cfg = before;
                 return Ok(ok(json!({
                     "preset": cfg.preset.id(),
                     "overrides": cfg.overrides,
                     "resolved": cfg.resolved(),
                 })));
             }
-            let mut cfg = load_keybindings(&agents.profile);
+            let mut cfg = before.clone();
             if arguments.get("reset").and_then(Value::as_bool) == Some(true) {
                 cfg.overrides.clear();
             }
@@ -410,18 +409,43 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
                     }
                 }
             }
-            if let Err(err) = save_keybindings(&agents.profile, &cfg) {
-                return Ok(refusal(format!("Could not save keys.json: {err}")));
+            if let Some(problem) = cfg.conflict(&before) {
+                return Ok(refusal(problem.describe(inbox_core::keybindings::format_hotkey)));
             }
-            let _bumped = agents
-                .preferences
-                .update(&json!({"keybindings_preset": cfg.preset.id()}), false)
-                .await;
+            if let Err(why) = agents.preferences.set_keybindings(&before, &cfg).await {
+                return Ok(refusal(why));
+            }
             Ok(ok(json!({
                 "preset": cfg.preset.id(),
                 "overrides": cfg.overrides,
                 "resolved": cfg.resolved(),
             })))
+        }
+        Action::MorningBrief => {
+            use inbox_api::know::{Know, KnowAnswer};
+            let clock = inbox_api::LocalClock::now();
+            let account = arguments["account"].as_str().unwrap_or_default();
+            let request = Know::Morning { since_ms: clock.at(-1, 18, 0), accounts: Some(vec![account.to_owned()]) };
+            let brief = match ask(served, Command::Know(request)).await {
+                Ok(Answer::Know(KnowAnswer::Morning(brief))) => brief,
+                Ok(_) => return Ok(refusal("Couldn't read the morning brief.")),
+                Err(fault) => return Ok(refusal(fault_words(&fault))),
+            };
+            // Check every link before creating any text. Neither hidden rows
+            // nor their counts, headings or dates go into the document.
+            let keys = brief.items().map(|n| n.key.clone()).collect::<Vec<_>>();
+            let guard = super::scope::Guard::new(served, agents, &caller.scope);
+            let visible = match guard.visible(&keys).await {
+                Ok(seen) => seen,
+                Err(refused) => return Ok(refused),
+            };
+            let allowed: std::collections::HashSet<_> = keys.into_iter().zip(visible)
+                .filter_map(|(key, show)| (show && key.account == account).then_some(key)).collect();
+            let markdown = brief.markdown(&clock, |key| allowed.contains(key));
+            if markdown.len() > 400_000 {
+                return Ok(refusal("This morning brief is too large to return."));
+            }
+            Ok(ok(json!({ "markdown": markdown, "scoped": !caller.scope.is_open() })))
         }
         Action::Account => {
             let answer = match ask(served, Command::Directory).await {
@@ -551,17 +575,51 @@ async fn read_attachment(served: &Served, args: &Value) -> Result<Value, CallErr
     })
 }
 
-pub(crate) fn load_keybindings(profile: &std::path::Path) -> inbox_core::KeybindingsConfig {
-    let path = inbox_core::keybindings::file_path(profile);
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<inbox_core::KeybindingsConfig>(&bytes)
+/// Read the last complete keymap. A missing file is the first run; a damaged or
+/// inaccessible one must not be silently overwritten with defaults on edit.
+pub fn read_keybindings(profile: &std::path::Path) -> std::io::Result<inbox_core::KeybindingsConfig> {
+    match std::fs::read(inbox_core::keybindings::file_path(profile)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
             .map(inbox_core::keybindings::into_clean)
-            .unwrap_or_default(),
-        Err(_) => inbox_core::KeybindingsConfig::default(),
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e),
     }
 }
 
-pub(crate) fn save_keybindings(
+#[cfg(test)]
+fn load_keybindings(profile: &std::path::Path) -> inbox_core::KeybindingsConfig {
+    read_keybindings(profile).unwrap_or_default()
+}
+
+/// The desktop and its service can change the same file. Never let a stale
+/// editor replace the other writer's changes, or share its temporary file.
+pub(super) fn lock_keybindings(
+    profile: &std::path::Path,
+    expected: &inbox_core::KeybindingsConfig,
+) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(profile)?;
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(profile.join("keys.lock"))?;
+    lock.try_lock()?;
+    if &read_keybindings(profile)? != expected {
+        return Err(std::io::Error::other("Shortcuts changed. Reload and try again."));
+    }
+    Ok(lock)
+}
+
+pub fn replace_keybindings(
+    profile: &std::path::Path,
+    expected: &inbox_core::KeybindingsConfig,
+    next: &inbox_core::KeybindingsConfig,
+) -> std::io::Result<()> {
+    let _guard = lock_keybindings(profile, expected)?;
+    if next != expected {
+        save_keybindings(profile, next)?;
+    }
+    Ok(())
+}
+
+pub(super) fn save_keybindings(
     profile: &std::path::Path,
     cfg: &inbox_core::KeybindingsConfig,
 ) -> std::io::Result<()> {

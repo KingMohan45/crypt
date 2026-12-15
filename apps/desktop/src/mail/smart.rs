@@ -129,10 +129,9 @@ pub fn of_row(t: &Summary) -> Option<Glance> {
     })
 }
 
-/// The sign-in code a row shows: its newest message's, while that's under an hour old. None on
-/// mail the impostor guard flags: such mail gets no card, so no code of it either.
+/// Only an eligible incoming message less than an hour old can supply a row's code.
 pub fn fresh_code(mail: &Mail, t: &Summary) -> Option<String> {
-    if t.impostor.is_some() {
+    if !mail.may_offer_signin(t) {
         return None;
     }
     let age = mail.clock().now_ms - t.facts.date;

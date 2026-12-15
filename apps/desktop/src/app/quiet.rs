@@ -25,7 +25,10 @@ impl App {
     pub(super) fn quiet_answer(&mut self, p: Pending, result: Result<Answer, Fault>) {
         match (p, result) {
             (Pending::QuietList, Ok(Answer::Quiet(quiet))) => self.mail.set_quiet(quiet),
-            (Pending::Quiet, Ok(_)) => self.ask_quiet(),
+            (Pending::Quiet, Ok(_)) => {
+                self.mail.refresh_mark_search(inbox_api::ThreadMark::Muted);
+                self.ask_quiet();
+            }
             (Pending::Quiet, Err(_)) => {
                 let now = self.mail.last_now();
                 let fx = self.mail.compose_notice(NoticeKind::Failed, crate::words::QUIET_FAILED.to_owned(), None, UndoRef::None, crate::mail::NOTICE_SECS, now);

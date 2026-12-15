@@ -19,6 +19,7 @@
 mod actions;
 mod account_controls;
 mod catalog;
+pub use catalog::{read_keybindings, replace_keybindings};
 mod compose;
 mod desktop_preferences;
 mod mail_controls;
@@ -113,7 +114,7 @@ pub fn routes() -> Router<Arc<Served>> {
         .route("/api/desktop/next", get(native_controls::next))
         .route("/api/desktop/reply", post(native_controls::reply))
         .route("/api/desktop/preferences", get(desktop_preferences::get).put(desktop_preferences::put))
-        .route("/mcp", post(mcp::post).get(mcp::other).delete(mcp::delete))
+        .route("/mcp", post(mcp::post).get(mcp::get).delete(mcp::delete))
         .route("/api/agents", get(agents_get))
         .route("/api/agents/clients/{id}", put(client_put).delete(client_delete))
         .route("/api/agents/actions", get(actions::list_route))

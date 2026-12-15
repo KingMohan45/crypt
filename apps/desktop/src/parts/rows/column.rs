@@ -245,9 +245,9 @@ fn sender(k: &Kit, t: &Summary, marks: Marks, sent: bool, account: Option<&str>,
     // The account's initial (AccountMark::Initial) in a slot of its own before the name: the same
     // slot on every row where it shows, so names line up.
     let initial = initial.map(|c| row().key("account-initial").w(INITIAL).min_w(INITIAL).child(text(c.to_owned()).font(ROW_TEXT).color(i.muted)).a11y_hidden());
-    match (count, initial) {
-        (None, None) => name.key("sender").min_w(0.0),
-        (count, initial) => row().key("sender").gap(6.0).center_y().min_w(0.0).children(initial).child(name).children(count),
+    match (count, initial, super::filing_reason(k, t)) {
+        (None, None, None) => name.key("sender").min_w(0.0),
+        (count, initial, reason) => row().key("sender").gap(6.0).center_y().min_w(0.0).children(initial).child(name).children(count).children(reason),
     }
 }
 
@@ -609,6 +609,222 @@ pub fn stack_row(k: &Kit, s: &inbox_api::Stack, density: Density, state: RowStat
         .child(el().w(GAP))
         .child(text(s.senders.join(", ")).key("senders").font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink());
     frame(k, row_height(density, false), state, content).role("option").label(label)
+}
+
+/// Indentation for conversations nested under an expanded Feed sender group.
+const MEMBER_INDENT: f32 = 24.0;
+
+/// Surface for a grouped Feed row (group header or expanded child): same Detent × Strata lift and
+/// corners as `frame`, with `Transition::none()` so expand/collapse never slides rows sideways.
+fn feed_frame(k: &Kit, height: f32, state: RowState, indent: f32, content: El) -> El {
+    let i = theme::ink(k.dark);
+    let fill = match state {
+        RowState::Rest => None,
+        RowState::Selected => Some(i.selected),
+        RowState::Focused => Some(i.list_cursor),
+    };
+    let mut inner = row()
+        .key("row")
+        .w_full()
+        .h(height - 2.0 * FILL_INSET)
+        .pl(f::pad())
+        .pr(f::end() - f::inset())
+        .radius(theme::depth::row())
+        .cursor(rune::Cursor::Pointer)
+        .child(content.a11y_hidden());
+    if let Some(color) = fill {
+        inner = if state == RowState::Focused { theme::craft::lift(inner, k.dark, color) } else { inner.fill(color) };
+    }
+    col()
+        .w_full()
+        .pl(f::inset() + indent)
+        .pr(f::inset())
+        .py(FILL_INSET)
+        .child(inner)
+        .arrives_whole()
+        .transition(rune::Transition::none())
+}
+
+/// An expandable repeated-sender group row in Feed (mail/feed_groups.rs).
+pub fn feed_group_row(k: &Kit, mail: &Mail, g: &crate::mail::feed_groups::SenderGroup, look: RowLook, state: RowState) -> El {
+    let i = theme::ink(k.dark);
+    let height = row_height(look.density, look.narrow);
+    let when = mail.clock().list_date(g.newest_ms);
+    let chevron = if g.expanded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT };
+    let unread = g.unread > 0;
+    let status_words = if g.unread == g.total {
+        format!("{} unread", g.unread)
+    } else if g.unread > 0 {
+        format!("{} unread · {} total", g.unread, g.total)
+    } else {
+        format!("{} read", g.total)
+    };
+    let more_subjects = g.other_subjects.join(" · ");
+    let mut sender_name = text(g.name.clone())
+        .font(weight(ROW_TEXT, if unread { SENDER_UNREAD } else { SENDER_READ }))
+        .color(i.text)
+        .truncate()
+        .shrink();
+    if let Some(addr) = &g.address {
+        sender_name = sender_name.help(addr.clone());
+    }
+    let sender_col = row()
+        .key("sender")
+        .gap(6.0)
+        .center_y()
+        .min_w(0.0)
+        .child(sender_name)
+        .child(text(g.total.to_string()).font(ty::META).color(if g.expanded { i.muted } else { i.faint }))
+        .child(icon(chevron, 12.0).color(if g.expanded { i.text } else { i.muted }));
+
+    let account = mail.summary(&g.newest_key).and_then(|s| account_word(mail, s, look.marks && !g.mixed_accounts));
+    let word_el = account.as_deref().map(|w| text(w.to_owned()).key("account-word").font(ty::META).color(i.muted).a11y_hidden());
+    let time_el = row().key("meta").w(TIME).h_full().center_y().justify_end().child(text(when.clone()).key("time").font(ty::META).color(i.faint).a11y_hidden());
+
+    let content = if look.narrow {
+        let top = row()
+            .key("top")
+            .w_full()
+            .h(19.0)
+            .gap(10.0)
+            .center_y()
+            .child(sender_col.grow(1.0).shrink())
+            .child(row().gap(10.0).center_y().children(word_el).child(row().key("meta").w(TIME).justify_end().child(text(when.clone()).font(ty::META).color(i.faint))));
+        let line = if g.expanded {
+            row().key("line").w_full().child(text(status_words.clone()).font(ROW_TEXT).color(i.faint).truncate())
+        } else {
+            row()
+                .key("line")
+                .w_full()
+                .gap(SNIPPET_GAP)
+                .child(text(g.latest_subject.clone()).font(ROW_TEXT).color(if unread { i.text } else { i.body }).truncate().shrink())
+                .children((!more_subjects.is_empty()).then(|| text(more_subjects.clone()).font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink().min_w(0.0)))
+        };
+        let text_col = col().key("text").grow(1.0).min_w(0.0).clip_rounded(0.0).gap(1.0).child(top).child(line);
+        row().key("body").w_full().h_full().pt((height - 38.0) / 2.0).items_start().child(dot(k, unread, [f::dot(), 20.0], 7.0)).child(text_col)
+    } else {
+        let line = if g.expanded {
+            row()
+                .key("line")
+                .grow(1.0)
+                .min_w(0.0)
+                .clip_rounded(0.0)
+                .center_y()
+                .child(text(status_words.clone()).key("group-status").font(ROW_TEXT).color(i.faint).truncate_fade())
+        } else {
+            let word_w = account.as_deref().map_or(0.0, |w| rune::text::measure(w, &[], ty::META, None).0 + 12.0);
+            let room = one_line_room() - word_w;
+            let need_room = room - SNIPPET_GAP - 120.0;
+            let more_fits = !more_subjects.is_empty()
+                && (room <= 0.0
+                    || g.latest_subject.is_empty()
+                    || (need_room > 0.0
+                        && (subject_clearly_fits(&g.latest_subject, ROW_TEXT.size, need_room)
+                            || (!subject_clearly_overflows(&g.latest_subject, ROW_TEXT.size, need_room)
+                                && room - rune::text::measure(&g.latest_subject, &[], ROW_TEXT, None).0 - SNIPPET_GAP >= 120.0))));
+            row()
+                .key("line")
+                .grow(1.0)
+                .min_w(0.0)
+                .clip_rounded(0.0)
+                .gap(SNIPPET_GAP)
+                .center_y()
+                .child(text(g.latest_subject.clone()).key("subject").font(ROW_TEXT).color(if unread { i.text } else { i.body }).truncate_fade().shrink())
+                .children(more_fits.then(|| text(more_subjects.clone()).key("snippet").font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink()))
+        };
+        let end = if word_el.is_none() {
+            time_el.ml(16.0)
+        } else {
+            row().gap(12.0).ml(16.0).h_full().center_y().children(word_el).child(time_el)
+        };
+        row()
+            .key("body")
+            .w_full()
+            .h_full()
+            .center_y()
+            .child(dot(k, unread, [f::dot(), 20.0], 7.0))
+            .child(sender_col.w(f::sender()).min_w(f::sender()).mr(GAP))
+            .child(line)
+            .child(end)
+    };
+    let state_word = if g.expanded { "expanded" } else { "collapsed" };
+    let label = format!("{}, {} conversations, {} unread, {state_word}, newest {}, {when}", g.name, g.total, g.unread, g.latest_subject);
+    feed_frame(k, height, state, 0.0, content).role("option").label(label)
+}
+
+/// An actual conversation nested under an expanded Feed sender group: omits the repeated sender
+/// name, keeps the unread dot + heavier unread subject weight, full preview, marks, and date.
+pub fn feed_member_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, state: RowState) -> El {
+    let i = theme::ink(k.dark);
+    let unread = t.facts.unread && !mail.in_sent();
+    let subject = clean_preview(&crate::words::subject(&t.facts.subject)).into_owned();
+    let preview = {
+        let s = snippet(t);
+        if s.len() > 160 {
+            let mut end = 160;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            clean_preview(&s[..end]).into_owned()
+        } else {
+            clean_preview(s).into_owned()
+        }
+    };
+    let height = row_height(look.density, look.narrow);
+    let word = account_word(mail, t, look.marks);
+    let word_el = word.as_deref().map(|w| text(w.to_owned()).key("account-word").font(ty::META).color(i.muted).a11y_hidden());
+    let m_el = marks::<S>(k, mail, t);
+    let when = mail.clock().list_date(t.facts.date);
+    let time_el = row().key("meta").w(TIME).h_full().center_y().justify_end().child(text(when.clone()).key("time").font(ty::META).color(i.faint).a11y_hidden());
+    let subject_style = weight(ROW_TEXT, if unread { 520.0 } else { 400.0 });
+    let subject_color = if unread { i.text } else { i.body };
+
+    let content = if look.narrow {
+        let top = row()
+            .key("top")
+            .w_full()
+            .h(19.0)
+            .gap(10.0)
+            .center_y()
+            .child(text(subject).key("subject").font(subject_style).color(subject_color).truncate().grow(1.0).shrink().min_w(0.0))
+            .child(row().gap(10.0).center_y().children(word_el).children(m_el).child(row().key("meta").w(TIME).justify_end().child(text(when).font(ty::META).color(i.faint))));
+        let line = row().key("line").w_full().child(text(preview).key("snippet").font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink().min_w(0.0));
+        let text_col = col().key("text").grow(1.0).min_w(0.0).clip_rounded(0.0).gap(1.0).child(top).child(line);
+        row().key("body").w_full().h_full().pt((height - 38.0) / 2.0).items_start().child(pick_or_dot(k, mail.is_picked(&t.key), unread)).child(text_col)
+    } else {
+        let line = row()
+            .key("line")
+            .grow(1.0)
+            .min_w(0.0)
+            .clip_rounded(0.0)
+            .gap(SNIPPET_GAP)
+            .center_y()
+            .child(text(subject).key("subject").font(subject_style).color(subject_color).truncate_fade().shrink())
+            .children((!preview.is_empty()).then(|| text(preview).key("snippet").font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink()));
+        let end = if m_el.is_none() && word_el.is_none() {
+            time_el.ml(16.0)
+        } else {
+            row().gap(12.0).ml(16.0).h_full().center_y().children(word_el).children(m_el).child(time_el)
+        };
+        row()
+            .key("body")
+            .w_full()
+            .h_full()
+            .center_y()
+            .child(pick_or_dot(k, mail.is_picked(&t.key), unread))
+            .child(line)
+            .child(end)
+    };
+    let indent = if look.narrow { 14.0 } else { MEMBER_INDENT };
+    feed_frame(k, height, state, indent, content).role("option").label(thread_label(mail, t, look.marks)).description(super::thread_description(t))
+}
+
+/// A grouped page can collapse hundreds of conversations into just a few rows.
+pub fn feed_more(k: &Kit, label: &'static str, height: f32, state: RowState) -> El {
+    let i = theme::ink(k.dark);
+    let content = row().w_full().h_full().center_y().pl(f::dot() + 10.0)
+        .child(text(label).font(weight(ROW_TEXT, 520.0)).color(i.muted));
+    frame(k, height, state, content).role("option").label(label)
 }
 
 /// The row that holds back the rest of a section ("21 more"), for an older route.

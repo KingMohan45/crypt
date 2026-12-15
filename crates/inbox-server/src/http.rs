@@ -314,7 +314,7 @@ pub struct Streams(Mutex<(u64, BTreeMap<u64, Standing>)>);
 impl Streams {
     /// A place among them, or None when there is none for this client. One whose device was signed
     /// out since takes none: it is about to end.
-    fn take(self: &Arc<Streams>, guard: &Guard, standing: &Standing) -> Option<Slot> {
+    pub(crate) fn take(self: &Arc<Streams>, guard: &Guard, standing: &Standing) -> Option<Slot> {
         let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
         open.1.retain(|_, other| guard.stands(other));
         if open.1.len() >= STREAMS {
@@ -336,7 +336,7 @@ impl Streams {
 
 /// A place among the open streams, given back when dropped, including by a task that ends without
 /// closing.
-struct Slot {
+pub(crate) struct Slot {
     id: u64,
     streams: Arc<Streams>,
 }

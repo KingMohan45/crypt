@@ -21,6 +21,9 @@ fn print_draft(d: &e::Draft) {
         d.server,
         d.other_version.as_deref().unwrap_or("-")
     );
+    if d.fields.request_read_receipt {
+        println!("request_read_receipt=true");
+    }
 }
 fn outgoing(a: e::Answer) -> Result<e::Outgoing> {
     match a {
@@ -233,6 +236,8 @@ pub(super) fn dispatch(cl: &mut Client, c: &[&str]) -> Result<()> {
                     }
                     "--from" => from = Some(it.next().ok_or("missing from")?.to_string()),
                     "--subject" => f.subject = it.next().ok_or("missing subject")?.to_string(),
+                    "--read-receipt" => f.request_read_receipt = true,
+                    "--no-read-receipt" => f.request_read_receipt = false,
                     "--quote-stdin" | "--body-stdin" | "--prepend-stdin" => {
                         let mut v = String::new();
                         io::stdin()

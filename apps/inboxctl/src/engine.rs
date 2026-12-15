@@ -27,6 +27,8 @@ pub fn handles(c: &[&str]) -> bool {
     matches!(
         c,
         ["rich-body", ..]
+            | ["agenda", ..]
+            | ["task" | "tasks", ..]
             | ["people", ..]
             | ["mail", ..]
             | ["read-timing", _, ..]
@@ -282,6 +284,73 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
     let c_args_preview = c.contains(&"--preview");
     let hydrate_requested = c.contains(&"--hydrate");
     match c {
+        ["tasks", a, opts @ ..] => {
+            let after = match opts {
+                [] => 0,
+                ["--after", n] => n.parse()?,
+                _ => return Err("usage: tasks ACCOUNT [--after REVISION]".into()),
+            };
+            let e::Answer::Tasks(rows) = cl.ask(e::Command::Tasks { account: a.to_string(), after, limit: 200 })? else {
+                return Err("expected tasks".into());
+            };
+            println!("{}", serde_json::to_string(&rows)?);
+        }
+        ["task", action, a, id, opts @ ..] => {
+            let key = e::Key::new(*a, *id);
+            let command = match (*action, opts) {
+                ("add", [due, title]) => e::Command::SetTask { key, title: title.to_string(), due: due.to_string(), revision: None },
+                ("edit", [rev, due, title]) => e::Command::SetTask { key, title: title.to_string(), due: due.to_string(), revision: Some(rev.parse()?) },
+                ("complete", [rev]) => e::Command::CompleteTask { key, revision: rev.parse()? },
+                _ => return Err("usage: task add ACCOUNT THREAD YYYY-MM-DD TITLE | task edit ACCOUNT THREAD REVISION YYYY-MM-DD TITLE | task complete ACCOUNT THREAD REVISION".into()),
+            };
+            let e::Answer::Task(task) = cl.ask(command)? else { return Err("expected task".into()) };
+            println!("{}", serde_json::to_string(&task)?);
+        }
+        ["agenda", opts @ ..] => {
+            let clock = inbox_core::LocalClock::now();
+            let (mut account, mut offset, mut ics) = (None, None, false);
+            let mut args = opts;
+            while !args.is_empty() {
+                match args {
+                    ["--account", id, rest @ ..] if account.is_none() => {
+                        account = Some(*id);
+                        args = rest;
+                    }
+                    ["--week", n, rest @ ..] if offset.is_none() => {
+                        offset = Some(n.parse::<i32>()?);
+                        args = rest;
+                    }
+                    ["--ics", rest @ ..] if !ics => {
+                        ics = true;
+                        args = rest;
+                    }
+                    _ => return Err("usage: agenda [--account ID] [--week OFFSET] [--ics]".into()),
+                }
+            }
+            let offset = offset.unwrap_or(0);
+            if !(-5200..=5200).contains(&offset) {
+                return Err("week offset out of range".into());
+            }
+            let accounts = cl.directory()?.accounts.into_iter().map(|a| a.info.id)
+                .filter(|id| account.is_none_or(|name| name == id)).collect();
+            let start_ms = clock.at(i64::from(offset) * 7, 0, 0);
+            let end_ms = clock.day_start(start_ms, 7);
+            let e::Answer::Agenda(page) = cl.ask(e::Command::Agenda { accounts, start_ms, end_ms })? else {
+                return Err("expected agenda".into());
+            };
+            if ics {
+                if page.more {
+                    eprintln!("Only the first {} agenda items are included.", page.items.len());
+                }
+                if !page.pending.is_empty() {
+                    eprintln!("Some invitations haven’t downloaded yet.");
+                }
+                let file = e::agenda_icalendar(&page.items, clock.now_ms)?;
+                std::io::stdout().lock().write_all(file.as_bytes())?;
+            } else {
+                println!("{}", serde_json::to_string(&page)?);
+            }
+        }
         ["rich-body", a, t, m, opts @ ..] => {
             let key = e::Key::new(*a, *t);
             if opts.contains(&"--hydrate") {

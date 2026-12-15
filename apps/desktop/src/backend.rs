@@ -106,9 +106,13 @@ impl Pending {
 pub fn command(req: &Req) -> Command {
     match req.clone() {
         Req::Directory => Command::Directory,
+        Req::LocateMail { key, message } => Command::LocateMail { key, message },
         Req::View { query, .. } | Req::WarmSplit { query, .. } => Command::View(query),
         // The page and the formatted bodies it opens with in one read (a cold open was two).
-        Req::Reader { key, after } => Command::ReaderWithBodies { key, after, bodies: None, passive: false },
+        // The bundled read with no cursor opens around Gmail's focus. Only
+        // the plain reader guarantees the first page when gathering a thread.
+        Req::Reader { key, after, from_start: true } => Command::Reader { key, after },
+        Req::Reader { key, after, .. } => Command::ReaderWithBodies { key, after, bodies: None, passive: false },
         Req::Ahead { key } => Command::ReaderWithBodies { key, after: None, bodies: None, passive: true },
         Req::Tail { key } => Command::ReaderTail { key },
         Req::Earlier { key, before, .. } => Command::ReaderEarlier { key, before },
@@ -133,6 +137,7 @@ pub fn command(req: &Req) -> Command {
         Req::Receipt { op } => Command::MailReceipt(op),
         Req::Summary { op, parts: false } => Command::MailSummary(op),
         Req::Summary { op, parts: true } => Command::BulkParts(op),
+        Req::SearchSelection { text, scope, after, .. } => Command::SearchSelection { text, scope, after },
         Req::SearchMail { text, scope, after } => Command::SearchMail { limit: if after.is_none() { crate::mail::FIND_FIRST } else { crate::mail::FIND_PAGE }, text, scope, after },
         Req::Person { address, to } => Command::SearchMail { text: if to { format!("to:{address}") } else { crate::mail::person::from_query(&address) }, scope: "@live".into(), limit: 16, after: None },
         Req::DraftRows { account } => Command::DraftRows { account, limit: 300 },
@@ -147,7 +152,7 @@ pub fn command(req: &Req) -> Command {
         },
         Req::CancelAttachment(request) => Command::CancelAttachment { request },
         Req::Unsubscribe { key, message, how } => Command::Unsubscribe { key, message, how },
-        Req::Invitation { key, message } => Command::Invitation { key, message },
+        Req::Invitation { key, message } | Req::AgendaInvitation { key, message, .. } => Command::Invitation { key, message },
         Req::RespondInvitation { key, message, uid, answer } => {
             use crate::mail::invite::Partstat as P;
             use inbox_api::InvitationAnswer as A;
@@ -165,9 +170,11 @@ pub fn command(req: &Req) -> Command {
         Req::Pin { keys, on, .. } => Command::Pin { keys, on },
         Req::WatchThread { key, on } => Command::WatchThread { key, on },
         Req::WatchedThreads => Command::WatchedThreads,
+        Req::Task { change, .. } => change.command(),
         Req::Know(k) => Command::Know(k),
         Req::SplitCount { text, scope, .. } => Command::SearchMail { text, scope: format!("{}{scope}", inbox_api::SPLIT_SCOPE), limit: 1, after: None },
         Req::Files(a) => match a.source {
+            crate::mail::browse::Source::Agenda { accounts, start_ms, end_ms } => Command::Agenda { accounts, start_ms, end_ms },
             crate::mail::browse::Source::Search { text, scope } => Command::Files { text, scope, conversation: None, after: a.after, limit: a.limit },
             crate::mail::browse::Source::Conversation(key) => Command::Files { text: String::new(), scope: String::new(), conversation: Some(key), after: a.after, limit: a.limit },
         },
@@ -175,7 +182,7 @@ pub fn command(req: &Req) -> Command {
         Req::SenderChoice { account, sender, choice } => Command::SenderChoice { account, sender, choice },
         Req::ScreenedSenders => Command::ScreenedSenders,
         Req::Screener { on } => Command::Screener { on },
-        Req::Recommendations => Command::Recommendations { account: None, limit: 20 },
+        Req::Recommendations(account) => Command::Recommendations { account, limit: 20 },
         Req::ApplyRecommendation { id, action } => Command::ApplyRecommendation { id, action },
         Req::DismissRecommendation { id } => Command::DismissRecommendation { id },
     }

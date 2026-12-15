@@ -14,6 +14,7 @@ use rune::{MenuItem, Shortcut, Tx};
 use crate::app::App;
 use crate::compose::Mode;
 use crate::host::Host;
+use crate::keys::shortcut_of;
 use crate::mail::Event;
 
 /// Places the Mailbox menu lists by name, at most (labels are a Go to Mailbox… away).
@@ -83,14 +84,14 @@ const KEYED: [Keyed; 28] = [
     keyed("archive", "Message", w::ARCHIVE, ch('e'), "e", |e| matches!(e, Event::Archive)),
     keyed("delete", "Message", w::DELETE, Hotkey::plain(K::Backspace), "backspace", |e| matches!(e, Event::Delete)),
     keyed("star", "Message", w::STAR, ch('s'), "s", |e| matches!(e, Event::ToggleStar)),
-    keyed("read", "Message", w::MARK_UNREAD, ch('u'), "u", |e| matches!(e, Event::ToggleRead)),
+    keyed("read", "Message", w::MARK_UNREAD, ch('u'), "u", |e| matches!(e, Event::ToggleRead | Event::MarkRead(_))),
     // Each only for its own verb: on a folder account L files as V does, and Label stays off.
     keyed("label", "Message", w::LABEL, ch('l'), "l", |e| matches!(e, Event::CommandsWith(v) if v.starts_with("Label"))),
     keyed("move", "Message", w::MOVE_TO, ch('v'), "v", |e| matches!(e, Event::CommandsWith(v) if v.starts_with("Move"))),
     keyed("folders", "Mailbox", w::FOLDERS, Hotkey::plain(K::Left), "left", |e| matches!(e, Event::ToggleSwitcher)),
     keyed("next", "Mailbox", w::NEXT_CONVERSATION, ch('j'), "j", |e| matches!(e, Event::Move(1))),
     keyed("previous", "Mailbox", w::PREVIOUS_CONVERSATION, ch('k'), "k", |e| matches!(e, Event::Move(-1))),
-    keyed("sidebar", "View", w::SHOW_ASIDE, Hotkey::primary(K::Char('\\')), "mod+backslash", |e| matches!(e, Event::SetNavigator(_))),
+    keyed("sidebar", "View", w::SHOW_SIDEBAR, Hotkey::primary(K::Char('b')), "mod+b", |e| matches!(e, Event::ToggleLeftSidebar)),
     keyed("next-message", "Message", w::NEXT_MESSAGE, ch('n'), "n", |e| matches!(e, Event::MessageStep(1))),
     keyed("previous-message", "Message", w::PREVIOUS_MESSAGE, ch('p'), "p", |e| matches!(e, Event::MessageStep(-1))),
     keyed("fold", "Message", w::FOLD, ch('o'), "o", |e| matches!(e, Event::ToggleAt)),
@@ -118,66 +119,14 @@ fn run_keyed<const I: usize>(s: &mut App, tx: &mut Tx) {
 /// The command keyed item `i` runs now, and the key that runs it: the item's own key where that
 /// key runs it (the switcher's J is another command's), else the first key the command lists, so
 /// an item follows the keymap when a command's key changes. None while nothing it's for applies.
-fn keyed_command<'a>(s: &App, commands: &'a [crate::mail::commands::Command], i: usize) -> Option<(&'a crate::mail::commands::Command, Hotkey)> {
+fn keyed_command<'a>(s: &App, commands: &'a [crate::mail::commands::Command], i: usize) -> Option<(&'a crate::mail::commands::Command, Option<Hotkey>)> {
     let k = &KEYED[i];
     if let Some(event) = s.mail.event_for_key_in(Some(commands), k.key).filter(|e| (k.want)(e))
         && let Some(c) = commands.iter().find(|c| c.event == event && c.keys.contains(&k.key))
     {
-        return Some((c, k.key));
+        return Some((c, Some(k.key)));
     }
-    commands.iter().find(|c| (k.want)(&c.event)).and_then(|c| c.keys.first().map(|key| (c, *key)))
-}
-
-/// A key as Rune names it for a menu: "j", "shift+c", "mod+shift+n", "shift+3" for "#".
-fn shortcut_of(h: Hotkey) -> Option<String> {
-    let (key, shifted) = match h.key {
-        K::Char(c) => match c {
-            '!' => ("1".to_owned(), true),
-            '@' => ("2".to_owned(), true),
-            '#' => ("3".to_owned(), true),
-            '$' => ("4".to_owned(), true),
-            '%' => ("5".to_owned(), true),
-            '^' => ("6".to_owned(), true),
-            '&' => ("7".to_owned(), true),
-            '*' => ("8".to_owned(), true),
-            '(' => ("9".to_owned(), true),
-            ')' => ("0".to_owned(), true),
-            '?' => ("slash".to_owned(), true),
-            ':' => ("semicolon".to_owned(), true),
-            '<' => ("comma".to_owned(), true),
-            '>' => ("period".to_owned(), true),
-            '_' => ("minus".to_owned(), true),
-            '+' => ("plus".to_owned(), false),
-            '/' => ("slash".to_owned(), false),
-            '\\' => ("backslash".to_owned(), false),
-            ',' => ("comma".to_owned(), false),
-            '.' => ("period".to_owned(), false),
-            '-' => ("minus".to_owned(), false),
-            ';' => ("semicolon".to_owned(), false),
-            '[' => ("bracketleft".to_owned(), false),
-            ']' => ("bracketright".to_owned(), false),
-            c if c.is_ascii_alphanumeric() => (c.to_ascii_lowercase().to_string(), false),
-            _ => return None,
-        },
-        K::Enter => ("enter".to_owned(), false),
-        K::Escape => ("escape".to_owned(), false),
-        K::Up => ("up".to_owned(), false),
-        K::Down => ("down".to_owned(), false),
-        K::Left => ("left".to_owned(), false),
-        K::Right => ("right".to_owned(), false),
-        K::Delete => ("delete".to_owned(), false),
-        K::Backspace => ("backspace".to_owned(), false),
-        K::Tab => ("tab".to_owned(), false),
-    };
-    let mut out = String::new();
-    if h.primary {
-        out.push_str("mod+");
-    }
-    if h.shift || shifted {
-        out.push_str("shift+");
-    }
-    out.push_str(&key);
-    Some(out)
+    commands.iter().find(|c| (k.want)(&c.event)).map(|c| (c, c.keys.first().copied()))
 }
 
 const RUN_KEYED: [Act; 28] = [
@@ -465,13 +414,15 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
         let item = Item::new(Menu(k.menu), k.id, title, RUN_KEYED[i]).on(!sheet && command.is_some());
         // The key the command has now (the item's own unless the keymap moved it).
         let (key, shortcut) = match found {
-            Some((_, key)) if key != k.key => (key, shortcut_of(key)),
+            Some((_, None)) => return item,
+            Some((_, Some(key))) if key != k.key => (key, shortcut_of(key)),
             _ => (k.key, Some(k.shortcut.to_owned())),
         };
         // A key without ⌘ only while the item can act and no field has the keys: a field's
         // letters and Backspace never reach the menu (entry 2W5), and a disabled item never
         // holds a key another surface needs (the switcher's J and K).
         match shortcut {
+            _ if s.native.typing && crate::keybindings::custom_mail_key(key) => item,
             Some(sc) if key.primary || (command.is_some() && !s.native.keys_elsewhere) => item.key(sc),
             _ => item,
         }
@@ -493,7 +444,13 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     }
     out.extend([
         Item::separator(AppMenu),
-        Item::new(AppMenu, "settings", "Settings…", open_settings).key("mod+comma"),
+        {
+            let item = Item::new(AppMenu, "settings", "Settings…", open_settings);
+            match crate::keybindings::primary("settings").filter(|key| key.primary || (free && !s.native.keys_elsewhere)).and_then(shortcut_of) {
+                Some(sc) => item.key(sc),
+                None => item,
+            }
+        },
         // ⌘Q through the window like any key, so what was typed just before is in its field when
         // the draft is saved; then the app quits. AppKit's own Quit (hidden, `tidy_menus`) stays
         // for the Dock, logout and shutdown.

@@ -25,18 +25,16 @@ pub(crate) fn start(profile: PathBuf) {
 /// The notifications here are the Mac's, so the rest of the module is macOS's alone.
 #[cfg(target_os = "macos")]
 mod mac {
-    use std::collections::HashMap;
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use inbox_api::{Answer, Arrival, Command, Event, Key, Row, ViewQuery};
+    use inbox_api::{Answer, Command, Event, Key};
     use inbox_client::{Client, Target};
-    use inbox_core::{MailScope, PresetId, Route};
 
     use crate::native::instance;
-    use crate::native::watch::{AT_ONCE, FEED, PAGE, SUMMARY, bulk};
+    use crate::native::watch::{AT_ONCE, Batch, Posted, SUMMARY, should_notify};
     use crate::native::{Notify, Prefs};
 
     /// How often a look is made.
@@ -54,10 +52,8 @@ mod mac {
         last: Option<i64>,
         // A change received while awaiting an answer needs another look immediately.
         changed: bool,
-        /// Each conversation on the page last look: its bundle and whether it's unread.
-        seen: HashMap<Key, (String, bool)>,
         /// Notifications posted and still shown, by conversation.
-        posted: HashMap<Key, String>,
+        posted: Posted,
         /// A test build's file to write what it would have posted (`INBOX_TEST_NOTIFY_LOG`).
         log: Log,
     }
@@ -65,7 +61,7 @@ mod mac {
     /// The thread: the service's registration waited for, a link to it, and a look every `LOOK`.
     pub(super) fn run(profile: PathBuf) {
         inbox_mac::refresh_permission();
-        let mut away = Away { profile, last: None, changed: false, seen: HashMap::new(), posted: HashMap::new(), log: Log::open() };
+        let mut away = Away { profile, last: None, changed: false, posted: Posted::default(), log: Log::open() };
         loop {
             // The service writes its registration once it listens. A thread started before the
             // service runs waits here; one whose link has stopped waits for the next service.
@@ -147,45 +143,28 @@ mod mac {
             // The app's choices, read fresh: Settings may have changed since the last look.
             let prefs = rune::prefs::Prefs::open(crate::app::APP_ID).get::<Prefs>("mac").unwrap_or_default();
             let metrics = std::env::var_os("INBOX_METRICS").is_some();
-            // The feed is asked first: the page is only needed for what it brings, and to take
-            // back. Before the feed is known, one item is enough to learn where it goes on from.
-            let feed = match self.last {
-                Some(after) => Command::NewMail { after, limit: FEED, for_notification: true },
-                None => Command::NewMail { after: 0, limit: 1, for_notification: false },
-            };
-            let feed = match ask(client, woken, feed, &mut self.changed) {
-                Some(Answer::Arrivals(a)) => Some((a.items, a.last)),
-                _ => None,
-            };
+            // Only look up the directory when there's mail to post or check.
             let primed = self.last.is_some();
-            let fresh = feed.as_ref().is_some_and(|(arrivals, _)| primed && !arrivals.is_empty());
-            // The newest page of All Inboxes, as the app asks it: each conversation's bundle and
-            // whether it's unread, for which mail notifies and what's been read since. A look with
-            // nothing posted and nothing new asks only the feed.
-            let page = if !self.posted.is_empty() || fresh {
-                let query = ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, passive: true, ..ViewQuery::new(PresetId::Column) };
-                match ask(client, woken, Command::View(query), &mut self.changed) {
-                    Some(Answer::View(view)) => {
-                        let mut page: HashMap<Key, (String, bool)> = HashMap::new();
-                        for row in &view.rows {
-                            if let Row::Thread(t) = row {
-                                page.insert(t.key.clone(), (t.facts.category.clone(), t.facts.unread));
-                            }
-                        }
-                        Some(page)
-                    }
-                    // With no page there is nothing to go by: nothing is taken back or posted,
-                    // and the feed's place stands, so the next look asks for the same arrivals.
-                    _ => return,
+            let mut batch = Batch::new(self.last);
+            loop {
+                let Some(Answer::Arrivals(a)) = ask(client, woken, batch.command(), &mut self.changed) else { return };
+                if !batch.push(a) {
+                    break;
                 }
-            } else {
-                None
-            };
-            // Read, archived or moved on: its notification goes. The summary stays until the
-            // person dismisses it.
-            if let Some(page) = &page {
-                let gone: Vec<Key> = self.posted.keys().filter(|k| !page.get(*k).is_some_and(|(_, unread)| *unread)).cloned().collect();
-                let ids: Vec<String> = gone.iter().filter_map(|k| self.posted.remove(k)).collect();
+            }
+            let Batch { newest, last, .. } = batch;
+            let check = self.posted.check();
+            if newest.is_empty() && check.is_none() {
+                self.last = Some(last);
+                if !primed && metrics {
+                    eprintln!("inbox: away: watching new mail from arrival {last} (permission {permission:?})");
+                }
+                return;
+            }
+            let Some(Answer::Directory(dir)) = ask(client, woken, Command::Directory, &mut self.changed) else { return };
+            if let Some(check) = check {
+                let Some(Answer::Summaries(rows)) = ask(client, woken, check, &mut self.changed) else { return };
+                let ids = self.posted.retire(&rows, &dir.boxes);
                 if !ids.is_empty() {
                     if self.log.on() {
                         self.log.write(serde_json::json!({ "op": "remove", "ids": ids }));
@@ -197,32 +176,17 @@ mod mac {
                     }
                 }
             }
-            let Some((arrivals, last)) = feed else { return };
-            if !primed {
-                self.last = Some(last);
-                if metrics {
-                    eprintln!("inbox: away: watching new mail from arrival {last} (permission {permission:?})");
-                }
-                return;
-            }
-            if arrivals.is_empty() {
-                self.last = Some(last);
-                if let Some(page) = page {
-                    self.seen = page;
-                }
-                return;
-            }
-            // The page is read for every look that has arrivals: without it nothing is decided,
-            // and the feed's place stands so the next look asks the same arrivals again.
-            let Some(page) = page else { return };
             self.last = Some(last);
+            if newest.is_empty() {
+                return;
+            }
             // While the app runs it notifies; the service only learns where the feed is and takes
             // back what's been read. Nor does it post with notifications off, unasked for, or not
             // allowed: the app's own asking is the only question the system gets. `logged` is the
             // test log's word for it, `why` the one INBOX_METRICS prints.
             let (why, logged) = if running {
                 ("the app runs", "app running")
-            } else if prefs.notify == Notify::Off && !arrivals.iter().any(|a| a.watched) {
+            } else if prefs.notify == Notify::Off && !newest.values().any(|a| a.watched) {
                 ("notifications off", "off")
             } else if !prefs.asked {
                 ("notifications not asked for yet", "not asked")
@@ -234,44 +198,22 @@ mod mac {
             if !why.is_empty() {
                 self.log.write(serde_json::json!({ "op": "skip", "why": logged }));
                 if metrics {
-                    eprintln!("inbox: away: {} new arrivals: {why}", arrivals.len());
+                    eprintln!("inbox: away: {} new arrivals: {why}", newest.len());
                 }
-                self.seen = page;
                 return;
             }
-            // Whose mail it is, and which account it came to: the accounts the engine has.
-            let accounts = match ask(client, woken, Command::Directory, &mut self.changed) {
-                Some(Answer::Directory(directory)) => Some(directory.accounts),
-                _ => None,
-            };
-            let Some(accounts) = accounts else {
-                if metrics {
-                    eprintln!("inbox: away: the accounts could not be read: nothing posted");
-                }
-                self.seen = page;
-                return;
-            };
-            // One per conversation, its newest arrival; the page's bundle where it has the
-            // conversation (the seen page for one that dropped off since).
-            let mut newest: HashMap<Key, Arrival> = HashMap::new();
-            for a in arrivals {
-                if newest.get(&a.key).is_none_or(|b| a.arrived_ms >= b.arrived_ms) {
-                    newest.insert(a.key.clone(), a);
-                }
-            }
+            let accounts = dir.accounts;
             let notify = prefs.notify;
             let mut posts = Vec::new();
             for (key, a) in newest {
                 let own = accounts.iter().find(|acc| acc.info.id == key.account).is_some_and(|acc| acc.info.kind != "synthetic");
-                let category = page.get(&key).or_else(|| self.seen.get(&key)).map_or("", |(c, _)| c.as_str());
-                // Read here already (the page says so): nothing to tell.
-                let unread = page.get(&key).is_none_or(|(_, u)| *u);
-                let wanted = if a.watched { true } else { match notify { Notify::All => !bulk(category), Notify::People => category == "People", Notify::Watched | Notify::Off => false } };
-                if metrics && own && unread {
+                let category = a.category.as_str();
+                let wanted = should_notify(notify, category, a.watched);
+                if metrics && own {
                     let why = if !wanted { "its kind doesn't notify" } else { "notifies" };
                     eprintln!("inbox: away: new mail in {}:{} ({category}): {why}", key.account, key.id);
                 }
-                if !(own && unread && wanted) {
+                if !(own && wanted) {
                     continue;
                 }
                 let id = format!("inbox:{}:{}", key.account, key.id);
@@ -283,7 +225,7 @@ mod mac {
                     Some(x) if own > 1 => format!("{subject}\n{}", x.info.name),
                     _ => subject,
                 };
-                posts.push((key, a.arrived_ms, id, sender, body));
+                posts.push((key, (a.arrived_ms, a.seq), id, sender, body));
             }
             // Newest first; past a few, one summary says how many more.
             posts.sort_by_key(|(_, at, _, _, _)| std::cmp::Reverse(*at));
@@ -314,10 +256,9 @@ mod mac {
                 // The summary stays until the person dismisses it; a conversation's goes once it's
                 // read.
                 if posted && let Some(key) = key {
-                    self.posted.insert(key, id);
+                    self.posted.remember(key, id);
                 }
             }
-            self.seen = page;
         }
     }
 

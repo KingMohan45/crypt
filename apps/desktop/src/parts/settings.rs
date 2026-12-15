@@ -29,9 +29,18 @@ use crate::theme::Craft as _;
 /// Every setting's control is this wide, so they form one column: nine accents at a full
 /// target each and the current one's name.
 const CONTROL_W: f32 = 360.0;
-/// [`CONTROL_W`], or on a phone the sheet's width.
+/// The sheet has 16 pt outside each edge. The dock is already hidden at these widths.
+fn sheet_width() -> f32 {
+    (theme::frame::width() + 2.0 * theme::depth::gutter() - 32.0).min(SHEET_W)
+}
+
+/// Stack every row together so a new setting can't put an option beyond the edge.
+fn stacked() -> bool {
+    sheet_width() < SHEET_W
+}
+
 fn control_w() -> f32 {
-    if theme::frame::phone() { CONTROL_W.min(theme::frame::width() - 32.0 - 48.0 - 2.0) } else { CONTROL_W }
+    if stacked() { (sheet_width() - 48.0 - 2.0).max(0.0) } else { CONTROL_W }
 }
 const ROW_H: f32 = 48.0;
 /// The sheet is this wide where the window has room, and the window less its margins where not.
@@ -43,8 +52,7 @@ const TARGET: f32 = 32.0;
 /// screen reader (said once, not twice).
 pub(super) fn setting(k: &Kit, key: &str, label: &str, control: El) -> El {
     let i = theme::ink(k.dark);
-    // A phone's sheet hasn't the width for a label and a wide control side by side.
-    if theme::frame::phone() && matches!(key, "mode" | "theme" | "accent" | "density" | "text-size" | "conversations" | "bundles" | "codes-done" | "auto-archive-signin" | "morning-brief" | "keymap-preset" | "auto-images" | "contact-pictures" | "gravatar") {
+    if stacked() {
         return col()
             .key(key.to_owned())
             .role("presentation")
@@ -64,7 +72,7 @@ pub(super) fn setting(k: &Kit, key: &str, label: &str, control: El) -> El {
         .gap(16.0)
         .center_y()
         .justify_between()
-        .child(text(label.to_owned()).font(ty::CONTROL).color(i.text).a11y_hidden())
+        .child(text(label.to_owned()).font(ty::CONTROL).color(i.text).wrap().min_w(0.0).shrink().a11y_hidden())
         .child(control)
 }
 
@@ -157,6 +165,45 @@ fn mac_note<S: Host>(k: &Kit, key: &str, line: &str, action: Option<(&str, MacCh
         r = r.child(k.interactive(b));
     }
     r
+}
+
+#[cfg(any(unix, windows))]
+fn attachment_folder<S: Host>(k: &Kit, c: &crate::compose::Composer) -> El {
+    let i = theme::ink(k.dark);
+    let folder = c.suggestion.folder.as_ref();
+    let label = if c.suggestion.choosing() { "Cancel" } else if folder.is_some() { "Turn off" } else { "Choose folder…" };
+    let action = crate::parts::compose::small_button::<S>(k, "suggest-folder", label, |s, tx| {
+        let c = s.compose_mut();
+        if c.suggestion.folder.is_some() || c.suggestion.choosing() {
+            c.suggestion.disable();
+            c.revision += 1;
+            return;
+        }
+        let options = rune::FileDialogOptions { title: "Suggest attachments from this folder until Crypt quits".into(), ..Default::default() };
+        tx.open_folder(options, |s: &mut S, answer, tx| {
+            let c = s.compose_mut();
+            match answer {
+                Ok(Some(path)) => c.suggestion.choose(path),
+                Ok(None) => return,
+                Err(_) => {
+                    c.suggestion.unavailable = true;
+                    tx.announce("Couldn’t open the folder picker.", rune::LiveRegion::Polite);
+                }
+            }
+            c.revision += 1;
+        });
+    });
+    let detail = if let Some(folder) = folder {
+        format!("{} · Until Crypt quits", folder.name)
+    } else if c.suggestion.choosing() {
+        "Checking folder…".to_owned()
+    } else if c.suggestion.unavailable {
+        "Folder unavailable".to_owned()
+    } else {
+        "Match recent filenames".to_owned()
+    };
+    let control = row().w(control_w()).gap(8.0).center_y().child(text(detail.clone()).help(detail).font(ty::META).color(i.muted).truncate().min_w(0.0).grow(1.0).shrink()).child(action);
+    setting(k, "attachment-suggestions", "File suggestions", control)
 }
 
 /// General: which new mail notifies, the Dock badge, opening at login, which app opens email links
@@ -362,7 +409,7 @@ fn theme_notes<S: Host>(k: &Kit) -> El {
 
 /// The theme's row: as [`setting`]'s, as tall as its lines of choices, the name beside the first.
 fn theme_setting(k: &Kit, control: El) -> El {
-    if theme::frame::phone() {
+    if stacked() {
         return setting(k, "theme", "Theme", control);
     }
     let i = theme::ink(k.dark);
@@ -522,6 +569,8 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     if !cfg!(target_arch = "wasm32") {
         body = body.child(this_mac::<S>(k, mac));
     }
+    #[cfg(any(unix, windows))]
+    { body = body.child(attachment_folder::<S>(k, composer)); }
     // A build that updates itself: where that stands, and its one action.
     let update = match mac.update {
         crate::native::Update::Off => None,
@@ -548,6 +597,10 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     use inbox_core::settings::ViewLayout;
     let layout = segments::<S, ViewLayout>(k, crate::words::VIEW, &ViewLayout::ALL, settings.view_layout, ViewLayout::name, Event::SetViewLayout);
     body = body.child(setting(k, "view-layout", crate::words::VIEW, layout));
+    if !theme::frame::finger() {
+        let sidebar = segments::<S, bool>(k, crate::words::SIDEBAR, &[false, true], mail.left_sidebar(), |b| if b { "On" } else { "Off" }, Event::SetLeftSidebar);
+        body = body.child(setting(k, "show-sidebar", crate::words::SIDEBAR, sidebar));
+    }
     // How a conversation opens and closes (shell/turn.rs): a cut, or a cross-fade.
     use inbox_core::settings::OpenMotion;
     let opening = segments::<S, OpenMotion>(k, crate::words::OPENING, &OpenMotion::ALL, settings.open_motion, OpenMotion::name, Event::SetOpenMotion);
@@ -593,43 +646,80 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
 }
 
 
-/// Keyboard shortcuts: built-in presets (Crypt, Gmail, Superhuman) and quick per-command overrides,
-/// saved in `<profile>/keys.json`.
-fn keyboard<S: Host>(k: &Kit, _mail: &Mail) -> El {
+/// The same command catalog as the keyboard, shortcut sheet and MCP. Keep one
+/// group visible so the settings below it stay within reach.
+fn keyboard<S: Host>(k: &Kit, mail: &Mail) -> El {
+    use crate::keybindings::{Edit, Group};
     let i = theme::ink(k.dark);
     let cfg = crate::keybindings::current();
-    let preset = segments::<S, inbox_core::KeymapPreset>(
-        k,
-        "Shortcut preset",
-        &inbox_core::KeymapPreset::ALL,
-        cfg.preset,
-        inbox_core::KeymapPreset::name,
-        Event::SetKeymapPreset,
-    );
+    let editor = &mail.shortcuts;
+    let preset = if control_w() >= 296.0 {
+        segments::<S, inbox_core::KeymapPreset>(
+            k, "Shortcut preset", &inbox_core::KeymapPreset::ALL, cfg.preset, inbox_core::KeymapPreset::name, Event::SetKeymapPreset,
+        )
+    } else {
+        // Keep the full preset names at phone widths and large text sizes.
+        let current = cfg.preset;
+        let button = row().key("keymap-choose-preset").role("button").label(format!("Shortcut preset: {}", current.name()))
+            .w(control_w()).h(32.0).px(12.0).center_y().justify_between().radius(theme::craft::KEY).craft_key(k.dark)
+            .focusable(true).focus_ring(2.0, 1.0, i.accent).cursor(rune::Cursor::Pointer)
+            .child(text(current.name()).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
+            .child(icon(&crate::icons::CHEVRON_DOWN, 12.0).color(i.muted).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                let mut menu = crate::popup::Menu::new();
+                for p in inbox_core::KeymapPreset::ALL {
+                    menu = menu.item(rune::PopupItem::new(p.id(), p.name()).checked(p == current));
+                }
+                s.popup_menu(tx, menu, "keymap-choose-preset", |s, picked, tx| {
+                    if let Some(p) = picked.and_then(inbox_core::KeymapPreset::from_id) {
+                        s.send(Event::SetKeymapPreset(p), tx);
+                    }
+                });
+            });
+        k.interactive(button)
+    };
+    let groups = [Group::Actions, Group::Reader, Group::Mailbox];
+    let group = theme::Segmented::new(&groups.map(Group::name), groups.iter().position(|g| *g == editor.group))
+        .label("Shortcuts").width(Some(control_w()))
+        .on_pick(move |s: &mut S, n, tx| s.send(Event::Shortcut(Edit::Group(groups[n])), tx))
+        .tabs(k);
     let mut section = col()
         .key("keyboard")
         .w_full()
         .pb(8.0)
         .child(heading(k, "keyboard-heading", "Keyboard"))
-        .child(setting(k, "keymap-preset", "Shortcut preset", preset));
-    let editable: &[(&str, &str)] = &[
-        ("pin", "Pin / Unpin"),
-        ("watch", "Watch thread"),
-        ("archive", "Archive / Done"),
-        ("remind", "Remind me"),
-        ("read", "Mark read / unread"),
-        ("mute", "Mute"),
-        ("star", "Star / Unstar"),
-        ("delete", "Delete"),
-    ];
+        .child(setting(k, "keymap-preset", "Shortcut preset", preset))
+        .child(setting(k, "keymap-group", "Shortcuts", group));
+    if editor.recording.is_none() && let Some(why) = &editor.issue {
+        section = section.child(row().w_full().px(24.0).child(shortcut_issue(k, why)));
+    }
     let mut list = col().key("keymap-overrides").w_full().role("list");
-    for &(id, label) in editable {
-        let shown = crate::keybindings::display_primary(id);
-        let cmd_id = id.to_owned();
-        let pill = row()
-            .key(format!("keybind-{id}"))
+    for c in inbox_core::keybindings::CUSTOMIZABLE_COMMANDS.iter().filter(|c| editor.group.includes(c.category)) {
+        let (id, label) = (c.id, c.label);
+        let recording = editor.recording == Some(id);
+        let keys = cfg.keys_for(id);
+        let shown = if id == "read" && let Some([unread, read]) = crate::keybindings::gmail_read_keys() {
+            format!("{} / {}", crate::keys::label(&read), crate::keys::label(&unread))
+        } else if keys.is_empty() {
+            "Off".to_owned()
+        } else {
+            keys.iter().map(crate::keys::label).collect::<Vec<_>>().join(" or ")
+        };
+        let face = if recording {
+            "Press keys…".to_owned()
+        } else if keys.len() > 1 && id != "read" && (control_w() < 296.0 || shown.chars().count() > 24) {
+            format!("{} +{}", crate::keys::label(&keys[0]), keys.len() - 1)
+        } else {
+            shown.clone()
+        };
+        let abbreviated = !recording && face != shown;
+        let key = format!("keybind-{id}");
+        let mut pill = row()
+            .key(key.clone())
             .role("button")
-            .label(format!("Change {label} shortcut, currently {shown}"))
+            .label(if recording { format!("Press a shortcut for {label}. Escape cancels.") } else { format!("Change {label} shortcut, currently {shown}") })
+            .min_w(36.0)
+            .max_w((sheet_width() - 48.0) * 0.54)
             .h(28.0)
             .px(10.0)
             .center()
@@ -639,28 +729,82 @@ fn keyboard<S: Host>(k: &Kit, _mail: &Mail) -> El {
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(text(shown).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::CycleKeyOverride(cmd_id.clone()), tx));
-        list = list.child(
-            row()
-                .key(format!("keybind-row-{id}"))
-                .role("listitem")
-                .label(label.to_owned())
-                .w_full()
-                .h(34.0)
-                .px(24.0)
-                .gap(12.0)
-                .center_y()
-                .justify_between()
-                .child(text(label.to_owned()).font(ty::UI).color(i.muted).a11y_hidden())
-                .child(k.interactive(pill)),
-        );
+            .child(text(face).font(ty::UI_MEDIUM).color(if recording { i.accent } else { i.text }).truncate().a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                s.send(Event::Shortcut(if recording { Edit::Cancel } else { Edit::Record(id) }), tx);
+                tx.focus(key.clone(), true);
+            });
+        if abbreviated {
+            pill = pill.help(shown);
+        }
+        if recording {
+            pill = pill.autofocus().on_key(shortcut_key::<S>);
+        }
+        let mut item = col()
+            .key(format!("keybind-row-{id}"))
+            .role("listitem")
+            .label(label.to_owned())
+            .w_full()
+            .px(24.0)
+            .child(row().w_full().min_h(36.0).gap(10.0).center_y().justify_between()
+                .child(text(label.to_owned()).font(ty::UI).color(i.muted).wrap().min_w(0.0).shrink().a11y_hidden())
+                .child(k.interactive(pill)));
+        if recording {
+            // A modal within the row: the first Escape only stops recording.
+            // The mailbox and other settings never see the captured keystroke.
+            item = item.role("dialog").modal(true, |s: &mut S| s.send_quiet(Event::Shortcut(Edit::Cancel)))
+                .on_window_focus(|s: &mut S, focused, tx| {
+                    if !focused { s.send(Event::Shortcut(Edit::Cancel), tx); }
+                });
+            if let Some(why) = &editor.issue {
+                item = item.child(shortcut_issue(k, why));
+            }
+            let mut controls = row().w_full().gap(10.0).justify_end();
+            if cfg.overrides.contains_key(id) {
+                controls = controls.child(quiet::<S>(k, "keybind-restore", "Reset".into(), Event::Shortcut(Edit::Restore)));
+            }
+            if !keys.is_empty() {
+                controls = controls.child(quiet::<S>(k, "keybind-disable", "Turn off".into(), Event::Shortcut(Edit::Disable)));
+            }
+            item = item.child(controls.child(quiet::<S>(k, "keybind-cancel", "Cancel".into(), Event::Shortcut(Edit::Cancel))));
+        }
+        list = list.child(item);
     }
     section = section.child(list);
     if !cfg.overrides.is_empty() {
-        section = section.child(reset::<S>(k, "reset-keybindings", "Reset shortcuts".to_owned(), Event::ResetKeybindings));
+        section = section.child(reset::<S>(k, "reset-keybindings", "Reset shortcuts".to_owned(), Event::Shortcut(Edit::Reset)));
     }
     section
+}
+
+fn shortcut_issue(k: &Kit, why: &str) -> El {
+    text(why.to_owned()).key("shortcut-issue").role("status").label(why.to_owned()).font(ty::UI).color(theme::ink(k.dark).text).w_full().wrap()
+}
+
+/// Rune delivers ordinary keys to the focused control. The native menu
+/// hands its equivalents to the window directly, so both paths come here.
+pub(crate) fn shortcut_key<S: Host>(s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    use crate::keybindings::Edit;
+    let Some(id) = s.mail().shortcuts.recording else { return false };
+    match ev.key {
+        rune::Key::Tab => return false,
+        rune::Key::Modifier { .. } => return true,
+        _ if tx.key_repeat() => return true,
+        _ => {}
+    }
+    let edit = if ev.key == rune::Key::Escape {
+        Edit::Cancel
+    } else {
+        let mapped = crate::app::layout_key(ev, tx);
+        let key = crate::keys::hotkey(mapped.as_ref().unwrap_or(ev));
+        Edit::Bind(key.filter(|_| !ev.mods.ctrl || ev.mods.cmd))
+    };
+    s.send(Event::Shortcut(edit), tx);
+    if let Some(why) = &s.mail().shortcuts.issue {
+        tx.announce(why.clone(), rune::LiveRegion::Polite);
+    }
+    tx.focus(format!("keybind-{id}"), true);
+    true
 }
 
 /// Pictures beside people's names in a conversation's turns (mail/faces.rs): from Contacts

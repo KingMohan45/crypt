@@ -7,7 +7,7 @@
 //! end as the person's own: held, sent, or not sure, with what to do.
 
 use rune::{El, Key as RKey, KeyEvent, LiveRegion, Tx, col, el, icon, row, text};
-use rune_kit::Kit;
+use rune_kit::{Checkbox, Kit};
 
 use crate::compose::{Composer, Field, Mode, Outgoing, SendState, address_of, valid};
 
@@ -138,7 +138,8 @@ fn recipients_folded(c: &Composer) -> bool {
 /// ⇧⌘O To, ⇧⌘F From, ⇧⌘L Send later, ⇧⌘M the message, ⇧⌘S the subject, ⇧⌘, Discard,
 /// ⇧⌘I the introducer to Bcc, ⇧⌘H Remind me if no reply, ⌘; a snippet.
 fn superhuman_keys<S: Host>(s: &mut S, k: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.composer().draft.is_none() || k.mods.alt || k.mods.ctrl || !k.mods.cmd {
+    // Rune reports Ctrl as both ctrl and cmd on Linux and Windows.
+    if s.composer().draft.is_none() || k.mods.alt || !k.mods.cmd || (k.mods.ctrl && crate::keys::mac()) {
         return false;
     }
     // ⌘;: the snippets, in the command menu (";" typed in the message calls one up inline).
@@ -157,7 +158,7 @@ fn superhuman_keys<S: Host>(s: &mut S, k: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if k.is_command('h') {
         // As the command menu offers it while writing: a Gmail account's reminder.
-        if s.mail().directory().accounts.iter().any(|a| a.info.kind == "google") {
+        if s.mail().followup_unavailable().is_none() {
             s.send(Event::CommandsWith(crate::mail::commands::FOLLOW_VERB.into()), tx);
         }
         return true;
@@ -309,6 +310,11 @@ fn keys<S: Host>(f: Field) -> impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'sta
                 s.compose_from_open();
                 return true;
             }
+            #[cfg(any(unix, windows))]
+            if f == Field::Body && s.composer().suggestion.offered().is_some() {
+                s.compose_mut().dismiss_suggestion();
+                return true;
+            }
             s.send(Event::CloseReply, tx);
             return true;
         }
@@ -321,6 +327,12 @@ fn keys<S: Host>(f: Field) -> impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'sta
 /// click elsewhere, or a command that says so. On the composer's container, so it sees Tab
 /// before focus navigation wherever the keys are inside it.
 fn cycle<S: Host>(s: &mut S, k: &KeyEvent, tx: &mut Tx) -> bool {
+    #[cfg(any(unix, windows))]
+    if k.key == RKey::Escape && tx.focused().is_some_and(|key| key.starts_with("compose-suggest-")) {
+        s.compose_mut().dismiss_suggestion();
+        focus_field(s, Field::Body);
+        return true;
+    }
     if is_attach(k) {
         attach_dialog(s, tx);
         return true;
@@ -392,12 +404,20 @@ fn bcc_shown(d: &crate::compose::Draft) -> bool {
     d.fields.show_bcc || !d.fields.bcc.is_empty()
 }
 
-/// The header's last Tab stop, the one before the message: Subject, else the last address field
-/// shown (From is out of the Tab order).
+fn receipt_shown(c: &Composer) -> bool {
+    c.draft.as_ref().is_some_and(|d| {
+        d.engine && !crate::compose::sent_elsewhere(d) && (d.fields.request_read_receipt || (d.fields.show_cc && !recipients_folded(c)))
+    })
+}
+
+/// The header's last Tab stop before the message: Subject, the receipt checkbox,
+/// or the last address field shown (From is out of the Tab order).
 fn last_header_stop<S: Host>(s: &S) -> Option<&'static str> {
     let d = s.composer().draft.as_ref()?;
     Some(if matches!(d.mode, Mode::New | Mode::Forward) {
         "compose-field-subject"
+    } else if receipt_shown(s.composer()) {
+        "compose-read-receipt"
     } else if recipients_folded(s.composer()) {
         RECIPIENTS_KEY
     } else if d.fields.show_cc {
@@ -931,6 +951,62 @@ pub fn area<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook) -> El
     area_sized::<S>(k, mail, c, look, 3)
 }
 
+/// A reply-all may have lost a recipient one message back. Keep these
+/// separate from actual tokens until the person picks an address.
+fn previous_people<'a>(mail: &'a Mail, c: &Composer) -> &'a [String] {
+    let Some(d) = c.draft.as_ref().filter(|d| d.mode == Mode::ReplyAll) else { return &[] };
+    let Some((a, id)) = &d.thread else { return &[] };
+    let Some(page) = mail.reader().page.as_ref().filter(|p| p.key.account == *a && p.key.id == *id) else { return &[] };
+    let mut matches = page.messages.iter().filter(|m| match &d.parent {
+        Some(local) => m.header.id == *local,
+        None => d.parent_mid.as_deref().is_some_and(|mid|
+            m.headers.message_id_header.as_deref().is_some_and(|v| v.trim_matches(['<', '>']) == mid)),
+    });
+    let Some(prior) = matches.next().and_then(|m| m.reply_context.as_ref()) else { return &[] };
+    if matches.next().is_some() { return &[] }
+    &prior.missing
+}
+
+fn previous_cc<S: Host>(k: &Kit, mail: &Mail, c: &Composer, width: f32) -> Option<El> {
+    let i = theme::ink(k.dark);
+    let mut choices = col().shrink().min_w(0.0).gap(2.0);
+    let mut found = false;
+    for (n, address) in previous_people(mail, c).iter().enumerate() {
+        if !c.can_restore_cc(address) { continue; }
+        let address = address.clone();
+        let label = format!("Cc {address}, included on the previous message");
+        let button = row()
+            .key(format!("compose-previous-cc-{n}"))
+            .role("button").label(label.clone()).help(label)
+            .min_h(28.0).px(7.0).gap(5.0).center_y().radius(6.0).shrink().min_w(0.0)
+            .focusable(true).focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+            .child(icon(&icons::PLUS, 12.0).color(i.accent).a11y_hidden())
+            .child(text("Cc").font(ty::UI_MEDIUM).color(i.accent).a11y_hidden())
+            .child(text(address.clone()).font(ty::UI).color(i.text).wrap_anywhere().min_w(0.0).shrink().a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx| {
+                if s.composer().can_restore_cc(&address)
+                    && previous_people(s.mail(), s.composer()).contains(&address) {
+                    s.compose_mut().restore_cc(address.clone());
+                    focus_field(s, Field::Body);
+                    move_keys(s, tx, BODY_KEY.to_owned());
+                    tx.announce(format!("Added {address} to Cc"), LiveRegion::Polite);
+                    tx.wake_at(tx.clock() + 0.7);
+                }
+            });
+        choices = choices.child(row().min_w(0.0).child(k.interactive(button)));
+        found = true;
+    }
+    if !found { return None; }
+    let lead = text("On the previous message").font(ty::META).color(i.muted);
+    let group = if width < theme::reading::NARROW {
+        col().child(lead)
+    } else {
+        row().gap(5.0).child(row().h(28.0).center_y().child(lead))
+    };
+    Some(group.key("compose-previous").w_full().pb(6.0).child(choices))
+}
+
 fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min_lines: usize) -> El {
     let i = theme::ink(k.dark);
     let Some(d) = &c.draft else { return el() };
@@ -961,6 +1037,8 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
         k.interactive(b)
     });
     let short = short();
+    // The reading pane can be narrow even in a wide window with Split open.
+    let own_line = look.measure < theme::reading::NARROW;
     // From only when there's a choice: another send-as address, or another account.
     // The account in view first in From's list (113).
     let in_view = mail.directory().account_of(&mail.route().scope).map(|a| a.info.id.clone());
@@ -995,9 +1073,8 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-            // On To's line: "from" before it, and as wide as it can spare.
-            .child(text("from").font(ty::UI).color(i.faint).a11y_hidden())
-            .child(text(shown).font(ty::UI).color(i.muted).truncate().shrink().a11y_hidden())
+            .children((!own_line).then(|| text("from").font(ty::UI).color(i.faint).a11y_hidden()))
+            .child(text(shown).font(ty::UI).color(i.muted).truncate().min_w(0.0).shrink().a11y_hidden())
             .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.faint).a11y_hidden())
             .on_press_tx(|s: &mut S, tx: &mut Tx| toggle_from(s, tx))
             // Down or Up opens it too, as on a Mac pop-up button.
@@ -1008,12 +1085,17 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                 }
                 false
             });
-        // Room for an address whole (108, O17), and it gives way first when To's line is full.
-        pick = Some(k.interactive(button.ml(0.0).max_w(340.0).min_w(0.0).shrink()));
+        let button = if own_line { button.max_w(look.measure - LABEL_W) } else { button.ml(0.0).max_w(340.0) };
+        pick = Some(k.interactive(button.min_w(0.0).shrink()));
     }
-    // From only when there's a choice (Superhuman's way; round 12's fixed "From" line said
-    // what couldn't be changed), always at the end of To's line: on an empty Bcc row it read as
-    // a Bcc (95).
+    // Keep From beside To when it fits. Above To otherwise, so an address and the copy
+    // controls never squeeze the recipient out, or read as part of an empty Bcc row.
+    let mut fields = col().key("compose-fields").w_full();
+    if own_line && let Some(button) = pick.take() {
+        fields = fields.child(row().w_full().min_h(row_h()).gap(8.0).center_y()
+            .child(text("From").w(LABEL_W).min_w(LABEL_W).font(ty::UI).color(i.muted).a11y_hidden())
+            .child(button));
+    }
     let pick_inline = pick;
     let trailing = |more: Option<El>, from: Option<El>| -> Option<El> {
         match (more, from) {
@@ -1021,11 +1103,12 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
             (more, from) => Some(row().gap(4.0).center_y().min_w(0.0).shrink().children(from).children(more)),
         }
     };
-    let mut fields = col().key("compose-fields").w_full();
+    // Keep the open menu immediately under its button, ahead of a narrow pane's recipients.
+    let mut addresses = Vec::new();
     if recipients_folded(c) {
         // A reply: who it goes to on one line, a press (or ⇧⌘O, or Tab to it and Return) opens
         // the rows. Cc Bcc and From stay at its end.
-        fields = fields.child(recipients_line::<S>(k, mail, d, trailing(more, pick_inline)));
+        addresses.push(recipients_line::<S>(k, mail, d, trailing(more, pick_inline)));
     } else if f.show_cc {
         // Bcc on its own row once asked for (or holding someone); beside a Cc a reply all
         // brought, a quiet "Bcc" at the end of Cc's row asks for it (out of the Tab order, as
@@ -1050,15 +1133,18 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                 .on_press_tx(|s: &mut S, tx: &mut Tx| show_cc(s, Field::Bcc, tx));
             k.interactive(b)
         });
-        fields = fields
-            .child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline)))
-            .child(rule())
-            .child(recipients::<S>(k, mail, c, Field::Cc, "Cc", ask_bcc));
+        addresses.push(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline)));
+        addresses.push(rule());
+        addresses.push(recipients::<S>(k, mail, c, Field::Cc, "Cc", ask_bcc));
         if bcc {
-            fields = fields.child(rule()).child(recipients::<S>(k, mail, c, Field::Bcc, "Bcc", None));
+            addresses.push(rule());
+            addresses.push(recipients::<S>(k, mail, c, Field::Bcc, "Bcc", None));
         }
     } else {
-        fields = fields.child(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline)));
+        addresses.push(recipients::<S>(k, mail, c, Field::To, "To", trailing(more, pick_inline)));
+    }
+    if !own_line {
+        fields.extend_children(addresses.drain(..));
     }
     // From an address it can't send from (not verified, or gone from the account): said here,
     // with the address as it is; never swapped for another without a word (round 16).
@@ -1128,7 +1214,7 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
                     .fill(if on { i.selection } else { rune::Color::TRANSPARENT })
                     .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
                     .gap(12.0)
-                    .child(text(lead).font(ty::UI).color(if on { i.text } else { i.muted }).a11y_hidden())
+                    .child(text(lead).font(ty::UI).color(if on { i.text } else { i.muted }).truncate().min_w(0.0).shrink().a11y_hidden())
                     .children(whole.map(|w| text(w).font(ty::UI).color(i.faint).truncate().shrink().a11y_hidden()))
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         s.compose_from(account.clone(), address.clone());
@@ -1146,6 +1232,22 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
             }
             fields = fields.child(list);
         }
+    }
+    fields.extend_children(addresses);
+    fields = fields.children(previous_cc::<S>(k, mail, c, look.measure));
+    // Extra headers live with Cc/Bcc. Keep an enabled request visible even
+    // after folding the recipients or reopening a saved draft.
+    if receipt_shown(c) {
+        let on = f.request_read_receipt;
+        let receipt = Checkbox::new(on)
+            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::ReadReceipt(!on), tx))
+            .build(k)
+            .key("compose-read-receipt")
+            .label(crate::words::READ_RECEIPT)
+            .help("Recipients can choose whether to send a receipt.")
+            .cursor(rune::Cursor::Pointer)
+            .child(text(crate::words::READ_RECEIPT).font(ty::UI).color(i.muted).a11y_hidden());
+        fields = fields.child(row().w_full().min_h(row_h()).center_y().pl(LABEL_W).child(receipt));
     }
     // Spelling is marked in what the person writes (71): the message, and a subject once it isn't
     // what was filled in ("Fwd: …"); never in addresses or the quoted original. The fields' menu
@@ -1206,12 +1308,29 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
     // Short: five lines to start (the field brought into view with the keys leaves four above
     // the foot held at the pane's edge), the message closer under the rule (73).
     let min_lines = if short { 5 } else { min_lines.max(3) };
-    let mut writing = col().key("compose-writing").w_full().gap(14.0).pt(if short { 6.0 } else { 14.0 }).child(body.min_h(min_lines as f32 * look.body.line_px()).animate_edit_layout());
+    let height = min_lines as f32 * look.body.line_px();
+    let top = if short { 6.0 } else { 14.0 };
     // In a short window the files are one line beside Send ("3 files") until it's pressed (73).
     let files_folded = short && !f.attachments.is_empty() && !c.files_all;
-    if !f.attachments.is_empty() && !files_folded {
-        writing = writing.child(files_list::<S>(k, mail, c, d));
-    }
+    let files = (!f.attachments.is_empty() && !files_folded).then(|| files_list::<S>(k, mail, c, d));
+    let body_height = height;
+    // Put the offer, then the actual file row, in the new message's existing room.
+    // The text's origin, the caret and the Send row stay where they were.
+    #[cfg(any(unix, windows))]
+    let (body_height, files) = if d.mode == Mode::New && (c.suggestion.offered().is_some() || (!short && c.suggestion.attached() && f.attachments.len() == 1)) {
+        let content = files.or_else(|| attachment_offer::<S>(k, c));
+        let slot = content.map(|content| {
+            // Five lines tall on a short screen: use the last two for the offer.
+            // After acceptance the normal file count appears beside Send.
+            if short { return content.max_w(360.0); }
+            row().key("compose-file-slot").w_full().max_w(360.0).min_h(60.0).px(11.0).py(9.0).center_y()
+                .radius(12.0).fill(i.raised).border(1.0, i.edge)
+                .transition(rune::Transition::offset(0.0, 4.0).combined(rune::Transition::opacity()).springs(rune::SpringPair::new(theme::motion::STANDARD, theme::motion::OVERLAY)))
+                .child(content)
+        });
+        (3.0 * look.body.line_px(), slot)
+    } else { (body_height, files) };
+    let mut writing = col().key("compose-writing").w_full().gap(14.0).pt(top).min_h(top + height).child(body.min_h(body_height).animate_edit_layout()).children(files);
     // A forward begun before its message's parts were known: its files are on their way (4W4).
     if c.files_wait.is_some() {
         writing = writing.child(row().key("compose-files-wait").w_full().h(36.0).center_y().child(text("Getting the files from the forwarded message…").font(ty::UI).color(i.muted).role("status")));
@@ -1410,7 +1529,7 @@ fn server_bar<S: Host>(k: &Kit, d: &crate::compose::Draft) -> Option<El> {
     )
 }
 
-fn small_button<S: Host>(k: &Kit, key: &str, label: &str, act: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+pub(super) fn small_button<S: Host>(k: &Kit, key: &str, label: &str, act: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let i = theme::ink(k.dark);
     k.interactive(
         row()
@@ -1462,6 +1581,50 @@ const FILES_KEY: &str = "compose-files";
 const FILES_MANY: usize = 8;
 const FILES_FEW: usize = 6;
 const THUMB: f32 = 28.0;
+
+#[cfg(any(unix, windows))]
+fn attachment_offer<S: Host>(k: &Kit, c: &Composer) -> Option<El> {
+    let file = c.suggestion.offered()?.clone();
+    let i = theme::ink(k.dark);
+    let folder = &c.suggestion.folder.as_ref()?.name;
+    let detail = format!("{folder} · {}", file.age());
+    let (_, glyph) = crate::parts::thread::kind(&crate::compose::mime_of(&file.name), &file.name);
+    let mark = row().size(THUMB, THUMB).radius(6.0).fill(i.chip).center().child(icon(glyph, 16.0).color(i.text)).a11y_hidden();
+    let words = col().gap(1.0).grow(1.0).shrink().min_w(0.0).help(format!("{} · {detail}", file.name))
+        .child(text(file.name.clone()).font(ty::UI_MEDIUM).color(i.text).truncate().a11y_hidden())
+        .children((!short()).then(|| text(detail.clone()).font(ty::META).color(i.muted).truncate().a11y_hidden()));
+    let label = format!("Suggested attachment: {}, {detail}", file.name);
+    let button = |key: &str, label: &str| {
+        row().key(format!("compose-suggest-{key}")).role("button").label(label.to_owned()).h(30.0).center()
+            .radius(7.0).focusable(!c.suggestion.reading()).focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+            .disabled(c.suggestion.reading())
+    };
+    let attach = button("attach", &format!("Attach {}", file.name)).px(11.0)
+        .child(text("Attach").font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            if tx.by_keys() { focus_field(s, Field::Body); }
+            s.compose_mut().accept_suggestion(&file, tx);
+        });
+    let pick = button("pick", "Choose another file").w(28.0).help("Choose another file…")
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.muted).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+            if tx.by_keys() { focus_field(s, Field::Body); }
+            attach_dialog(s, tx);
+        });
+    let actions = row().radius(8.0).center_y().craft_key(k.dark)
+        .child(k.interactive(attach)).child(el().w(1.0).h(15.0).fill(i.edge).a11y_hidden()).child(k.interactive(pick));
+    let dismiss = button("dismiss", "Dismiss suggestion").w(28.0).help("Dismiss suggestion (Esc)")
+        .child(icon(&icons::CLOSE, 12.0).color(i.muted).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+            if tx.by_keys() { focus_field(s, Field::Body); }
+            s.compose_mut().dismiss_suggestion();
+        });
+    // A pointer press keeps the editor and its selection, even on the tabbable buttons.
+    Some(row().key("compose-suggestion").role("group").label(label).live_region(LiveRegion::Polite)
+        .w_full().h(if short() { 32.0 } else { 40.0 }).gap(10.0).center_y().keeps_text_selection()
+        .child(mark).child(words).child(actions).child(k.interactive(dismiss)))
+}
 
 /// The files going with the draft, under the message: a picture's thumbnail or the file's
 /// kind, its name, its size (or that it moved, changed or is empty), and a way to take it off;

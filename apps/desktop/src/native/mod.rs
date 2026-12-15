@@ -862,6 +862,12 @@ pub(crate) fn open_url(s: &mut App, url: &str, tx: &mut Tx) {
         watch::clicked(s, click, tx);
         return;
     }
+    if url.get(..inbox_api::MAIL_LINK_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(inbox_api::MAIL_LINK_PREFIX)) {
+        s.native.show();
+        let link = crate::mail::links::Act::Follow(url.to_owned());
+        crate::host::Host::send(s, crate::mail::Event::Link(link), tx);
+        return;
+    }
     // An invitation from another server: put in Join's field, for the person to go on from.
     if url.starts_with(crate::servers::INVITE) && s.remote.available {
         s.native.show();

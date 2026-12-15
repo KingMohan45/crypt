@@ -480,13 +480,17 @@ fn turn<S: Host>(k: &Kit, mail: &Mail, c: &Ctx, run: &[&ReaderMessage]) -> El {
     for (x, m) in run.iter().enumerate() {
         let id = m.header.id.clone();
         let (blocks, refs, trimmed) = turn_blocks(mail, m);
-        let long = !mail.turn_more(&id) && !mail.turns_whole() && chars_of(&blocks) > LONG_TURN;
+        let long = !mail.turn_more(&id) && !mail.is_expanded(&id) && !mail.turns_whole() && chars_of(&blocks) > LONG_TURN;
         let shown = if long { first_of(&blocks) } else { blocks };
         let mut w = col().key(format!("m-{id}")).w_full().gap(sp.para);
         if x > 0 {
             // A second message in the run: its own time, a little air above it.
             w = w.pt(sp.para / 2.0).child(text(when(mail, m.header.date)).font(sp.time).color(i.faint).role("note").label(mail.clock().full_date(m.header.date)));
         }
+        if let Some(line) = crate::parts::impostor::line(k, m) {
+            w = w.child(line.mt(0.0));
+        }
+        w = w.children(earlier_message::<S>(k, c.key, m));
         let inline_ctx = InlineCtx::new(mail, m);
         if !shown.is_empty() {
             w = w.child(turn_words::<S>(k, &shown, &refs, sp, c.text_w, &inline_ctx));
@@ -679,11 +683,11 @@ pub(super) fn messages<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, pa
     let first_new = mail.first_new().and_then(|x| page.messages.get(x)).map(|m| m.header.id.clone());
     let all = runs(mail, &people);
     // A long conversation: the runs before the last KEEP and before what's new, unless one of
-    // them shows a message as it came, gather under "So far".
+    // them has a sender warning, an original or a directly opened message, gather under "So far".
     let gathered = if all.len() >= DIGEST_AT && !mail.turns_whole() && !mail.run_shown(&all[0][0].header.id) {
         let new_at = first_new.as_ref().and_then(|id| all.iter().position(|r| r.iter().any(|m| &m.header.id == id))).unwrap_or(all.len());
         let n = new_at.min(all.len() - KEEP);
-        let n = all[..n].iter().position(|r| r.iter().any(|m| mail.turn_original(&m.header.id))).unwrap_or(n);
+        let n = all[..n].iter().position(|r| r.iter().any(|m| m.impostor.is_some() || m.reply_context.as_ref().is_some_and(|r| r.conversation != key.id) || mail.turn_original(&m.header.id) || mail.is_expanded(&m.header.id))).unwrap_or(n);
         if n >= 2 { n } else { 0 }
     } else {
         0

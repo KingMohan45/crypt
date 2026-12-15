@@ -206,6 +206,14 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 
+/// A local task date as floating wall-clock milliseconds, before applying a zone.
+pub fn task_date(value: &str) -> Option<i64> {
+    if value.len() != 10 || value.as_bytes()[4] != b'-' || value.as_bytes()[7] != b'-' { return None; }
+    let date = value.parse::<jiff::civil::Date>().ok()?;
+    if !(1900..=9998).contains(&date.year()) { return None; }
+    Some(days_from_civil(date.year().into(), date.month() as u32, date.day() as u32) * 86_400_000)
+}
+
 impl LocalClock {
     /// A clock at `now_ms` with one fixed offset for every instant, on a 24-hour clock.
     pub fn new(now_ms: i64, offset_s: i32) -> Self {
@@ -289,6 +297,14 @@ impl LocalClock {
     /// The instant at `hour:minute` local time, `days` days from today.
     pub fn at(&self, days: i64, hour: u32, minute: u32) -> i64 {
         self.instant(self.day(self.now_ms) + days, hour, minute)
+    }
+
+    /// A floating calendar time has the local wall fields encoded as UTC.
+    /// Resolve it on the event's day, including the offset changes at DST.
+    pub fn resolve_wall(&self, wall_ms: i64) -> i64 {
+        let day = wall_ms.div_euclid(DAY_MS);
+        let t = wall_ms.rem_euclid(DAY_MS);
+        self.instant(day, (t / HOUR_MS) as u32, ((t % HOUR_MS) / MINUTE_MS) as u32) + t % MINUTE_MS
     }
 
     /// The first instant of `t`'s local month.
@@ -650,6 +666,16 @@ impl LocalClock {
     pub fn mail_date(&self, t: i64) -> String {
         let c = self.civil(t);
         format!("{}, {} {} {} at {}", &WEEKDAYS[c.weekday as usize][..3], c.day, &MONTHS[c.month as usize - 1][..3], c.year, self.time(t))
+    }
+
+    /// A task's due day in the local calendar, including the year when needed.
+    pub fn due_label(&self, due: &str) -> String {
+        let Some(wall) = task_date(due) else { return due.to_owned() };
+        let day = self.resolve_wall(wall);
+        if day == self.at(0, 0, 0) { "Today".into() }
+        else if day == self.at(1, 0, 0) { "Tomorrow".into() }
+        else if self.civil(day).year == self.civil(self.now_ms).year { self.day_month(day) }
+        else { self.long_date(day) }
     }
 
     /// "12 Nov".

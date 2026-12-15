@@ -192,6 +192,7 @@ enum Done {
     Invitations {
         id: u64,
         key: Key,
+        message: String,
         answer: Option<(String, inbox_mail::invite::Partstat)>,
         result: Result<invites::Read>,
     },
@@ -479,6 +480,7 @@ enum Done {
         id: u64,
         result: Result<u16>,
     },
+    Document(inbox_store::file_text::Document, Option<String>),
     Attachment {
         id: u64,
         job: attach::Job,
@@ -558,6 +560,7 @@ struct Worker {
     transfers: broadcast::Sender<TransferProgress>,
     /// Attachment fetches by request: the job and its half-written file.
     fetching: BTreeMap<u64, (AbortHandle, PathBuf)>,
+    indexing_file: bool,
     checks: broadcast::Sender<CheckProgress>,
     sign_in: broadcast::Sender<SignInProgress>,
     /// The loopback sign-in address's holder, and the sign-in generation (see google_auth).
@@ -625,6 +628,7 @@ struct Worker {
     adopt_waiting: BTreeMap<String, u64>,
     /// Snoozes waiting for the app's snooze label to be made (round 11).
     snooze_waiting: BTreeMap<String, Vec<(u64, Key, i64)>>,
+    snooze_checked_ms: i64,
     /// Accounts whose unreadable messages are being read again, the requests waiting for it,
     /// and how many were read meanwhile (round 12).
     rereading: BTreeSet<String>,
@@ -747,8 +751,8 @@ attach::clean_partial(&o.profile);
     if o.automatic_sync&&!fixture&&let Ok((named,_))=inbox_store::plan::credential_handles(&o.profile){for h in named{secrets::tag(&h,true);}}
     }
     store.init_local_journal()?;
-    let(push,incoming)=mpsc::channel(4);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
-      auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
+    let(push,incoming)=mpsc::channel(4);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),indexing_file:false,checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
+      auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),snooze_checked_ms:0,rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
       jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).is_ok_and(|v|v.trim()=="1"),pending_change:None,coalescing:false};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
     // Copies of attached files nothing names any more (sent, discarded, removed).
@@ -855,12 +859,18 @@ attach::clean_partial(&o.profile);
       let open_due=w.open_due();
       let arrival_due=w.arrival_deadline();
       // Index existing mail for search in small transactions while nothing else is waiting.
-      let indexing=w.store.search_backlog().unwrap_or(0)>0;
+      let indexing=!w.indexing_file && w.store.search_pending().unwrap_or(false);
       tokio::select!{
         _=w.meta.fresh_notify.notified()=>{crate::log::ok_or_note("fresh reset failed",w.flush_pending_fresh());},
         _=tokio::time::sleep_until(arrival_due.unwrap_or_else(Instant::now).into()),if arrival_due.is_some()=>w.release_arrivals(),
         _=tokio::time::sleep_until(expiry.unwrap_or_else(Instant::now).into()),if expiry.is_some()=>w.prepared.retain(|_,p|p.expires>Instant::now()),
-        _=tokio::time::sleep(Duration::from_millis(5)),if indexing=>{crate::log::ok_or_note("search index step failed", w.store.index_some());},
+        _=tokio::time::sleep(Duration::from_millis(5)),if indexing=>{
+            match w.store.index_some() {
+                Ok(0) => w.index_next_document(),
+                Ok(_) => (),
+                Err(e) => crate::log::note("search index step failed", e),
+            }
+        },
         _=tokio::time::sleep_until(hd.unwrap_or_else(Instant::now).into()),if hd.is_some()=>{let ready=w.accounts.iter().filter(|(a,s)|s.job.is_some()&&s.deep&&!w.heads.contains_key(*a)&&s.next_head<=Instant::now()).map(|(a,_)|a.clone()).collect::<Vec<_>>();let every=w.pass_head_interval();for a in ready{if let Some(s)=w.accounts.get_mut(&a){s.next_head=Instant::now()+every;}crate::log::ok_or_note("check_head failed",w.check_head(&a,None));}}
         _=tokio::time::sleep_until(send_due.as_ref().map(|v|v.0).unwrap_or_else(Instant::now).into()),if send_due.is_some()=>{if let Some((_,a))=send_due{w.schedule_mail(&a)?;}}
         _=tokio::time::sleep_until(clean_due.as_ref().map(|v|v.0).unwrap_or_else(Instant::now).into()),if clean_due.is_some()=>{if let Some((_,a))=clean_due&& !w.clean_drafts_for(&a,None).unwrap_or(false){crate::log::ok_or_note("store: draft_cleanup_defer failed",w.store.draft_cleanup_defer(&a));}}
@@ -1742,6 +1752,16 @@ impl Worker {
                     .map(|(a, id)| Key::new(a, id))
                     .collect(),
             ),
+            Command::SetTask { key, title, due, revision } => {
+                let task = self.store.set_task(&key, revision, Some((title, due)))?;
+                self.changed(vec![key.account.clone()], vec![key], false, true, true, false)?;
+                Answer::Task(task)
+            }
+            Command::CompleteTask { key, revision } => {
+                self.store.set_task(&key, Some(revision), None)?;
+                self.changed(vec![key.account.clone()], vec![key], false, true, true, false)?;
+                Answer::Task(None)
+            }
             Command::WatchThread { key, on } => {
                 if self.store.watch_set(&key.account, &key.id, on, submission::now())? {
                     self.changed(vec![key.account.clone()], vec![key], true, true, true, false)?;
@@ -1761,6 +1781,10 @@ impl Worker {
                     return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "smtpTestRequired")));
                 }
                 let u = self.store.unsubscribe(&a, &message)?.ok_or(Fault::Invalid)?;
+                let (sender, list) = self.store.unsubscribe_target(&a, &message, &u)?.ok_or(Fault::Invalid)?;
+                if self.store.unsubscribe_pending(&a, &sender, &list)? {
+                    return Err(Fault::Busy);
+                }
                 match how {
                     UnsubscribeHow::Agent => {
                         self.unsub_agent(id, a, message, &u)?;
@@ -1803,9 +1827,7 @@ impl Worker {
                         d.fields.subject = if m.subject.is_empty() { "unsubscribe".into() } else { m.subject.clone() };
                         d.fields.body = m.body.clone();
                         d.from = Some(self.store.select_from(&a, None, &[])?.address);
-                        self.store.save_new_draft(&d)?;
-                        let o = self.freeze_submission(&d, None)?;
-                        self.store.unsubscribed(&a, &message, "mail", submission::now())?;
+                        let o = self.freeze_submission(&d, None, Some((&sender, &list)))?;
                         Answer::Submission(self.explained(o))
                     }
                 }
@@ -1838,16 +1860,9 @@ impl Worker {
                         self.store.dismiss_recommendation(&id, now)?;
                         inbox_api::SenderChoiceKind::Important
                     }
-                    inbox_api::RecommendationAction::Unsubscribe => {
-                        if self.store.sender_unsubscribe(&account, &sender)?.is_none() {
-                            return Err(Fault::Provider(s::ProviderFailure::local(
-                                s::FailureKind::InvalidRequest,
-                                "unsubscribeUnavailable",
-                            )));
-                        }
-                        self.store.dismiss_recommendation(&id, now)?;
-                        inbox_api::SenderChoiceKind::Other
-                    }
+                    // A split choice is not permission to contact a list. The
+                    // dedicated Unsubscribe command has its own send permission.
+                    inbox_api::RecommendationAction::Unsubscribe => return Err(Fault::Invalid),
                 };
                 self.store.set_sender_choice(&account, &sender, Some(choice), now)?;
                 crate::log::ok_or_note(
@@ -2009,7 +2024,7 @@ impl Worker {
                 if d.revision != revision {
                     return Err(Fault::Stale);
                 }
-                let o = self.freeze_submission(&d, None)?;
+                let o = self.freeze_submission(&d, None, None)?;
                 Answer::Submission(self.explained(o))
             }
             Command::DiscardHeldSend(id) => {
@@ -2049,8 +2064,12 @@ impl Worker {
             | Command::SearchMessages { .. }
             | Command::WatchEvents { .. }
             | Command::SearchMail { .. }
+            | Command::SearchSelection { .. }
             | Command::Locate(_)
+            | Command::LocateMail { .. }
             | Command::DraftRows { .. }
+            | Command::Agenda { .. }
+            | Command::Tasks { .. }
             | Command::Files { .. } => {
                 return Err(Fault::Invalid);
             }
@@ -2833,7 +2852,7 @@ impl Worker {
                 for a in accounts {
                     let got = match &chosen {
                         None => self.store.scoped_targets_all(&scope, &a),
-                        Some(ks) => ks.iter().filter(|k| k.account == a).map(|k| self.store.scoped_targets(&scope, &a, &k.id).map(|ids| (k.id.clone(), ids))).filter(|r| r.as_ref().map_or(true, |(_, ids)| !ids.is_empty())).collect::<inbox_store::Result<Vec<_>>>(),
+                        Some(ks) => self.store.scoped_targets_for(&scope, &a, ks.iter().filter(|k| k.account == a).map(|k| k.id.clone())),
                     };
                     let timing = self.fixture && inbox_source::lab_var_os!("INBOX_TEST_TIMING").is_some();
                     if timing {
@@ -3043,7 +3062,7 @@ impl Worker {
                 self.hydrate(id, key, message)?;
                 return Ok(());
             }
-            c @ (Command::Rules | Command::PutRule(_) | Command::DeleteRule(_) | Command::DryRunRule(_) | Command::RunRule(_) | Command::UndoRuleRun(_) | Command::ReadRule(_)) => {
+            c @ (Command::Rules | Command::ImportRules { .. } | Command::PutRule(_) | Command::DeleteRule(_) | Command::DryRunRule(_) | Command::RunRule(_) | Command::UndoRuleRun(_) | Command::ReadRule(_)) => {
                 return self.autopilot_command(id, c);
             }
         };
@@ -3797,7 +3816,12 @@ impl Worker {
                     // listed and fetched as its own) go with their messages.
                     if d.source_kind == "imap" {
                         let keep: Vec<String> = d.collections.iter().map(|c| c.key.clone()).collect();
-                        self.store.forget_folders(&a, &keep)?;
+                        // Only a single new user folder can be a rename candidate. The store
+                        // checks the original snoozed messages against it after it syncs.
+                        let known: BTreeSet<_> = before.iter().map(|old| &old.0).collect();
+                        let mut fresh = d.collections.iter().filter(|b| b.role == s::Role::Custom && !known.contains(&b.key));
+                        let candidate = fresh.next().filter(|_| fresh.next().is_none()).map(|b| b.key.as_str());
+                        self.store.forget_folders(&a, &keep, candidate)?;
                     }
                     let caps_changed = self.store.update_caps(&a, &caps)?;
                     let after = self
@@ -4156,6 +4180,9 @@ impl Worker {
                 crate::log::ok_or_note("clean_drafts failed", self.clean_drafts(a));
             }
         }
+        if matches!(r, Ok(true)) {
+            crate::log::ok_or_note("expired offers", self.expire_offers(a));
+        }
         if let Some(id) = req {
             self.reply(id, r.map(|_| Answer::Synced(delta)));
         }
@@ -4454,6 +4481,9 @@ impl Worker {
             let ev_keys: Vec<Key> = evicted.into_iter().collect::<BTreeSet<_>>().into_iter().map(|(a, c)| Key::new(a, c)).collect();
             crate::log::ok_or_note("eviction notice failed", self.changed(ev_accounts, ev_keys, false, false, true, false));
         }
+        for entry in &here {
+            self.body_rules_ready(&key.account, entry);
+        }
         if waiting.iter().any(|(_, m)| !here.contains(m)) {
             self.thread_skip.insert(key.clone());
         }
@@ -4483,7 +4513,7 @@ impl Worker {
                 self.finish_reread(a, entries, result)
             }
             Done::Microsoft { id, input, key, result } => self.finish_ms(id, input, key, result),
-            Done::Invitations { id, key, answer, result } => self.finish_invitations(id, key, answer, result),
+            Done::Invitations { id, key, message, answer, result } => self.finish_invitations(id, key, message, answer, result),
             Done::ServerSearch { id, results, not_searched } => self.finish_server_search(id, results, not_searched),
             Done::StepCounts { request, a, epoch, result } => {
                 let r = result.and_then(|counts| self.finish_step(&a, epoch, counts));
@@ -4751,6 +4781,16 @@ impl Worker {
                 }),
             );
             }
+            Done::Document(doc, text) => {
+                self.indexing_file = false;
+                if let Err(e) = self.store.finish_document(doc, text) {
+                    crate::log::note("attachment index write failed", e);
+                } else if !self.store.search_pending().unwrap_or(true) {
+                    // Refresh a search still being typed and saved split counts once,
+                    // rather than moving the results after each cached attachment.
+                    crate::log::ok_or_note("search refresh failed", self.changed(vec![], vec![], false, true, false, false));
+                }
+            }
             Done::Attachment { id, job, result } => self.finish_attachment(id, job, result),
             Done::Sync { a, epoch, result } => {
                 if self.accounts.get(&a).is_some_and(|w| w.run == epoch) {
@@ -4966,6 +5006,9 @@ impl Worker {
                 if valid {
                     if !job.spec && self.opened.as_ref() == Some(&key) {
                         crate::log::ok_or_note("advance_open failed", self.advance_open(&key));
+                    }
+                    if r.is_ok() {
+                        self.body_rules_ready(&key.account, &msg);
                     }
                     if r.is_ok() && let Some(seq) = job.arrival {
                         self.arrival_body_stored(seq, &key, &msg);

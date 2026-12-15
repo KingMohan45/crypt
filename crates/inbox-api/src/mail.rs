@@ -326,6 +326,11 @@ pub struct WriteRights {
     #[serde(default)]
     pub archive_from: Option<String>,
 }
+/// Known IMAP move receipt details. Only these local explanations, never arbitrary
+/// server text, are suitable for the action notice.
+pub const COPY_UNCONFIRMED: &str = "Copied, but this server couldn't confirm it, so the original was left where it was";
+pub const MOVE_IN_BOTH: &str = "Move incomplete. Matching mail is in both folders";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionFailure {
     ServerRejected,
@@ -363,6 +368,9 @@ pub struct Waiting {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Outgoing {
+    /// A generated list request. Undo cancels it without opening a composer.
+    #[serde(default)]
+    pub unsubscribe: bool,
     /// Not sent yet: why, and when it is tried again. None once accepted, rejected or canceled,
     /// or while it is being handed over.
     pub waiting: Option<Waiting>,

@@ -1,32 +1,36 @@
 //! Calm, flat Suggestions surface (zero AI badges, zero layout shift, pure `theme::ink` tokens).
 //! Renders either the quiet one-line band prompt or the list-place review view matching `clean.rs`.
-use inbox_api::{Recommendation, RecommendationAction};
-use rune::{Cursor, El, Tx, col, el, row, text};
+use inbox_api::{Recommendation, RecommendationAction, RecommendationKind};
+use rune::{Cursor, El, Tx, col, row, text};
 use rune_kit::Kit;
 
 use crate::app::App;
 use crate::host::Host;
 use crate::mail::suggest::Act;
-use crate::mail::{Event, Mail};
+use crate::mail::{Event, Mail, UnsubState, UnsubWay};
 use crate::theme::{self, frame as f, ty, weight};
 
 pub const TITLE: &str = "Suggestions";
 const LINE_MAX: f32 = 340.0;
 
-fn act(k: &Kit, key: String, words: &'static str, event: Event) -> El {
+fn act(k: &Kit, key: String, words: &'static str, primary: bool, event: Event) -> El {
     let i = theme::ink(k.dark);
     k.interactive(
         row()
             .key(key)
             .role("button")
             .label(words)
-            .h(28.0)
+            .h(if f::touch() { 44.0 } else { 32.0 })
             .px(8.0)
             .center()
             .radius(6.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover(i.hover)
+            .press(i.pressed)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(Cursor::Pointer)
-            .child(text(words).font(ty::META).color(i.muted).a11y_hidden())
+            .child(text(words).font(ty::CONTROL).color(if primary { i.accent } else { i.muted }).a11y_hidden())
             .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(event.clone(), tx)),
     )
 }
@@ -34,22 +38,43 @@ fn act(k: &Kit, key: String, words: &'static str, event: Event) -> El {
 fn suggest_row(k: &Kit, mail: &Mail, n: usize, r: &Recommendation) -> El {
     let i = theme::ink(k.dark);
     let cursor = n == mail.suggest_at();
-    let height = crate::parts::rows::column::row_height(inbox_core::Density::Default, f::phone());
+    let compact = f::width() < 760.0 || (r.actions.len() > 2 && f::width() < 960.0);
     use crate::parts::rows::column::{ROW_TEXT, SENDER_READ};
-
-    let who = text(r.name.clone())
-        .font(weight(ROW_TEXT, SENDER_READ))
-        .color(i.text)
-        .truncate()
-        .shrink();
-    let reason = text(r.reason.clone())
-        .font(ROW_TEXT)
-        .color(i.muted)
-        .truncate_fade()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0);
-
+    let account = mail.directory().account(&r.account).map_or(&r.account, |a| &a.info.name);
+    let several = mail.find_accounts().nth(1).is_some();
+    let name = if several { format!("{} · {account}", r.name) } else { r.name.clone() };
+    let failed = r.unsubscribe.as_ref().and_then(|(id, _, _)| match mail.unsub_state(id) {
+        Some(UnsubState::Failed(why)) => Some(why),
+        _ => None,
+    });
+    let why = if let Some(why) = failed {
+        why.clone()
+    } else if mail.suggest_sending(r) {
+        "Unsubscribing…".to_owned()
+    } else if r.kind == RecommendationKind::UnsubscribeCandidate {
+        format!("You deleted {} emails without opening them.", r.deleted_unopened)
+    } else {
+        r.reason.clone()
+    };
+    let who = row().w_full().center_y().gap(5.0)
+        .child(text(r.name.clone()).font(weight(ROW_TEXT, SENDER_READ)).color(i.text).shrink().min_w(0.0).truncate_fade())
+        .children(several.then(|| {
+            let label = format!("· {account}");
+            let room = if compact { f::width() * 0.36 } else { f::sender() * 0.48 };
+            let width = rune::text::measure(&label, &[], ty::META, None).0.ceil().min(room);
+            text(label).font(ty::META).color(i.muted).truncate_fade().min_w(width).max_w(width)
+        }));
+    let identity = col().min_w(0.0).gap(1.0)
+        .child(who)
+        .children((r.name != r.sender).then(|| text(r.sender.clone()).font(ty::META).color(i.muted).wrap_anywhere()));
+    let reason = text(why.clone()).font(ROW_TEXT).color(i.muted).wrap_anywhere();
+    let words = if compact {
+        col().w_full().gap(4.0).child(identity.w_full()).child(reason)
+    } else {
+        row().grow(1.0).min_w(0.0).gap(24.0).center_y()
+            .child(identity.w(f::sender()).min_w(f::sender()))
+            .child(reason.grow(1.0).shrink().min_w(0.0))
+    };
     let mut acts = Vec::new();
     for &action in &r.actions {
         let label = match action {
@@ -57,75 +82,52 @@ fn suggest_row(k: &Kit, mail: &Mail, n: usize, r: &Recommendation) -> El {
             RecommendationAction::MoveToOther => "Other",
             RecommendationAction::MoveToImportant => "Important",
             RecommendationAction::Unsubscribe => {
-                if mail.suggest_way(r).is_none() {
-                    continue;
+                match mail.suggest_way(r) {
+                    None => continue,
+                    Some(UnsubWay::Page(_)) => "Open unsubscribe page",
+                    Some(_) if failed.is_some() => "Try again",
+                    Some(_) => "Unsubscribe",
                 }
-                "Unsubscribe"
             }
             RecommendationAction::Keep => "Keep",
         };
-        acts.push(act(
-            k,
-            format!("suggest-act-{n}-{label}"),
-            label,
-            Event::Suggest(Act::ApplyAt(n, action)),
-        ));
+        let key = if action == RecommendationAction::Unsubscribe && let Some((id, _, _)) = &r.unsubscribe {
+            // The shared confirmation menu anchors to the message's link.
+            format!("unsubscribe-{id}")
+        } else {
+            format!("suggest-act-{n}-{label}")
+        };
+        acts.push(act(k, key, label, acts.is_empty(), Event::Suggest(Act::ApplyAt(n, action))));
     }
     acts.push(act(
         k,
         format!("suggest-dismiss-{n}"),
         "Dismiss",
+        false,
         Event::Suggest(Act::DismissAt(n)),
     ));
 
-    let a11y_label = format!("{}: {}", r.name, r.reason);
-    let mut row_el = row()
+    let actions = row().key(format!("suggest-acts-{n}")).gap(2.0).center_y().children(acts);
+    let main = if compact { col().gap(2.0).items_start() } else { row().gap(12.0).center_y() };
+    let mut row_el = main
         .key(format!("suggest-{}", r.id))
         .role("option")
-        .label(a11y_label)
-        .hover_group()
+        .label(format!("{name}, {}: {why}", r.sender))
         .w_full()
-        .h(height)
+        .py(if compact { 10.0 } else { 8.0 })
         .pl(f::text_x() - f::inset())
         .pr(f::end() - f::inset())
         .radius(8.0)
-        .center_y()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(Cursor::Pointer)
         .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::Suggest(Act::At(n)), tx))
-        .child(row().w(f::sender()).min_w(f::sender()).child(who).a11y_hidden())
-        .child(el().w(24.0))
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .clip_rounded(0.0)
-                .child(reason)
-                .a11y_hidden(),
-        );
-
+        .child(words.a11y_hidden())
+        .child(if compact { actions.w_full().flex_wrap().ml(-8.0) } else { actions.mr(-8.0) });
     if !f::touch() {
         row_el = row_el.on_pointer_move_local(move |s: &mut App, p: rune::PointerEvent, tx: &mut Tx| {
             s.send(Event::Suggest(Act::Point(n, [p.window_x, p.window_y])), tx)
         });
-        let acts_row = row()
-            .key(format!("suggest-acts-{n}"))
-            .gap(2.0)
-            .center_y()
-            .children(acts);
-        let group_vis = if cursor {
-            acts_row
-        } else {
-            acts_row.group_opacity(0.0, 1.0)
-        };
-        row_el = row_el.child(group_vis.pin(
-            None,
-            Some((height - 28.0) / 2.0),
-            Some(f::end() - f::inset() - 8.0),
-            None,
-        ));
     }
-
     if cursor {
         row_el = row_el.fill(i.selected).focus_selected(true);
     }
@@ -189,13 +191,17 @@ pub fn band_line(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
     let font = weight(ty::CONTROL, 520.0);
     let (pad, gap, end) = (10.0, 6.0, 10.0);
     let review = rune::text::measure("Review", &[], font, None).0.ceil() + 2.0 * pad;
-    let avail = (room() - review - gap - end).min(LINE_MAX);
+    let room = room();
+    let avail = (room - review - gap - end).min(LINE_MAX);
     let words = named
         .into_iter()
         .find(|w| rune::text::measure(w, &[], ty::META, None).0.ceil() <= avail);
     let (said, label) = match &words {
-        Some(_) => ("Review".to_owned(), "Review triage suggestions".to_owned()),
-        None => (compact.clone(), format!("Review {compact}")),
+        Some(_) => ("Review".to_owned(), "Review suggestions".to_owned()),
+        None if rune::text::measure(&compact, &[], font, None).0.ceil() + 2.0 * pad + end <= room => {
+            (compact.clone(), format!("Review {compact}"))
+        }
+        None => return None,
     };
     let button = row()
         .key("suggest-review")

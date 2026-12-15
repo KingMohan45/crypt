@@ -86,6 +86,10 @@ pub fn row_key(index: usize) -> String {
 /// label ("/" in a label would split a key path).
 fn item_key_base(c: &Command) -> String {
     match &c.event {
+        Event::Space(crate::mail::spaces::Act::Toggle(id)) => format!("space-account-{id}"),
+        Event::Space(crate::mail::spaces::Act::Save) => "space-save".into(),
+        Event::Space(crate::mail::spaces::Act::Remove) => "space-remove".into(),
+        Event::Space(crate::mail::spaces::Act::Confirm) => "space-confirm".into(),
         Event::Activate(Item::Thread(k)) => format!("cmd-thread-{}", crate::mail::key_str(k)),
         _ => format!("cmd-{}-{}", c.group.name(), c.label.replace('/', "_")),
     }
@@ -183,7 +187,9 @@ fn command_row<S: Host>(k: &Kit, mail: &Mail, index: usize, item_key: &str, c: &
     if c.checked == Some(true) {
         r = r.child(icon(&glyphs::CHECK, 14.0).key("cmd-check").color(i.muted).a11y_hidden());
     }
-    if let Some(chord) = c.chord {
+    if matches!(c.event, Event::Space(crate::mail::spaces::Act::Save)) {
+        r = r.child(caps(k, vec![if cfg!(target_os = "macos") { "⌘".into() } else { "Ctrl".into() }, "↵".into()]));
+    } else if let Some(chord) = c.chord {
         r = r.shortcut_hint(chord).child(caps(k, chord.split(' ').map(str::to_owned).collect()));
     } else if let Some(key) = c.keys.first() {
         r = r.shortcut_hint(keys::label(key)).child(caps(k, keys::keycaps(key)));
@@ -210,7 +216,7 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
         .plain()
         .large()
         .text_style(QUERY)
-        .placeholder(if mail.command_verb().is_empty() { "Search mail, or type a command" } else { crate::mail::commands::time_hint(mail.command_verb()).unwrap_or("") })
+        .placeholder(if let Some(hint) = mail.task_placeholder() { hint } else if mail.editing_space() { "Name" } else if mail.command_verb().is_empty() { "Search mail, or type a command" } else { crate::mail::commands::time_hint(mail.command_verb()).unwrap_or("") }.to_owned())
         // The dialog is "Command menu"; the field says what it's for, not the name again (87).
         .label("Search mail, or type a command")
         .active_descendant(Some(keys.get(active).cloned().unwrap_or_else(|| row_key(active))))
@@ -248,6 +254,7 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
                 _ if ctrl("ctrl+p") => Event::CommandMove(-1),
                 Key::PageDown => page(s, PAGE),
                 Key::PageUp => page(s, -PAGE),
+                Key::Enter if s.mail().editing_space() && (ev.mods.cmd || ev.mods.ctrl) => Event::Space(crate::mail::spaces::Act::Save),
                 Key::Enter => Event::CommandRun,
                 Key::Escape => Event::CloseOverlay,
                 _ => return false,
@@ -257,7 +264,7 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
         })
         .build(k)
         .key(INPUT_KEY)
-        .label(if mail.command_verb().is_empty() { "Search mail and commands".to_owned() } else { format!("{}…", mail.command_verb().trim_end()) });
+        .label(if mail.editing_space() { "Space name".to_owned() } else if mail.command_verb().is_empty() { "Search mail and commands".to_owned() } else { format!("{}…", mail.command_verb().trim_end()) });
     // L and V's verb, fixed before the field ("Label as"): what's typed is only the name.
     let verb = mail.command_verb().trim_end().to_owned();
     let field = if verb.is_empty() {
@@ -282,7 +289,7 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
                     .pt(top)
                     .px(12.0)
                     .center_y()
-                    .child(text(c.group.name()).font(ty::HEADING).color(i.faint)),
+                    .child(text(if mail.editing_space() { mail.space_prompt().unwrap_or("Inboxes") } else if mail.task_placeholder().is_some() { "Due date" } else { c.group.name() }).font(ty::HEADING).color(i.faint)),
             );
             group = Some(c.group);
             // A question's answer, over the conversations it comes from.
@@ -343,8 +350,11 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
                 Some(_) => "Type the label's new name.".to_owned(),
             })
         });
-        // Remind me: the words aren't a time.
-        let why = why.or_else(|| q.strip_prefix(crate::mail::commands::FOLLOW_VERB.trim_end()).map(str::trim).filter(|t| !t.is_empty()).map(crate::words::not_a_time));
+        // Availability comes before parsing a time: "if no reply" belongs to the verb.
+        let why = why.or_else(|| {
+            let time = crate::mail::commands::followup_time(&q)?;
+            Some(mail.followup_unavailable().map(str::to_owned).unwrap_or_else(|| crate::words::not_a_time(time)))
+        });
         let why = why.or_else(|| q.strip_prefix(crate::mail::commands::REMIND_VERB.trim_end()).map(str::trim).filter(|t| !t.is_empty()).map(crate::words::not_a_time));
         let why = why.or_else(|| q.strip_prefix(crate::mail::commands::LATER_VERB.trim_end()).map(str::trim).filter(|t| !t.is_empty()).map(crate::words::not_a_time));
         // Label as, Move to: there's none by that name.
@@ -356,7 +366,7 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
             };
             named("label as").or_else(|| named("move to")).map(|n| crate::words::no_such_mailbox(folders, &n))
         });
-        let words = date_hint.or(across).or(why).unwrap_or_else(|| format!("No mail or commands match “{q}”"));
+        let words = mail.task_problem().map(str::to_owned).or(date_hint).or(across).or(why).unwrap_or_else(|| format!("No mail or commands match “{q}”"));
         // Under a time's verb, a row's height, so a line here in a result's place leaves the
         // panel as it was.
         let timed = crate::mail::commands::time_hint(mail.command_verb()).is_some();
@@ -376,6 +386,9 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
     let (_, row_top) = crate::shell::zen::head(window);
     let top = theme::frame::safe()[0].max(0.0) + row_top + 9.0;
     let list_h = (window - top - 65.0 - 24.0).clamp(120.0, 8.0 * ROW_H + 12.0);
+    let list_h = if mail.editing_space() || mail.task_placeholder().is_some() {
+        list_h.min(32.0 + commands.len().max(1) as f32 * ROW_H + theme::depth::SHEET_INSET)
+    } else { list_h };
     let morph = crate::shell::turn::palette_motion() == crate::shell::turn::PaletteMotion::Morph;
     let content = col()
         .key("command-content")
@@ -389,7 +402,7 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
                 .gap(4.0)
                 .center_y()
                 .instant_changes()
-                .child(icon(&glyphs::SEARCH, 16.0).color(i.faint).a11y_hidden())
+                .child(icon(if mail.editing_space() { &crate::icons::TRAY } else { &glyphs::SEARCH }, 16.0).color(i.faint).a11y_hidden())
                 .child(field.grow(1.0)),
         )
         .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())

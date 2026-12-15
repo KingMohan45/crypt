@@ -17,7 +17,7 @@ use crate::theme::Craft as _;
 use crate::words as w;
 
 /// The kind choices' width, so the fields beside them start on one edge.
-const CHOICE_W: f32 = 150.0;
+const CHOICE_W: f32 = 178.0;
 /// A rule's On | Off choice in Settings.
 const ON_OFF_W: f32 = 120.0;
 /// A matched conversation's sender column.
@@ -132,7 +132,7 @@ fn words_field<S: Host>(
         .placeholder(placeholder.to_owned(), i.faint)
         .caret(i.text, k.selection())
         .label(label)
-        .spellcheck(mail.settings().spellcheck)
+        .spellcheck(mail.settings().spellcheck && !matches!(field, Field::When(_)))
         .on_edit(move |s: &mut S| s.rule_edit(field))
         .on_input_change(send::<S>(Act::Edited(field)))
         .on_input_key(keys::<S>);
@@ -183,14 +183,15 @@ fn choice<S: Host>(
                 .color(i.muted)
                 .a11y_hidden(),
         )
-        .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
-            use rune::{PopupItem, PopupMenu};
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            use crate::popup::Menu as PopupMenu;
+            use rune::PopupItem;
             let mut menu = PopupMenu::new();
             for (id, name, on) in &items {
                 menu = menu.item(PopupItem::new(id.as_str(), name.as_str()).checked(*on));
             }
             let pick = pick.clone();
-            tx.popup_menu(menu, anchor.as_str(), move |s: &mut S, picked, tx| {
+            s.popup_menu(tx, menu, anchor.as_str(), move |s: &mut S, picked, tx| {
                 if let Some(act) = picked.and_then(|p| pick(p)) {
                     s.send(Event::Rule(act), tx);
                 }
@@ -237,18 +238,31 @@ fn add<S: Host>(k: &Kit, key: &str, words: &str, act: Act) -> El {
         .child(button::<S>(k, key, words, false, true, act).ml(-12.0))
 }
 
+fn rule_row(key: String, kind: El, value: El, remove: El, field: bool) -> El {
+    let head = row().w_full().h(44.0).gap(8.0).center_y();
+    if !field {
+        return head.key(key).px(24.0).child(kind.shrink().min_w(0.0)).child(el().grow(1.0)).child(remove);
+    }
+    if theme::frame::width() < 500.0 {
+        return col().key(key).w_full().px(24.0).pb(8.0)
+            .child(head.child(kind.w(0.0).min_w(0.0).grow(1.0)).child(remove))
+            .child(row().w_full().child(value));
+    }
+    head.key(key).px(24.0).child(kind).child(value).child(remove)
+}
+
 fn when_row<S: Host>(k: &Kit, mail: &Mail, at: usize, w: &m::WhenRow) -> El {
-    let items = When::ALL
-        .iter()
-        .map(|x| (x.id().to_owned(), x.name().to_owned(), *x == w.kind))
+    let choices = w.kind.choices();
+    let items = choices.iter()
+        .map(|x| (x.id(), x.name(), *x == w.kind))
         .collect();
     let kind = choice::<S>(
         k,
         format!("rule-when-{at}-kind"),
         "When".to_owned(),
-        w.kind.name().to_owned(),
+        w.kind.name(),
         items,
-        move |id| When::from_id(id).map(|x| Act::SetWhen(at, x)),
+        move |id| choices.iter().find(|x| x.id() == id).map(|&x| Act::SetWhen(at, x)),
     );
     let rest = match w.kind.placeholder() {
         Some(p) => words_field::<S>(
@@ -257,7 +271,7 @@ fn when_row<S: Host>(k: &Kit, mail: &Mail, at: usize, w: &m::WhenRow) -> El {
             format!("rule-when-{at}-words"),
             &w.words,
             p,
-            w.kind.name().to_owned(),
+            w.kind.name(),
             Field::When(at),
         ),
         None if w.kind == When::Is => {
@@ -279,26 +293,15 @@ fn when_row<S: Host>(k: &Kit, mail: &Mail, at: usize, w: &m::WhenRow) -> El {
         }
         None => el().grow(1.0),
     };
-    row()
-        .key(format!("rule-when-{at}"))
-        .w_full()
-        .h(44.0)
-        .px(24.0)
-        .gap(8.0)
-        .center_y()
-        .child(kind)
-        .child(rest)
-        .child(remove::<S>(
-            k,
-            format!("rule-when-{at}-remove"),
-            "Remove condition",
-            Act::RemoveWhen(at),
-        ))
+    let remove = remove::<S>(k, format!("rule-when-{at}-remove"), "Remove condition", Act::RemoveWhen(at));
+    rule_row(format!("rule-when-{at}"), kind, rest, remove, w.kind.placeholder().is_some() || w.kind == When::Is)
 }
 
 fn then_row<S: Host>(k: &Kit, mail: &Mail, at: usize, t: &m::ThenRow) -> El {
+    let single = mail.rules().sheet.as_ref().and_then(|s| s.kept.as_ref()).is_some_and(|r| r.message_only);
     let items = Then::ALL
         .iter()
+        .filter(|t| !single || !matches!(t, Then::Quiet | Then::Important | Then::Remind))
         .map(|x| (x.id().to_owned(), x.name().to_owned(), *x == t.kind))
         .collect();
     let kind = choice::<S>(
@@ -321,21 +324,8 @@ fn then_row<S: Host>(k: &Kit, mail: &Mail, at: usize, t: &m::ThenRow) -> El {
         ),
         None => el().grow(1.0),
     };
-    row()
-        .key(format!("rule-then-{at}"))
-        .w_full()
-        .h(44.0)
-        .px(24.0)
-        .gap(8.0)
-        .center_y()
-        .child(kind)
-        .child(rest)
-        .child(remove::<S>(
-            k,
-            format!("rule-then-{at}-remove"),
-            "Remove action",
-            Act::RemoveThen(at),
-        ))
+    let remove = remove::<S>(k, format!("rule-then-{at}-remove"), "Remove action", Act::RemoveThen(at));
+    rule_row(format!("rule-then-{at}"), kind, rest, remove, t.kind.placeholder().is_some())
 }
 
 /// A matched conversation, as the list has it in one line: who, the subject a tone back, the
@@ -354,6 +344,7 @@ fn match_row(k: &Kit, mail: &Mail, s: &inbox_api::Summary) -> El {
     };
     let date = mail.clock().list_date(s.facts.date);
     let unread = s.facts.unread;
+    let sender_width = (theme::frame::width() * 0.25).min(SENDER_W);
     row()
         .key(format!("rule-match-{}:{}", s.key.account, s.key.id))
         .role("listitem")
@@ -371,8 +362,8 @@ fn match_row(k: &Kit, mail: &Mail, s: &inbox_api::Summary) -> El {
                     ty::ROW
                 })
                 .color(i.text)
-                .w(SENDER_W)
-                .min_w(SENDER_W)
+                .w(sender_width)
+                .min_w(sender_width)
                 .truncate()
                 .a11y_hidden(),
         )
@@ -391,6 +382,10 @@ fn match_row(k: &Kit, mail: &Mail, s: &inbox_api::Summary) -> El {
 
 /// The sheet's title.
 pub fn title(mail: &Mail) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    if mail.rules().import.is_some() {
+        return "Import Thunderbird filters".to_owned();
+    }
     if mail.rules().sheet.as_ref().is_some_and(m::Sheet::editing) {
         "Edit rule".to_owned()
     } else {
@@ -401,41 +396,76 @@ pub fn title(mail: &Mail) -> String {
 /// The rule sheet's body and foot, in the Settings sheet's place. `height`: the window's.
 pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32) -> El {
     let i = theme::ink(k.dark);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(import) = &mail.rules().import {
+        return import_sheet::<S>(k, mail, import, height);
+    }
     let Some(s) = mail.rules().sheet.as_ref() else {
         return col();
     };
     let mut body = col().key("rule-body").w_full().pt(16.0).pb(12.0);
-    // The sentence: every change reads it again, and the rows below are its reading.
-    let sentence = rune::text_input(&s.sentence, ty::CONTROL)
-        .key(m::SENTENCE)
-        .w_full()
-        .color(i.text)
-        .placeholder(
-            "When a receipt arrives, label it Receipts and mark it done",
-            i.faint,
-        )
-        .caret(i.text, k.selection())
-        .label("Rule")
-        .spellcheck(mail.settings().spellcheck)
-        .autofocus()
-        .on_edit(|s: &mut S| s.rule_edit(Field::Sentence))
-        .on_input_change(send::<S>(Act::Edited(Field::Sentence)))
-        // Return is no line break here; ⌘↩ presses Turn on.
-        .on_submit(|_s: &mut S, _tx: &mut Tx| {})
-        .on_input_key(keys::<S>);
-    body = body.child(
-        row().w_full().px(24.0).child(
-            col()
-                .w_full()
-                .min_h(56.0)
-                .px(12.0)
-                .py(8.0)
-                .radius(8.0)
-                .border(1.0, i.edge)
-                .fill(i.page)
-                .child(sentence),
-        ),
-    );
+    if let Some(rule) = &s.kept && rule.message_only {
+        let account = rule.account.as_deref().map(|id| mail.directory().account(id)
+            .map(account_name).unwrap_or_else(|| id.to_owned())).unwrap_or_else(|| "All accounts".to_owned());
+        let title = if rule.name.is_empty() { account } else { format!("{} · {account}", rule.name) };
+        body = body.child(note(k, "rule-account", &title));
+        body = body.child(note(k, "rule-scope", "Only the matching message."));
+    } else {
+        if let Some(rule) = &s.kept && !rule.name.is_empty() {
+            body = body.child(note(k, "rule-name", &rule.name));
+        }
+        let mut items = Vec::new();
+        if s.members.is_none() {
+            items.push(("all".to_owned(), "All accounts".to_owned(), s.account.is_none()));
+        }
+        for a in mail.find_accounts().filter(|a| s.allows(&a.info.id)) {
+            items.push((format!("account:{}", a.info.id), account_name(a), s.account.as_ref() == Some(&a.info.id)));
+        }
+        let shown = items.iter().find(|(_, _, on)| *on).map(|(_, name, _)| name.clone())
+            .unwrap_or_else(|| if s.needs_account() { "Choose an account…" } else { "Account unavailable" }.to_owned());
+        let account = choice::<S>(
+            k, "rule-account".to_owned(), "Account".to_owned(), shown, items,
+            |id| match id {
+                "all" => Some(Act::Account(None)),
+                _ => Some(Act::Account(Some(id.strip_prefix("account:")?.to_owned()))),
+            },
+        ).w(0.0).grow(1.0).min_w(0.0).disabled(s.busy);
+        body = body.child(row().w_full().px(24.0).pb(10.0).child(account));
+    }
+    // Imported filters are edited through their structured rows.
+    if s.kept.as_ref().is_none_or(|r| r.name.is_empty() || !r.said.is_empty()) {
+        // The sentence: every change reads it again, and the rows below are its reading.
+        let sentence = rune::text_input(&s.sentence, ty::CONTROL)
+            .key(m::SENTENCE)
+            .w_full()
+            .color(i.text)
+            .placeholder(
+                "When a receipt arrives, label it Receipts and mark it done",
+                i.faint,
+            )
+            .caret(i.text, k.selection())
+            .label("Rule")
+            .spellcheck(mail.settings().spellcheck)
+            .autofocus()
+            .on_edit(|s: &mut S| s.rule_edit(Field::Sentence))
+            .on_input_change(send::<S>(Act::Edited(Field::Sentence)))
+            // Return is no line break here; ⌘↩ presses Turn on.
+            .on_submit(|_s: &mut S, _tx: &mut Tx| {})
+            .on_input_key(keys::<S>);
+        body = body.child(
+            row().w_full().px(24.0).child(
+                col()
+                    .w_full()
+                    .min_h(56.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .radius(8.0)
+                    .border(1.0, i.edge)
+                    .fill(i.page)
+                    .child(sentence),
+            ),
+        );
+    }
     if !s.unread.is_empty() {
         let quoted: Vec<String> = s.unread.iter().map(|u| format!("“{u}”")).collect();
         body = body.child(
@@ -454,6 +484,9 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32) -> El {
     body = body.child(label(k, "rule-when-label", "When"));
     for (at, w) in s.when.iter().enumerate() {
         body = body.child(when_row::<S>(k, mail, at, w));
+    }
+    if s.when.iter().any(|w| w.kind == When::Body) {
+        body = body.child(note(k, "rule-body-limit", "Checks the first 128,000 characters of downloaded text. For new mail, waits up to 24 hours for the text."));
     }
     body = body.child(add::<S>(k, "rule-add-when", "Add condition", Act::AddWhen));
     body = body.child(label(k, "rule-then-label", "Then"));
@@ -484,7 +517,7 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32) -> El {
             rows = rows.child(match_row(k, mail, summary));
         }
         body = body.child(rows);
-        if !s.editing() && found.total > 0 {
+        if s.offer_existing() {
             let words = m::also_line(found.total);
             let also = s.also;
             // The kit's box, its words in Settings' own type beside it; the whole line presses it.
@@ -500,6 +533,11 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32) -> El {
             body = body.child(row().w_full().px(24.0).pt(10.0).child(b));
         }
     }
+    pinned(k, mail, height, body, foot::<S>(k, mail, s))
+}
+
+fn pinned(k: &Kit, mail: &Mail, height: f32, body: El, foot: El) -> El {
+    let i = theme::ink(k.dark);
     let top = if height < 760.0 { 24.0 } else { 64.0 };
     let room = (height - top - 24.0 - 57.0 - 66.0).max(120.0);
     col()
@@ -518,7 +556,7 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32) -> El {
                 .child(body),
         )
         .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())
-        .child(foot::<S>(k, mail, s))
+        .child(foot)
 }
 
 fn foot<S: Host>(k: &Kit, mail: &Mail, s: &m::Sheet) -> El {
@@ -580,7 +618,7 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, s: &m::Sheet) -> El {
         button::<S>(
             k,
             "rule-delete",
-            "Delete rule",
+            if theme::frame::width() < 370.0 { "Delete" } else { "Delete rule" },
             false,
             !s.busy,
             Act::AskDelete(true),
@@ -638,7 +676,7 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, s: &m::Sheet) -> El {
         .child(primary::<S>(
             k,
             if s.editing() { "Save" } else { "Turn on" },
-            !s.busy && s.unread.is_empty(),
+            !s.busy && !s.needs_account() && s.unread.is_empty(),
         ))
 }
 
@@ -660,10 +698,112 @@ fn note(k: &Kit, key: &str, words: &str) -> El {
         )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn import_button<S: Host>(k: &Kit) -> El {
+    let b = button::<S>(k, "rule-import", "Import…", false, true, Act::ImportFile(None))
+        .label("Import Thunderbird filters")
+        .help("Import Thunderbird filters");
+    b.on_press_tx(|_: &mut S, tx: &mut Tx| {
+        let options = rune::FileDialogOptions {
+            title: "Choose Thunderbird’s msgFilterRules.dat".to_owned(),
+            directory: None,
+            file_name: None,
+            filters: vec![("Thunderbird filters".to_owned(), vec!["dat".to_owned()])],
+        };
+        tx.open_file(options, |s: &mut S, result: rune::FileDialogResult, tx: &mut Tx| {
+            if !matches!(result, Ok(None)) {
+                s.send(Event::Rule(Act::ImportFile(result.ok().flatten())), tx);
+            }
+        });
+    })
+}
+
+fn account_name(a: &inbox_api::Account) -> String {
+    match &a.info.address {
+        Some(address) if crate::mail::dir::line_name(a) == address => address.clone(),
+        Some(address) if !address.eq_ignore_ascii_case(&a.info.name) => format!("{} · {address}", a.info.name),
+        _ => a.info.name.clone(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn import_sheet<S: Host>(k: &Kit, mail: &Mail, import: &m::Import, height: f32) -> El {
+    let i = theme::ink(k.dark);
+    let mut body = col().key("import-body").w_full().py(12.0);
+    let mut count = 0;
+    let selected = import.account(mail);
+    match &import.loaded {
+        None => body = body.child(note(k, "import-reading", "Reading filters…")),
+        Some(Err(error)) => body = body.child(note(k, "import-error", error)),
+        Some(Ok(_)) => {
+            let items = mail.find_accounts().map(|a|
+                (a.info.id.clone(), account_name(a), Some(&a.info.id) == import.account.as_ref())
+            ).collect();
+            let account = choice::<S>(
+                k, "import-account".to_owned(), "Account".to_owned(),
+                selected.map(account_name).unwrap_or_else(|| "Choose an account".to_owned()),
+                items, |id| Some(Act::ImportAccount(id.to_owned())),
+            ).w(0.0).grow(1.0).min_w(0.0).disabled(import.saving);
+            body = body.child(row().w_full().px(24.0).pb(10.0).child(account));
+            let review = import.review(mail);
+            let skipped = review.iter().filter(|(_, rule)| rule.is_err()).count();
+            count = review.iter().filter(|(f, rule)| f.selected && rule.is_ok()).count();
+            let hint = if import.failed {
+                "Couldn’t import these rules. Try again.".to_owned()
+            } else if mail.find_accounts().next().is_none() {
+                "Add an account first.".to_owned()
+            } else if skipped == review.len() {
+                "No filters to import.".to_owned()
+            } else if skipped == 0 {
+                "Imported rules stay off until you turn them on.".to_owned()
+            } else {
+                format!("{skipped} skipped. Imported rules stay off until you turn them on.")
+            };
+            body = body.child(note(k, "import-status", &hint));
+            for (index, (filter, result)) in review.iter().take(import.shown).enumerate() {
+                let detail = match result {
+                    Ok(r) => r::summary(&r.when, &r.then),
+                    Err(reason) => format!("Skipped · {reason}"),
+                };
+                let info = col().grow(1.0).shrink().min_w(0.0).gap(3.0)
+                    .child(text(filter.name.clone()).font(ty::UI_MEDIUM).color(if result.is_ok() { i.text } else { i.muted }).truncate_fade().w_full())
+                    .child(text(detail.clone()).font(ty::META).color(i.muted).wrap_anywhere().w_full())
+                    .a11y_hidden();
+                let name = format!("{}. {detail}", filter.name);
+                let item = if result.is_ok() {
+                    Checkbox::new(filter.selected)
+                        .on_toggle_tx(send::<S>(Act::ImportToggle(index)))
+                        .build(k).cursor(rune::Cursor::Pointer).disabled(import.saving)
+                } else {
+                    row().role("listitem").pl(24.0)
+                };
+                body = body.child(row().w_full().px(24.0).py(5.0).child(
+                    item.key(format!("import-filter-{index}")).label(name).min_h(40.0).w_full().center_y().child(info),
+                ));
+            }
+            if review.len() > import.shown {
+                body = body.child(row().w_full().px(12.0).child(button::<S>(
+                    k, "import-more", "Show more", false, !import.saving, Act::MoreFilters,
+                )));
+            }
+        }
+    }
+    let ok = count != 0 && selected.is_some() && mail.rules().kept.is_some() && !import.saving;
+    let action = if import.saving { "Importing…".to_owned() } else if count == 0 || selected.is_none() { "Import".to_owned() } else { format!("Import {count}") };
+    let foot = row().w_full().px(24.0).pt(10.0).pb(16.0).gap(8.0).center_y()
+        .child(el().grow(1.0))
+        .child(button::<S>(k, "import-cancel", if count == 0 { "Back" } else { "Cancel" }, false, !import.saving, Act::CancelImport))
+        .child(primary::<S>(k, &action, ok));
+    pinned(k, mail, height, body, foot)
+}
+
 /// Settings › Rules.
 pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
     let i = theme::ink(k.dark);
     let rules = mail.rules();
+    let buttons = row().center_y().gap(4.0);
+    #[cfg(not(target_arch = "wasm32"))]
+    let buttons = buttons.child(import_button::<S>(k));
     let mut c = col().key("rules-section").w_full().gap(2.0).child(
         row()
             .key(m::SECTION)
@@ -674,54 +814,70 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
             .center_y()
             .justify_between()
             .child(text("Rules").font(ty::CONTROL).color(i.text))
-            .child(button::<S>(
+            .child(buttons.child(button::<S>(
                 k,
                 "rule-new",
                 "New rule",
                 true,
                 true,
                 Act::New(String::new()),
-            )),
+            ))),
     );
+    if let Some(issue) = rules.issue {
+        c = c.child(note(k, "rule-issue", issue).role("alert").label(issue));
+    }
     // Nothing until the engine has said, so "no rules" never shows over rules kept.
     let Some(kept) = rules.kept.as_ref() else {
         return c;
     };
-    let cold_on = kept
-        .rules
-        .iter()
-        .find(|r| r.id == r::COLD_SALES_TEMPLATE_ID)
-        .is_some_and(|r| r.on);
-    let cold_row = row()
+    let compact = theme::frame::width() < 500.0;
+    let cold = rules.rule(r::COLD_SALES_TEMPLATE_ID);
+    let cold_on = cold.is_some_and(|r| r.on);
+    let mut actions = row().gap(4.0).center_y();
+    if cold.is_some() {
+        actions = actions.child(super::bar::button::<S>(
+            k, "rule-view-sales", "View sales", false,
+            row().px(10.0).child(text("View sales").font(ty::UI).color(i.muted).a11y_hidden()),
+            Event::FindWith("is:sales".into()),
+        ));
+    }
+    actions = actions.child(button::<S>(
+        k, "rule-template-cold-sales-toggle", if cold_on { "Turn off" } else { "Turn on" },
+        cold_on, true, Act::ToggleColdSales,
+    ));
+    let cold_row = if compact { col().gap(3.0).items_start() } else { row().gap(12.0).center_y().justify_between() };
+    c = c.child(cold_row
         .key("rule-template-cold-sales")
         .role("listitem")
-        .label("Quiet cold sales outreach")
-        .w_full()
-        .min_h(44.0)
-        .px(24.0)
-        .gap(12.0)
-        .center_y()
-        .justify_between()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text("Quiet cold sales outreach").font(ty::CONTROL).color(i.text).a11y_hidden())
-                .child(text("Routes deterministic cold-sales mail to Other (never Spam or Trash).").font(ty::META).color(i.muted).wrap().a11y_hidden()),
-        )
+        .label(if cold_on { "Quiet cold sales outreach, on" } else { "Quiet cold sales outreach, off" })
+        .w_full().min_h(44.0).px(24.0)
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+            .child(text("Quiet cold sales outreach").font(ty::CONTROL).color(i.text).wrap().a11y_hidden())
+            .child(text("File new pitches under Sales in Other.").font(ty::META).color(i.muted).wrap().a11y_hidden()))
+        .child(if compact { actions.ml(-10.0) } else { actions }));
+    let expire = rules.rule(r::EXPIRED_OFFERS_ID).is_some_and(|r| r.on);
+    let actions = row().gap(4.0).center_y()
+        .child(super::bar::button::<S>(
+            k, "rule-review-expired", "Review expired offers", false,
+            row().px(10.0).child(text("Review").font(ty::UI).color(i.muted).a11y_hidden()),
+            Event::FindWith("is:expired".into()),
+        ))
         .child(button::<S>(
-            k,
-            "rule-template-cold-sales-toggle",
-            if cold_on { "On · Turn off" } else { "Turn on" },
-            cold_on,
-            true,
-            Act::ToggleColdSales,
+            k, "rule-expired-toggle", if expire { "Turn off" } else { "Turn on" },
+            expire, true, Act::ToggleExpiredOffers,
         ));
-    c = c.child(cold_row);
-    let has_custom = kept.rules.iter().any(|r| r.id != r::COLD_SALES_TEMPLATE_ID);
-    if !has_custom {
+    let expire_row = if compact { col().gap(3.0).items_start() } else { row().gap(12.0).center_y().justify_between() };
+    c = c.child(expire_row
+        .key("rule-expired-offers")
+        .role("listitem")
+        .label(if expire { "Trash expired offers, on" } else { "Trash expired offers, off" })
+        .w_full().min_h(44.0).px(24.0).py(6.0)
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+            .child(text("Trash expired offers").font(ty::CONTROL).color(i.text).wrap().a11y_hidden())
+            .child(text("New, unopened promotions only. Wait a full day past the date in the subject.").font(ty::META).color(i.muted).wrap()))
+        .child(if compact { actions.ml(-10.0) } else { actions }));
+    let mut custom = kept.rules.iter().filter(|r| !matches!(r.id.as_str(), r::COLD_SALES_TEMPLATE_ID | r::EXPIRED_OFFERS_ID)).peekable();
+    if custom.peek().is_none() {
         c = c.child(note(
             k,
             "rules-none",
@@ -729,17 +885,31 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
         ));
     }
     let mut list = col().key("rule-list").w_full().px(12.0).role("list");
-    for rule in kept.rules.iter().filter(|r| r.id != r::COLD_SALES_TEMPLATE_ID) {
-        let summary = r::summary(&rule.when, &rule.then);
+    for rule in custom {
+        let desc = r::summary(&rule.when, &rule.then);
+        let account = rule.account.as_deref().map(|id| mail.directory().account(id).map(|a| a.info.name.clone()).unwrap_or_else(|| id.to_owned()));
+        let title = match (rule.name.is_empty(), account) {
+            (false, Some(a)) => format!("{} · {a}", rule.name),
+            (false, None) => rule.name.clone(),
+            (true, Some(a)) => a,
+            (true, None) => String::new(),
+        };
+        let summary = if title.is_empty() { desc.clone() } else { format!("{title}: {desc}") };
         let id = rule.id.clone();
+        let content = col().w_full().gap(3.0).a11y_hidden()
+            .children((!title.is_empty()).then(|| text(title.clone()).font(ty::UI_MEDIUM).color(i.text).wrap_anywhere().w_full()))
+            .child(text(desc).font(if title.is_empty() { ty::UI } else { ty::META })
+                .color(if rule.on { i.text } else { i.muted }).wrap_anywhere().max_lines(3).w_full());
         let words = row()
             .key(format!("rule-{}-summary", rule.id))
             .role("button")
             .label(format!("Edit rule: {summary}"))
+            .help(summary.clone())
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .h(36.0)
+            .py(6.0)
+            .min_h(if title.is_empty() { 36.0 } else { 50.0 })
             .px(12.0)
             .center_y()
             .radius(8.0)
@@ -747,21 +917,14 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(
-                text(summary.clone())
-                    .font(ty::UI)
-                    .color(if rule.on { i.text } else { i.muted })
-                    .truncate_fade()
-                    .w_full()
-                    .a11y_hidden(),
-            )
+            .child(content)
             .on_press_tx(send::<S>(Act::Edit(id.clone())));
         // On or off, as Settings' other two-way choices are (Bundles, Remote access).
         let on = rule.on;
         let flip = id.clone();
         let toggle = theme::Segmented::new(&["On", "Off"], Some(usize::from(!on)))
             .label(summary.clone())
-            .width(Some(ON_OFF_W))
+            .width(Some(if compact { 90.0 } else { ON_OFF_W }))
             .on_pick(move |s: &mut S, n: usize, tx: &mut Tx| {
                 if (n == 0) != on {
                     s.send(Event::Rule(Act::Toggle(flip.clone())), tx);
@@ -780,14 +943,14 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
                 .center_y()
                 .child(k.interactive(words))
                 .child(toggle)
-                .child(button::<S>(
+                .children((!compact).then(|| button::<S>(
                     k,
                     &format!("rule-{}-edit", rule.id),
                     "Edit",
                     false,
                     true,
                     Act::Edit(id),
-                )),
+                ))),
         );
     }
     c = c.child(list);

@@ -73,6 +73,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "cc": {"type": "array", "items": {"type": "string"}, "maxItems": 100, "description": "The Cc addresses."},
                     "bcc": {"type": "array", "items": {"type": "string"}, "maxItems": 100, "description": "The Bcc addresses."},
                     "subject": {"type": "string", "maxLength": 2048, "description": "The subject line."},
+                    "request_read_receipt": {"type": "boolean", "description": "Ask recipients for a read receipt at the From address. Off for new drafts; omit to preserve an existing choice."},
                     "body": {"type": "string", "maxLength": 200000, "description": "The words of the message, as plain text. A reply's quoted original is added by Crypt."},
                     "reply_to": {"type": "string", "minLength": 1, "description": "A message id from read_conversation to reply to, reply all to or forward."},
                     "mode": {"type": "string", "enum": ["reply", "reply_all", "forward"], "description": "Only with reply_to; reply by default."},
@@ -327,6 +328,9 @@ pub(super) async fn write_draft(served: &Served, arguments: &Value) -> Result<Va
     }
     let (to, cc, bcc) = (texts(args, "to")?, texts(args, "cc")?, texts(args, "bcc")?);
     let subject = text(args, "subject")?;
+    let receipt = args.get("request_read_receipt").map(|value| {
+        value.as_bool().ok_or_else(|| CallError::Invalid("request_read_receipt must be a boolean.".into()))
+    }).transpose()?;
     let reply_to = text(args, "reply_to")?;
     let mode = text(args, "mode")?;
     let account = text(args, "account")?;
@@ -363,7 +367,7 @@ pub(super) async fn write_draft(served: &Served, arguments: &Value) -> Result<Va
             if account.is_some_and(|account| account != current.account) {
                 return Err(CallError::Invalid("account is not the draft's own account.".into()));
             }
-            let fields = fields_to_save(&current, body, to, cc, bcc, subject);
+            let fields = fields_to_save(&current, body, to, cc, bcc, subject, receipt);
             match ask(served, Command::SaveDraft { from: from.map(str::to_owned), id: id.to_owned(), revision, fields }).await {
                 Ok(Answer::Draft(draft)) => draft,
                 Ok(_) => return Ok(refusal(fault_words(&Fault::Invalid))),
@@ -393,7 +397,7 @@ pub(super) async fn write_draft(served: &Served, arguments: &Value) -> Result<Va
                 Ok(_) => return Ok(refusal(fault_words(&Fault::Invalid))),
                 Err(fault) => return Ok(refusal(fault_words(&fault))),
             };
-            let fields = fields_to_save(&begun, body, to, cc, bcc, subject);
+            let fields = fields_to_save(&begun, body, to, cc, bcc, subject, receipt);
             match ask(served, Command::SaveDraft { from: from.map(str::to_owned), id: begun.id, revision: begun.revision, fields }).await {
                 Ok(Answer::Draft(draft)) => draft,
                 Ok(_) => return Ok(refusal(fault_words(&Fault::Invalid))),
@@ -408,6 +412,7 @@ pub(super) async fn write_draft(served: &Served, arguments: &Value) -> Result<Va
         "from": saved.from,
         "to": saved.fields.to,
         "subject": saved.fields.subject,
+        "request_read_receipt": saved.fields.request_read_receipt,
         "saved": server_word(&saved.server),
     })))
 }
@@ -459,12 +464,13 @@ pub(super) fn sent(outgoing: &Outgoing) -> Value {
 
 /// The fields a save writes: the draft's own, what the caller gave in place of them, and the
 /// body as the app saves it, the person's words then the quoted original.
-fn fields_to_save(draft: &Draft, body: &str, to: Option<Vec<String>>, cc: Option<Vec<String>>, bcc: Option<Vec<String>>, subject: Option<&str>) -> DraftFields {
+fn fields_to_save(draft: &Draft, body: &str, to: Option<Vec<String>>, cc: Option<Vec<String>>, bcc: Option<Vec<String>>, subject: Option<&str>, receipt: Option<bool>) -> DraftFields {
     let body = if draft.quote.is_empty() { body.to_owned() } else { format!("{body}\n\n{}", draft.quote) };
     DraftFields {
         to: to.unwrap_or_else(|| draft.fields.to.clone()),
         cc: cc.unwrap_or_else(|| draft.fields.cc.clone()),
         bcc: bcc.unwrap_or_else(|| draft.fields.bcc.clone()),
+        request_read_receipt: receipt.unwrap_or(draft.fields.request_read_receipt),
         subject: subject.map_or_else(|| draft.fields.subject.clone(), str::to_owned),
         body,
     }

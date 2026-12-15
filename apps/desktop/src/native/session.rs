@@ -1,7 +1,7 @@
 //! The window as the person left it: the frame agent's `mail::Place` (mailbox, open
 //! conversation or cursor, which pane has the keys, the list's scroll, an open draft), kept under
 //! `session` in the preferences file whenever it changes (written off the frame, at most every
-//! two seconds while it moves, so a crash keeps the last of it). The window's frame is AppKit's
+//! two seconds while scrolling, so a crash keeps the last of it). The window's frame is AppKit's
 //! (`mod.rs`); the sidebar, list width and bundles are kept with the frame settings.
 //!
 //! At launch the mailbox comes back before the first list is asked for, so the window opens on
@@ -87,8 +87,11 @@ pub(super) fn keep(s: &mut App, tx: &mut Tx) {
         return;
     }
     let at = Instant::now();
+    // Leaving a mailbox or closing a draft can be the last thing before a quit.
+    // Don't let the scroll throttle reopen a composer the person just dismissed.
+    let same_place = now.draft == s.native.kept.draft && now.mailbox == s.native.kept.mailbox;
     match s.native.kept_at.map(|t| t + EVERY) {
-        Some(due) if at < due => tx.wake_after(due - at),
+        Some(due) if same_place && at < due => tx.wake_after(due - at),
         _ => {
             s.save_session(&super::Session { place: now.clone(), at_ms: Some(crate::compose::now_ms()) });
             s.native.kept = now;

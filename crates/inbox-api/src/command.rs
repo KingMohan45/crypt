@@ -365,6 +365,10 @@ pub enum Command {
     },
     /// List all watched conversations. Answers `Watched`.
     WatchedThreads,
+    /// No revision creates a new task; editing requires the current revision.
+    SetTask { key: Key, title: String, due: String, revision: Option<i64> },
+    CompleteTask { key: Key, revision: i64 },
+    Tasks { account: String, after: i64, limit: usize },
     /// Persist whether expired (15+ min old, untouched) sign-in code emails are auto-archived.
     SetAutoArchiveSignin(bool),
     /// Run one sweep of expired untouched sign-in code emails now (when enabled). Answers `Count`.
@@ -521,6 +525,9 @@ pub enum Command {
         stack: String,
         limit: usize,
     },
+    /// All keys and unread/starred flags from an existing SearchMail cursor.
+    /// Only explicit Select All needs this; never returns a partial selection.
+    SearchSelection { text: String, scope: String, after: String },
     /// The command menu's six best matches. Prefer SearchMail.
     Search(String),
     /// Mail search: words (the last one matched as a prefix while typing), "phrases", and
@@ -545,8 +552,12 @@ pub enum Command {
         text: String, scope: String, remote_hits: Vec<Key>, after: Option<(i64, String, String)>,
         limit: usize, conversations: bool, split: Option<String>, saved: Vec<SavedSplit>,
     },
+    /// A zero limit requests only the current high-water cursor, for a new subscription.
     WatchEvents { after: i64, limit: usize, account: Option<String>, types: Vec<String> },
     Locate(String),
+    /// Verify membership before following a local mail citation. Answers
+    /// Summaries only for this exact account, conversation and optional message.
+    LocateMail { key: Key, message: Option<String> },
     Reader {
         key: Key,
         after: Option<String>,
@@ -626,8 +637,8 @@ pub enum Command {
     CheckNow(Option<String>),
     /// What arrived since `after` (a seq from an earlier page; 0 for all kept): messages that
     /// came in after their account was first caught up, still unread and in an inbox, never
-    /// the person's own, oldest first. For notifications and an "n new" pill: keep `last` and
-    /// ask again with it. Answers `Answer::Arrivals`.
+    /// the person's own, oldest first. Continue with `next_after` while present, then keep
+    /// `last` for the next check. Answers `Answer::Arrivals`.
     NewMail {
         after: i64,
         limit: usize,
@@ -778,6 +789,8 @@ pub enum Command {
     /// kept one. A rule that is on and labels makes its label on each Gmail account it covers when
     /// there is none. Answers `Autopilot`; Invalid when it is on and `rules::problem` finds one.
     PutRule(crate::rules::Rule),
+    /// Add disabled rules to one account atomically. Answers Autopilot.
+    ImportRules { account: String, rules: Vec<crate::rules::Rule> },
     /// Forget a rule (what it did stays undoable). Answers `Autopilot`.
     DeleteRule(String),
     /// What a rule's conditions match in the inboxes now. Answers `RuleMatches`.
@@ -791,6 +804,9 @@ pub enum Command {
     /// Read a sentence as a rule: by plain rules here, then, when OpenCode is connected and words
     /// were left over, once by its model. Answers `RuleReading`.
     ReadRule(String),
+    /// Invitations, reminders and pending follow-ups in [start_ms, end_ms) in the selected
+    /// accounts. No accounts means none. A local read; opening an invitation is separate.
+    Agenda { accounts: Vec<String>, start_ms: i64, end_ms: i64 },
     /// Every file in some mail, newest first (the attachment browser): the files of the messages
     /// a search finds (`text` as SearchMail reads it, "" for every message; `scope` as
     /// SearchMail's), or with `conversation` that conversation's (`text` and `scope` unused).
@@ -829,6 +845,7 @@ pub enum Command {
     /// On-device adaptive triage recommendations derived from interactive behavior. Answers
     /// `Recommendations`.
     Recommendations {
+        /// Account id, the desktop's local @space: scope, or all accounts.
         #[serde(default)]
         account: Option<String>,
         #[serde(default = "default_rec_limit")]
@@ -883,6 +900,8 @@ impl Command {
             Self::RunSendCheck { .. } | Self::BeginSendCheck { .. } | Self::ConfirmSendCheck(_) => true,
             Self::RenameAccount { .. }
             | Self::People { .. }
+            | Self::Agenda { .. }
+            | Self::Tasks { .. }
             | Self::Files { .. }
             | Self::DriveOutgoing(_)
             | Self::RetrySend(_)
@@ -971,10 +990,12 @@ impl Command {
             | Self::StackPreview { .. }
             | Self::Search(_)
             | Self::SearchMail { .. }
+            | Self::SearchSelection { .. }
             | Self::WatchEvents { .. }
             | Self::SearchMessages { .. }
             | Self::SearchServer { .. }
             | Self::Locate(_)
+            | Self::LocateMail { .. }
             | Self::Reader { .. }
             | Self::ListChanges { .. }
             | Self::FindInConversation { .. }
@@ -1013,6 +1034,7 @@ impl Command {
             | Self::Open { .. }
             | Self::Act { .. }
             | Self::Rules
+            | Self::ImportRules { .. }
             | Self::PutRule(_)
             | Self::DeleteRule(_)
             | Self::DryRunRule(_)
@@ -1031,6 +1053,7 @@ impl Command {
             Self::FollowUp { .. } | Self::Unfollow(_) | Self::FollowUps(_) => false,
             Self::Mute { .. } | Self::Block { .. } | Self::Quiet => false,
             Self::Pin { .. } | Self::UndoPin(_) | Self::Pinned | Self::WatchThread { .. } | Self::WatchedThreads | Self::SetAutoArchiveSignin(_) | Self::SweepExpiredSignin => false,
+            Self::SetTask { .. } | Self::CompleteTask { .. } => false,
             Self::Know(_) => false,
             // The server the app is on writes it, with the OpenCode its person connected there.
             Self::WriteDraft { .. } => false,
@@ -1047,11 +1070,13 @@ impl Command {
             Self::InboxSplits { read, .. } => !matches!(read, SplitRead::Page { after: Some(_), .. }),
             Self::View(q) | Self::StackPreview { view: q, .. } => q.after.is_none(),
             Self::Reader { after, .. } | Self::ReaderWithBodies { after, .. } | Self::SearchMail { after, .. } => after.is_none(),
+            Self::SearchSelection { .. } | Self::Tasks { .. } => false,
             Self::NewMail { after, .. } | Self::WatchEvents { after, .. } => *after <= 0,
             // With the client's own id it is made once.
             Self::BeginDraft { id, .. } | Self::AttachBytes { id, .. } => id.is_some(),
             // Reads.
             Self::People { .. }
+            | Self::Agenda { .. }
             | Self::Files { .. }
             | Self::Directory
             | Self::Summaries { .. }
@@ -1061,6 +1086,7 @@ impl Command {
             | Self::SearchMessages { .. }
             | Self::SearchServer { .. }
             | Self::Locate(_)
+            | Self::LocateMail { .. }
             | Self::FindInConversation { .. }
             | Self::ReaderTail { .. }
             | Self::Hydrate { .. }
@@ -1096,6 +1122,7 @@ impl Command {
             | Self::SetAutoImages(_)
             | Self::SetDefaultFrom { .. }
             | Self::PutDraft { .. }
+            | Self::ImportRules { .. }
             | Self::PutRule(_)
             | Self::DeleteRule(_)
             | Self::DiscardDraft { .. } => true,
@@ -1210,7 +1237,7 @@ impl Command {
             Self::FollowUp { .. } | Self::Unfollow(_) | Self::FollowUps(_) => true,
             Self::Mute { .. } | Self::Block { .. } | Self::Quiet => true,
             Self::Pin { .. } | Self::Pinned | Self::WatchThread { .. } | Self::WatchedThreads | Self::SetAutoArchiveSignin(_) => true,
-            Self::UndoPin(_) | Self::SweepExpiredSignin => false,
+            Self::UndoPin(_) | Self::SweepExpiredSignin | Self::SetTask { .. } | Self::CompleteTask { .. } => false,
             // Reads, and a question: any server answers it the same.
             Self::Know(_) => true,
             // A model's answer differs each time: asked of the server the app is on, once.
@@ -1223,6 +1250,7 @@ impl Command {
     /// has to choose.
     pub fn server_scoped(&self) -> bool {
         match self {
+            Self::SearchSelection { .. } | Self::Tasks { .. } => true,
             Self::InboxSplits { read, .. } => matches!(read, SplitRead::Page { after: Some(_), .. }),
             Self::View(q) | Self::StackPreview { view: q, .. } => q.after.is_some() || q.at_revision.is_some(),
             Self::Reader { after, .. } | Self::ReaderWithBodies { after, .. } | Self::SearchMail { after, .. } => after.is_some(),
@@ -1261,6 +1289,7 @@ impl Command {
             Self::RunSendCheck { .. }
             | Self::RenameAccount { .. }
             | Self::People { .. }
+            | Self::Agenda { .. }
             | Self::Files { .. }
             | Self::TestSmtp { .. }
             | Self::BeginSendCheck { .. }
@@ -1340,6 +1369,7 @@ impl Command {
             | Self::SearchMessages { .. }
             | Self::SearchServer { .. }
             | Self::Locate(_)
+            | Self::LocateMail { .. }
             | Self::FindInConversation { .. }
             | Self::Summaries { .. }
             | Self::ConversationTriage { .. }
@@ -1369,6 +1399,7 @@ impl Command {
             | Self::FlushDraft { .. }
             | Self::ResolveDraft { .. }
             | Self::Rules
+            | Self::ImportRules { .. }
             | Self::PutRule(_)
             | Self::DeleteRule(_)
             | Self::DryRunRule(_)
@@ -1386,6 +1417,7 @@ impl Command {
             Self::FollowUp { .. } | Self::Unfollow(_) | Self::FollowUps(_) => false,
             Self::Mute { .. } | Self::Block { .. } | Self::Quiet => false,
             Self::Pin { .. } | Self::Pinned | Self::WatchThread { .. } | Self::WatchedThreads | Self::SetAutoArchiveSignin(_) | Self::SweepExpiredSignin => false,
+            Self::SetTask { .. } | Self::CompleteTask { .. } => true,
             Self::UndoPin(_) => true,
             Self::Know(_) => false,
             Self::WriteDraft { .. } => false,
@@ -1429,8 +1461,12 @@ impl Command {
             | Self::WatchEvents { .. }
             | Self::SearchMessages { .. }
             | Self::SearchMail { .. }
+            | Self::SearchSelection { .. }
             | Self::Locate(_)
+            | Self::LocateMail { .. }
             | Self::DraftRows { .. }
+            | Self::Agenda { .. }
+            | Self::Tasks { .. }
             | Self::Files { .. }
             | Self::SenderGroups
             | Self::Recommendations { .. }
