@@ -312,12 +312,16 @@ pub fn cache_save_command(job: FileJob, result: str) -> Option<str> {
     .Some("{\"SaveAttachment\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)},\"part\":${std.json.encode(part)},\"to\":${std.json.encode(path)},\"overwrite\":true}}")
 }
 
-pub fn file_result(job: FileJob, move result: str, cache: bool) -> str needs { std.sys.Fs } {
+pub fn file_result(job: FileJob, move result: str, cache: bool) -> str needs { NativeKeychain, std.sys.Fs } {
     let .Save { path, open, .. } = job else { return move result }
     let f = field(field(json_value(result), "ok"), "Attachment")
     let bad = "{\"err\":\"Storage\"}"
     let done = "{\"ok\":\"Configured\"}"
-    if cache { return if word(f, "saved_to") == path { done } else { bad } }
+    if cache {
+        if word(f, "saved_to") != path { return bad }
+        let _ = NativeKeychain.mark_downloaded(path)
+        return done
+    }
     let .Str { value } = field(f, "data") else { return bad }
     let data = try { post.b64_decode(value)? } catch { post.Fault { .. } => return bad }
     if word(f, "bytes") != "${data.len()}" { return bad }
@@ -325,6 +329,7 @@ pub fn file_result(job: FileJob, move result: str, cache: bool) -> str needs { s
         if !esc_write_private(path, data.view_of()) { return bad }
     } else {
         try { std.sys.Fs.write_atomic(path, data)? } catch { std.sys.IoError { .. } => return bad }
+        let _ = NativeKeychain.mark_downloaded(path)
     }
     done
 }
@@ -437,7 +442,7 @@ priv fn copy_into_draft(mut db: sqlite.Db, draft: str, revision: Option<i64>, pa
 }
 
 priv fn save_part(mut db: sqlite.Db, key: post.Key, message: str, part: str, path: str, overwrite: bool, private: bool)
-    -> str needs { sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError, post.Fault, std.sys.IoError } {
+    -> str needs { NativeKeychain, sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError, post.Fault, std.sys.IoError } {
     let file = post.stored_part(mut db, key, message, part)?
     if private {
         if !esc_write_private(path, file.data.view_of()) { fail post.refusal("Unavailable", "fileUnreadable") }
@@ -451,7 +456,11 @@ priv fn save_part(mut db: sqlite.Db, key: post.Key, message: str, part: str, pat
         std.sys.Fs.close_quiet(move fd)
         errdefer { let _ = try std.sys.Fs.remove(path) }
         std.sys.Fs.write_atomic(path, file.data)?
-    } else { std.sys.Fs.write_atomic(path, file.data)? }
+        let _ = NativeKeychain.mark_downloaded(path)
+    } else {
+        std.sys.Fs.write_atomic(path, file.data)?
+        let _ = NativeKeychain.mark_downloaded(path)
+    }
     let out = post.Out.new()
     out.obj()
     out.key("ok")
@@ -470,7 +479,7 @@ priv fn save_part(mut db: sqlite.Db, key: post.Key, message: str, part: str, pat
     out.finish()
 }
 
-pub fn local_file(mut db: sqlite.Db, job: FileJob, draft: str, revision: Option<i64>) -> str needs { sqlite.SqliteSys, std.sys.Time, std.sys.Fs } {
+pub fn local_file(mut db: sqlite.Db, job: FileJob, draft: str, revision: Option<i64>) -> str needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time, std.sys.Fs } {
     try {
         match job {
             .Add { path } => copy_into_draft(mut db, draft, revision, path, "", "")?
@@ -491,7 +500,7 @@ pub fn local_file(mut db: sqlite.Db, job: FileJob, draft: str, revision: Option<
     }
 }
 
-pub fn local_request(mut db: sqlite.Db, cmd: str) -> str needs { sqlite.SqliteSys, std.sys.Time, std.sys.Fs } {
+pub fn local_request(mut db: sqlite.Db, cmd: str) -> str needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time, std.sys.Fs } {
     let scan = std.json.Cursor.new(cmd)
     let .Some(f) = (scan.next_field() ?? .None) else { return local_command(mut db, cmd) }
     if !(f.key_eq("ExportMessages") || f.key_eq("AttachFile") || f.key_eq("SaveAttachment")) {

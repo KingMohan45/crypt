@@ -58,7 +58,7 @@ fn archive_name(source: post.Source) -> str {
     letter.safe_name("${title} ${date} ${archive_pair(d.hour)}${archive_pair(d.minute)}.eml")
 }
 
-priv fn archive_one(dir: str, name: str, data: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError, post.Fault } {
+priv fn archive_one(dir: str, name: str, data: [u8]) -> str needs { NativeKeychain, std.sys.Fs } fails { std.sys.IoError, post.Fault } {
     let stem = name[0..name.len() - 4]
     for i in 1..1001u64 {
         let path = if i == 1 { "${dir}/${name}" } else { "${dir}/${stem} ${i}.eml" }
@@ -72,6 +72,7 @@ priv fn archive_one(dir: str, name: str, data: [u8]) -> str needs { std.sys.Fs }
             std.sys.Fs.write_all(fd, data)?
         }
         std.sys.Fs.close(move fd)?
+        let _ = NativeKeychain.mark_downloaded(path)
         return path
     }
     fail post.bad_request("fileExists")
@@ -79,7 +80,7 @@ priv fn archive_one(dir: str, name: str, data: [u8]) -> str needs { std.sys.Fs }
 
 /// Export is only available to the process that owns the filesystem:
 /// a JSON request to the loopback server cannot choose a destination.
-pub fn archive_local(mut db: sqlite.Db, args: std.json.Value) -> str needs { std.sys.Fs, sqlite.SqliteSys } {
+pub fn archive_local(mut db: sqlite.Db, args: std.json.Value) -> str needs { NativeKeychain, std.sys.Fs, sqlite.SqliteSys } {
     try {
         let dir = post.want_text(args, "dir")?
         let st = std.sys.Fs.stat(dir)?

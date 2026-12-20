@@ -651,7 +651,7 @@ fn rd_chip(s: Shell, k: Look, msg: Message, file: FileMeta, message: u64, index:
         let _ = pane_key_sized(mut v, s, k, "look", "eye", 13.0, RD_LOOK_W, "Preview ${name}",
             Act.Preview { act: PreviewAct.Open { message: msg.id.clone(), part: file.id.clone() } })
     }
-    if file.id != "" && room >= RD_CHIP_CHROME + RD_NAME_MIN + rd_width(fmt_size(file.size), PT_META) + RD_LOOK_GAP + RD_LOOK_W + (if looks { RD_LOOK_GAP + RD_LOOK_W } else { 0.0 }) {
+    if file.id != "" && esc_open_allowed(file.name) && room >= RD_CHIP_CHROME + RD_NAME_MIN + rd_width(fmt_size(file.size), PT_META) + RD_LOOK_GAP + RD_LOOK_W + (if looks { RD_LOOK_GAP + RD_LOOK_W } else { 0.0 }) {
         let _ = pane_key_sized(mut v, s, k, "open", "arrow.up.forward.square", 13.0, RD_LOOK_W, "Open ${name}",
             Act.Extra { act: .OpenAttachment { message: msg.id.clone(), part: file.id.clone() } })
     }
@@ -684,7 +684,7 @@ fn rd_chip_name(file: FileMeta, room: f32, looks: bool) -> str {
 fn rd_chip_width(file: FileMeta, room: f32) -> f32 {
     let looks = rd_chip_looks(file, room)
     let key: f32 = if looks { RD_LOOK_GAP + RD_LOOK_W } else { 0.0 }
-    let extra: f32 = if file.id != "" && room >= RD_CHIP_CHROME + RD_NAME_MIN + rd_width(fmt_size(file.size), PT_META) + RD_LOOK_GAP + RD_LOOK_W + key { RD_LOOK_GAP + RD_LOOK_W } else { 0.0 }
+    let extra: f32 = if file.id != "" && esc_open_allowed(file.name) && room >= RD_CHIP_CHROME + RD_NAME_MIN + rd_width(fmt_size(file.size), PT_META) + RD_LOOK_GAP + RD_LOOK_W + key { RD_LOOK_GAP + RD_LOOK_W } else { 0.0 }
     RD_CHIP_CHROME + rd_width(rd_chip_name(file, room, looks), PT_META) + rd_width(fmt_size(file.size), PT_META) + key + extra
 }
 

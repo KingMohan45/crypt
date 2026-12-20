@@ -333,7 +333,7 @@ priv fn remote_answer(mut link: relay.Link, cmd: str, rx: std.sync.Channel<Work>
 }
 
 priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, std.sys.Fs, MailWake }
+    needs { NativeKeychain, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, std.sys.Fs, MailWake }
     fails { ws.WsError } {
     let link = relay.connect(endpoint, grant)?
     defer relay.close(move link)

@@ -411,21 +411,26 @@ uint64_t blood_crypt_open_link(const uint8_t *data, uint64_t len) {
     }
 }
 
-uint8_t blood_crypt_open_file(const uint8_t *path, uint64_t len) {
+extern uint8_t blood_crypt_prepare_open(const uint8_t *path, uint64_t len, int allow_sanitized_html);
+
+static uint8_t crypt_open_checked(const uint8_t *path, uint64_t len, int allow_sanitized_html) {
     @autoreleasepool {
         if (!path || len == 0 || len >= 4096 || memchr(path, 0, (size_t)len)) return 0;
-        char buf[4096];
-        memcpy(buf, path, (size_t)len);
-        buf[len] = '\0';
-        if (buf[0] != '/' || buf[1] == '/') return 0;
-        struct stat st;
-        if (lstat(buf, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) return 0;
-        NSString *text = [[NSString alloc] initWithBytes:buf length:(NSUInteger)len encoding:NSUTF8StringEncoding];
+        if (!blood_crypt_prepare_open(path, len, allow_sanitized_html)) return 0;
+        NSString *text = [[NSString alloc] initWithBytes:path length:(NSUInteger)len encoding:NSUTF8StringEncoding];
         if (!text || !text.isAbsolutePath) return 0;
         NSURL *url = [NSURL fileURLWithPath:text isDirectory:NO];
         if (!url || !url.isFileURL) return 0;
         return [NSWorkspace.sharedWorkspace openURL:url] ? 1 : 0;
     }
+}
+
+uint8_t blood_crypt_open_file(const uint8_t *path, uint64_t len) {
+    return crypt_open_checked(path, len, 0);
+}
+
+uint8_t blood_crypt_open_html(const uint8_t *path, uint64_t len) {
+    return crypt_open_checked(path, len, 1);
 }
 
 // One password, typed by the person into AppKit's own secure field while a

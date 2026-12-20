@@ -636,8 +636,10 @@ pub fn shelf_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hit
     let listed = if shelf_stale(s) { 0 } else { s.shelf.files.len() }
     if s.shelf.at < listed {
         let f = s.shelf.files[s.shelf.at]
-        pal_offer(mut table, mut hits, query, "Open file", first_words(f.name, 60), "", "open external app launch attachment",
-            Act.Extra { act: .OpenShelfFile })
+        if esc_open_allowed(f.name) {
+            pal_offer(mut table, mut hits, query, "Open file", first_words(f.name, 60), "", "open external app launch attachment",
+                Act.Extra { act: .OpenShelfFile })
+        }
         pal_offer(mut table, mut hits, query, "Save file…", first_words(f.name, 60), "↩", "download attachment export",
             Act.Shelf { act: ShelfAct.Save })
         pal_offer(mut table, mut hits, query, "Open conversation", first_words(f.subject, 60), "O", "message email thread",
