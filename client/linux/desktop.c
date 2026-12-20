@@ -154,14 +154,14 @@ uint64_t blood_crypt_open_link(const uint8_t *data, uint64_t len) {
     return ok != 0;
 }
 
-uint8_t blood_crypt_open_file(const uint8_t *path, uint64_t len) {
+extern uint8_t blood_crypt_prepare_open(const uint8_t *path, uint64_t len, int allow_sanitized_html);
+
+static uint8_t crypt_open_checked(const uint8_t *path, uint64_t len, int allow_sanitized_html) {
     if (!path || len == 0 || len >= 4096 || memchr(path, 0, (size_t)len)) return 0;
+    if (!blood_crypt_prepare_open(path, len, allow_sanitized_html)) return 0;
     char buf[4096];
     memcpy(buf, path, (size_t)len);
     buf[len] = '\0';
-    if (buf[0] != '/' || buf[1] == '/') return 0;
-    struct stat st;
-    if (lstat(buf, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) return 0;
     pid_t pid = fork();
     if (pid < 0) return 0;
     if (pid == 0) {
@@ -185,6 +185,14 @@ uint8_t blood_crypt_open_file(const uint8_t *path, uint64_t len) {
         if (errno != EINTR) return 0;
     }
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 1 : 0;
+}
+
+uint8_t blood_crypt_open_file(const uint8_t *path, uint64_t len) {
+    return crypt_open_checked(path, len, 0);
+}
+
+uint8_t blood_crypt_open_html(const uint8_t *path, uint64_t len) {
+    return crypt_open_checked(path, len, 1);
 }
 
 uint64_t blood_crypt_reduce_motion(void) {

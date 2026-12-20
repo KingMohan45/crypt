@@ -108,7 +108,7 @@ priv fn mcp_refusal(id: str, sentence: str) -> bool needs { std.sys.Stdio } {
 /// Checks the call before handing its arguments to the tool. A successful answer is
 /// given twice, as text and as the object itself, only if both fit on one line.
 priv fn mcp_invoke(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, id: str, params: std.json.Value) -> bool
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Env, std.sys.Random } {
     let .Str { value: name } = field(params, "name") else { return mcp_error(id, -32602, "Missing tool name") }
     if !mcp_only(params, ["name", "arguments", "_meta"]) { return mcp_error(id, -32602, "Invalid params") }
     let arguments = if mcp_has(params, "arguments") { field(params, "arguments") } else { json_value("{}") }
@@ -136,7 +136,7 @@ priv fn mcp_invoke(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg
 /// Handles one line before reading the next. Only a sound envelope without an id
 /// is a notification; its parameters can never prompt an answer.
 priv fn mcp_line(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, mut sub: McpEventsSub, mut stage: McpStage, raw: [u8], oversized: bool) -> bool
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Env, std.sys.Random } {
     if oversized { return mcp_error("null", -32600, "Invalid request") }
     let end = raw.len
     if end > 0 && raw[end - 1] == 13 { end = end - 1 }
@@ -227,7 +227,7 @@ priv fn mcp_flush_events(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
 /// Polls subscribed `inbox://events` between reads (and on a 500 ms timeout when stdin is
 /// pollable). Returns 0 at end of input and 1 if a read, write or worker failed.
 pub fn mcp_serve_with(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Poll, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Poll, std.sys.Env, std.sys.Random } {
     let stage = McpStage.Fresh
     let sub = McpEventsSub {}
     let scratch = std.bytes.Bytes.new()
@@ -281,6 +281,6 @@ pub fn mcp_serve_with(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, 
 }
 
 pub fn mcp_serve(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Poll, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Poll, std.sys.Env, std.sys.Random } {
     mcp_serve_with(tx, rx, McpConfig { read_only: true })
 }

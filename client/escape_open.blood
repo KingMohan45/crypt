@@ -97,7 +97,7 @@ fn esc_ensure_dir(mut dir: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys
 
 /// Creates a brand-new owner-only (0600) file at `path` and writes all of `data`. Fails if the
 /// path already exists or cannot be written cleanly, removing any partial file on failure.
-pub fn esc_write_private(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+pub fn esc_write_private(path: str, data: [u8]) -> bool needs { NativeKeychain, std.sys.Fs } {
     if path == "" { return false }
     let fd_opt: Option<std.os.Fd> = try {
         .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384u32)?)
@@ -110,14 +110,15 @@ pub fn esc_write_private(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
                 let _ = try std.sys.Fs.remove(path)
                 return false
             }
+            let _ = NativeKeychain.mark_downloaded(path)
             true
         }
         .None => false
     }
 }
 
-/// Sanitizes an attachment filename against path traversal, separators, leading dots, control
-/// characters and Windows device names.
+/// Sanitizes an attachment filename against path traversal, separators, leading/trailing dots,
+/// trailing spaces, colons, control characters and Windows device names.
 fn esc_safe_filename(raw: str) -> str {
     let base = letter.safe_name(raw)
     if base == "" { return "attachment" }
@@ -125,7 +126,7 @@ fn esc_safe_filename(raw: str) -> str {
     let prev_dot = false
     for i in 0..base.len() {
         let b = base.byte(i)
-        if b == '/' || b == '\\' || b == 0 {
+        if b == '/' || b == '\\' || b == ':' || b == 0 {
             out.push_byte('_')
             prev_dot = false
         } else if b == '.' && prev_dot {
@@ -137,7 +138,46 @@ fn esc_safe_filename(raw: str) -> str {
         }
     }
     let clean = out.to_str() ?? "attachment"
-    if clean == "" || clean == "." { "attachment" } else { clean }
+    let end = clean.len()
+    while end > 0 && (clean.byte(end - 1) == '.' || clean.byte(end - 1) == ' ' || clean.byte(end - 1) == '\t') {
+        end -= 1
+    }
+    let trimmed = if end < clean.len() { clean[0..end].clone() } else { clean }
+    if trimmed == "" || trimmed == "." { "attachment" } else { trimmed }
+}
+
+/// Whether `name` carries an allowlisted document, image, audio or video extension safe to
+/// hand directly to the OS default app. Mirrors `blood_crypt_open_allowed_path` in C.
+pub fn esc_open_allowed(name: str) -> bool {
+    let base: u64 = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0 { return false }
+        if b == '/' || b == '\\' { base = i + 1 }
+    }
+    for i in base..name.len() {
+        if name.byte(i) == ':' { return false }
+    }
+    let end = name.len()
+    while end > base && (name.byte(end - 1) == '.' || name.byte(end - 1) == ' ' || name.byte(end - 1) == '\t') {
+        end -= 1
+    }
+    if end <= base { return false }
+    let dot = end
+    for i in base..end {
+        if name.byte(i) == '.' { dot = i }
+    }
+    if dot <= base || dot + 1 >= end || end - (dot + 1) > 12 { return false }
+    let ext = esc_slice_lower(name, dot + 1, end)
+    match ext {
+        "pdf" | "txt" | "text" | "md" | "markdown" | "csv" | "tsv" | "json" | "log" => true
+        "rtf" | "ics" | "vcf" => true
+        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "pages" | "numbers" | "key" => true
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" | "tif" | "tiff" | "bmp" | "avif" => true
+        "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "opus" | "aiff" => true
+        "mp4" | "m4v" | "mov" | "webm" => true
+        _ => false
+    }
 }
 
 fn esc_unique_path(mut dir: str, raw_name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
@@ -455,7 +495,7 @@ pub fn esc_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits:
     for back in 0..n {
         let msg = s.reader.messages[n - 1 - back]
         for f in msg.files {
-            if f.id == "" { continue }
+            if f.id == "" || !esc_open_allowed(f.name) { continue }
             if query.len() == 0 && listed >= ESC_MENU_ROWS { return }
             let full = if f.name.len() > 0 { f.name.clone() } else { "Attachment" }
             let name = middle_fit(full, pane_guess_w(full, PT_CONTROL), 240.0)
@@ -471,7 +511,7 @@ pub fn esc_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits:
 
 /// Reader preview palette command: open the currently previewed file in its default OS app.
 pub fn esc_preview_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
-    if !reader_preview_up(s) { return }
+    if !reader_preview_up(s) || !esc_open_allowed(reader_preview_name(s)) { return }
     pal_offer(mut table, mut hits, query, "Open file", first_words(reader_preview_name(s), 60), "",
         "open external app launch attachment", Act.Extra { act: .OpenPreviewFile })
 }
@@ -501,7 +541,12 @@ pub fn esc_request_attachment(mut s: Shell, message: str, part: str) {
     let .Some((mi, pi)) = rp_find(s, message, part) else { return }
     let m = s.reader.messages[mi]
     let f = m.files[pi]
-    let name = esc_safe_filename(if f.name.len() > 0 { f.name.clone() } else { "attachment" })
+    let raw_name = if f.name.len() > 0 { f.name.clone() } else { "attachment" }
+    let name = esc_safe_filename(raw_name)
+    if !esc_open_allowed(name) {
+        s.say("Save “${first_words(name, 48)}” to open this file type.", .Warn, "", .Nothing, 5000)
+        return
+    }
     s.file = .OpenTemp { key: s.reader.key.clone(), message: m.id.clone(), part: f.id.clone(), name }
 }
 
@@ -519,7 +564,12 @@ pub fn esc_request_shelf(mut s: Shell) {
     }
     let f = s.shelf.files[s.shelf.at]
     if f.key.none() || f.message == "" || f.part == "" { return }
-    let name = esc_safe_filename(if f.name.len() > 0 { f.name.clone() } else { "attachment" })
+    let raw_name = if f.name.len() > 0 { f.name.clone() } else { "attachment" }
+    let name = esc_safe_filename(raw_name)
+    if !esc_open_allowed(name) {
+        s.say("Save “${first_words(name, 48)}” to open this file type.", .Warn, "", .Nothing, 5000)
+        return
+    }
     s.file = .OpenTemp { key: f.key.clone(), message: f.message.clone(), part: f.part.clone(), name }
 }
 
@@ -555,14 +605,14 @@ fn esc_path_in_dir(path: str, dir: str) -> bool {
 
 /// Writes any pending HTML message and hands completed temp files to the OS default handler.
 pub fn esc_open_pending(mut s: Shell, mut dir: str) -> bool
-    needs { NativeDesktop, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    needs { NativeDesktop, NativeKeychain, std.sys.Env, std.sys.Fs, std.sys.Random } {
     let changed = false
     let html_opt = move s.extra.open_html
     s.extra.open_html = .None
     if html_opt is .Some(item) {
         let path = esc_unique_path(mut dir, "message.html")
         let doc = esc_wrap_html(item.title, item.html)
-        if path != "" && esc_write_private(path, doc) && NativeDesktop.open_file(path) == 1 {
+        if path != "" && esc_write_private(path, doc) && NativeDesktop.open_html(path) == 1 {
             ()
         } else {
             if path != "" { let _ = try std.sys.Fs.remove(path) }
@@ -573,10 +623,11 @@ pub fn esc_open_pending(mut s: Shell, mut dir: str) -> bool
     if s.extra.open_path != "" {
         let path = move s.extra.open_path
         s.extra.open_path = ""
-        if esc_path_in_dir(path, dir) && NativeDesktop.open_file(path) == 1 {
+        if esc_path_in_dir(path, dir) && esc_open_allowed(path) && NativeDesktop.open_file(path) == 1 {
             ()
         } else {
-            s.say("Couldn’t open this file.", .Warn, "", .Nothing, 5000)
+            let _ = try std.sys.Fs.remove(path)
+            s.say("Save this attachment to open this file type.", .Warn, "", .Nothing, 5000)
         }
         changed = true
     }

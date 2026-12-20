@@ -167,15 +167,24 @@ pub fn safe_name(name: str) -> str {
     let trimmed: str = spaced.trim()
     let dots: u64 = 0
     while dots < trimmed.len() && trimmed.byte(dots) == '.' { dots += 1 }
-    let s: str = trimmed[dots..trimmed.len()].trim()
+    let s0: str = trimmed[dots..trimmed.len()].trim()
+    let trail: u64 = s0.len()
+    while trail > 0 && (s0.byte(trail - 1) == '.' || s0.byte(trail - 1) == ' ' || s0.byte(trail - 1) == '\t') {
+        trail -= 1
+    }
+    let s: str = s0[0..trail].clone()
     if s.len() == 0 { return "attachment" }
+    let first_dot = s.len()
     let dot = s.len()
     for i in 0..s.len() {
-        if s.byte(i) == '.' { dot = i }
+        if s.byte(i) == '.' {
+            if first_dot == s.len() { first_dot = i }
+            dot = i
+        }
     }
     let stem_len = if dot > 0 && dot < s.len() && s.len() - dot <= 12 { dot } else { s.len() }
-    let stem: str = s[0..stem_len].clone()
-    if safe_device(std.text.ascii_lower_str(stem)) {
+    let head_stem: str = s[0..first_dot].trim()
+    if safe_device(std.text.ascii_lower_str(head_stem)) {
         let guarded: str = "_"
         guarded.push(s)
         s = guarded

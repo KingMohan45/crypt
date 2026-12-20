@@ -10,6 +10,7 @@ pub extern service NativeDesktop {
     fn menu_state(enabled: u64, checked: u64, alternate: u64) -> u64 = "blood_crypt_menu_state"
     fn open_link(url: [u8]) -> u64 = "blood_crypt_open_link"
     fn open_file(path: [u8]) -> u8 = "blood_crypt_open_file"
+    fn open_html(path: [u8]) -> u8 = "blood_crypt_open_html"
     fn reduce_motion() -> u64 = "blood_crypt_reduce_motion"
     fn panel(kind: u64, name: [u8], mut bytes: [u8]) -> u64 = "blood_crypt_panel"
     fn secret(host: [u8], user: [u8], port: u64, mut bytes: [u8]) -> u64 = "blood_crypt_secret"
@@ -74,6 +75,7 @@ pub shareable extern service NativeKeychain {
     fn put(profile: [u8], service: [u8], account: [u8], data: [u8]) -> u32 = "blood_crypt_kc_put"
     fn del(profile: [u8], service: [u8], account: [u8]) -> u32 = "blood_crypt_kc_del"
     fn bundle_oauth(which: u64, mut out: [u8]) -> u64 = "blood_crypt_bundle_oauth"
+    fn mark_downloaded(path: [u8]) -> u8 = "blood_crypt_mark_downloaded"
 }
 
 pub fn install_native(sh: ui.WindowShell, local: bool) -> bool needs { NativeDesktop } {

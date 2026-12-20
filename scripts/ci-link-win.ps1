@@ -48,7 +48,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "clang failed on $_ ($LASTEXITCODE)" }
     } -ThrottleLimit ([Environment]::ProcessorCount)
 
-    $rVer = if ($env:CRYPT_RELEASE_VERSION) { $env:CRYPT_RELEASE_VERSION } else { '0.2.0' }
+    $rVer = if ($env:CRYPT_RELEASE_VERSION) { $env:CRYPT_RELEASE_VERSION } else { '0.2.1' }
     $rBld = if ($env:CRYPT_BUILD_NUMBER) { $env:CRYPT_BUILD_NUMBER } else { '0' }
     $rPk  = if ($env:CRYPT_UPDATE_PUBLIC_KEY) { $env:CRYPT_UPDATE_PUBLIC_KEY } else { '' }
     function Esc-C([string]$s) { return ($s -replace '\\', '\\' -replace '"', '\"') }
@@ -165,6 +165,126 @@ try {
     $rh = Run-Iso $ctlExe @('--help')
     if ($rh.Code -ne 0) { throw "inboxctl.exe --help failed (rc=$($rh.Code))" }
     if (@(Get-ChildItem -LiteralPath $sandbox -Force).Count -ne 0) { throw 'Smoke test wrote into sandbox' }
+    # Verify download marking (Zone.Identifier) and open-type allowlist natively on Windows NTFS.
+    $probeC = Join-Path $objDir 'att_probe.c'
+    $probeObj = Join-Path $objDir 'att_probe.obj'
+    $probeExe = Join-Path $objDir 'att_probe.exe'
+    $oauthObj = Join-Path $objDir 'native__p0000__oauth_bundle.c.obj'
+    @'
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern int blood_crypt_open_allowed_path(const uint8_t *p, uint64_t n, int html);
+extern uint8_t blood_crypt_mark_downloaded(const uint8_t *p, uint64_t n);
+extern uint8_t blood_crypt_prepare_open(const uint8_t *p, uint64_t n, int html);
+
+static int chk(int cond, const char *msg) {
+    if (!cond) { fprintf(stderr, "FAIL: %s\n", msg); return 0; }
+    return 1;
+}
+static int allow(const char *s, int h) { return blood_crypt_open_allowed_path((const uint8_t *)s, strlen(s), h); }
+static int write_file(const char *p, const char *data) {
+    HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD w = 0, n = (DWORD)strlen(data);
+    BOOL ok = WriteFile(h, data, n, &w, NULL) && w == n;
+    CloseHandle(h);
+    return ok ? 1 : 0;
+}
+static int has_zone3(const char *p) {
+    char ads[MAX_PATH * 2];
+    snprintf(ads, sizeof ads, "%s:Zone.Identifier", p);
+    HANDLE h = CreateFileA(ads, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    char buf[128];
+    DWORD r = 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &r, NULL);
+    CloseHandle(h);
+    if (!ok) return 0;
+    buf[r] = '\0';
+    return strstr(buf, "ZoneId=3") != NULL;
+}
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    const char *dir = argv[1];
+    int ok = 1;
+    ok &= chk(allow("C:\\t\\Invoice.pdf.cmd", 0) == 0, "reject .pdf.cmd");
+    ok &= chk(allow("C:\\t\\x.cmd.", 0) == 0, "reject trailing dot .cmd.");
+    ok &= chk(allow("C:\\t\\x.cmd  ", 0) == 0, "reject trailing space .cmd");
+    ok &= chk(allow("C:\\t\\ok.pdf:evil", 0) == 0, "reject ADS colon");
+    ok &= chk(allow("C:\\t\\a.js", 0) == 0, "reject .js");
+    ok &= chk(allow("C:\\t\\a.hta", 0) == 0, "reject .hta");
+    ok &= chk(allow("C:\\t\\a.lnk", 0) == 0, "reject .lnk");
+    ok &= chk(allow("C:\\t\\a.exe", 0) == 0, "reject .exe");
+    ok &= chk(allow("C:\\t\\a.zip", 0) == 0, "reject .zip");
+    ok &= chk(allow("C:\\t\\a.svg", 0) == 0, "reject .svg");
+    ok &= chk(allow("C:\\t\\a.docm", 0) == 0, "reject .docm");
+    ok &= chk(allow("C:\\t\\abc-message.html", 0) == 0, "reject html in open_file");
+    ok &= chk(allow("C:\\t\\evil.html", 1) == 0, "reject arbitrary html in open_html");
+    ok &= chk(allow("C:\\t\\abc-report.pdf", 0) == 1, "allow .pdf");
+    ok &= chk(allow("C:\\t\\abc-message.html", 1) == 1, "allow -message.html");
+
+    char pdf[MAX_PATH], cmd[MAX_PATH], cmddot[MAX_PATH];
+    snprintf(pdf, sizeof pdf, "%s\\abc-report.pdf", dir);
+    snprintf(cmd, sizeof cmd, "%s\\Invoice.pdf.cmd", dir);
+    snprintf(cmddot, sizeof cmddot, "%s\\Invoice.pdf.cmd.", dir);
+    ok &= chk(write_file(pdf, "%PDF-1.4\n"), "create pdf");
+    ok &= chk(write_file(cmd, "echo hi\r\n"), "create cmd");
+
+    ok &= chk(blood_crypt_prepare_open((const uint8_t *)cmd, strlen(cmd), 0) == 0, "prepare_open blocks .cmd");
+    ok &= chk(blood_crypt_prepare_open((const uint8_t *)cmddot, strlen(cmddot), 0) == 0, "prepare_open blocks .cmd.");
+    ok &= chk(!has_zone3(cmd), "blocked cmd untouched before mark");
+    ok &= chk(blood_crypt_mark_downloaded((const uint8_t *)cmd, strlen(cmd)) == 1, "mark_downloaded cmd");
+    ok &= chk(has_zone3(cmd), "saved cmd has Zone.Identifier ZoneId=3");
+    ok &= chk(blood_crypt_prepare_open((const uint8_t *)pdf, strlen(pdf), 0) == 1, "prepare_open allows pdf");
+    ok &= chk(has_zone3(pdf), "opened pdf has Zone.Identifier ZoneId=3");
+    if (!ok) return 1;
+    printf("WIN_MOTW_PROBE_OK\n");
+    return 0;
+}
+'@ | Set-Content -LiteralPath $probeC -Encoding ascii
+    & clang.exe -c -O2 -std=c23 -D_CRT_SECURE_NO_WARNINGS --target=x86_64-pc-windows-msvc -fms-runtime-lib=dll $probeC -o $probeObj
+    if ($LASTEXITCODE -ne 0) { throw "clang failed on att_probe.c ($LASTEXITCODE)" }
+    & lld-link.exe /NOLOGO /SUBSYSTEM:CONSOLE /NODEFAULTLIB:libcmt "/OUT:$probeExe" $probeObj $oauthObj kernel32.lib legacy_stdio_definitions.lib msvcrt.lib ucrt.lib vcruntime.lib
+    if ($LASTEXITCODE -ne 0) { throw "lld-link failed on att_probe.exe ($LASTEXITCODE)" }
+    $probeDir = Join-Path $objDir 'probe-files'
+    New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+    $rp = Run-Iso $probeExe @($probeDir)
+    if ($rp.Code -ne 0 -or $rp.Out -ne 'WIN_MOTW_PROBE_OK') { throw "att_probe.exe failed (rc=$($rp.Code)): $($rp.Out)" }
+
+    # Also verify live SaveAttachment via inbox.exe writes Zone.Identifier ZoneId=3
+    $demoProf = Join-Path $objDir 'demo-prof'
+    $demoOut = Join-Path $objDir 'demo-saved.csv'
+    New-Item -ItemType Directory -Force -Path $demoProf | Out-Null
+    $ri = Run-Iso $ctlExe @('--profile', $demoProf, 'demo', 'init')
+    if ($ri.Code -ne 0) { throw "demo init failed (rc=$($ri.Code)): $($ri.Out)" }
+    $saveJson = '{"SaveAttachment":{"key":{"account":"studio","id":"demo:studio:1"},"message":"demo:studio:1:5","part":"1","to":"' + ($demoOut.Replace('\', '\\')) + '","overwrite":true}}'
+    $psiS = New-Object System.Diagnostics.ProcessStartInfo
+    $psiS.FileName = $guiExe
+    $psiS.Arguments = "--profile `"$demoProf`" --command"
+    $psiS.UseShellExecute = $false
+    $psiS.CreateNoWindow = $true
+    $psiS.RedirectStandardInput = $true
+    $psiS.RedirectStandardOutput = $true
+    $psiS.RedirectStandardError = $true
+    $psiS.EnvironmentVariables['USERPROFILE'] = $sandbox
+    $psiS.EnvironmentVariables['APPDATA'] = $sandbox
+    $psiS.EnvironmentVariables['LOCALAPPDATA'] = $sandbox
+    $ps = [System.Diagnostics.Process]::Start($psiS)
+    $ps.StandardInput.Write($saveJson)
+    $ps.StandardInput.Close()
+    $so = $ps.StandardOutput.ReadToEndAsync()
+    $se = $ps.StandardError.ReadToEndAsync()
+    if (-not $ps.WaitForExit(15000)) { try { $ps.Kill($true) } catch {}; throw 'SaveAttachment smoke timed out' }
+    if ($ps.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $demoOut -PathType Leaf)) {
+        throw "SaveAttachment smoke failed (rc=$($ps.ExitCode)): $($so.GetAwaiter().GetResult()) $($se.GetAwaiter().GetResult())"
+    }
+    $zone = Get-Content -LiteralPath $demoOut -Stream Zone.Identifier -Raw -ErrorAction Stop
+    if ($zone -notmatch 'ZoneId=3') { throw "SaveAttachment output missing ZoneId=3: $zone" }
+    Write-Host 'Live SaveAttachment Zone.Identifier ZoneId=3 OK'
     Write-Host "Smoke OK: $($rv.Out) / $($rc.Out)"
 } finally {
     Remove-Item -LiteralPath $objDir -Recurse -Force -ErrorAction SilentlyContinue

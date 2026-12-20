@@ -148,7 +148,7 @@ priv fn ctl_print_rows(json: str, mode: CtlOut) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<MailEvent>, move task: CtlTask) -> u8
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Zone, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Zone, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
     match move task {
         .Mcp { cfg } => mcp_serve_with(tx, events, cfg)
         .Tool { cfg, name, args, mode: om } => match mcp_catalog_call(tx, events, cfg, name, args) {

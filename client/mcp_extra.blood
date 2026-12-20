@@ -175,7 +175,7 @@ pub fn mcp_extra_defs(mut out: post.Out) {
 /// Dispatches the 16 parity tools after `mcp_catalog_call` has checked tier and read-only policy.
 pub fn mcp_extra_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, name: str, args: std.json.Value) -> McpCall
-    needs { std.sys.Fs, std.sys.Time, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Fs, std.sys.Time, std.sys.Env, std.sys.Random } {
     match name {
         "read_message" => mcpx_read_message(tx, rx, policy, args)
         "list_identities" => mcpx_list_identities(tx, rx, policy, args)
@@ -517,7 +517,7 @@ priv fn mcpx_make_export_dir(profile_dir: str) -> Result<str, str> needs { std.s
 }
 
 /// Writes `data` to `path` (mode 0600) without following a symlink at the final component.
-priv fn mcpx_write_file_nofollow(path: str, data: [u8], overwrite: bool) -> Result<(), str> needs { std.sys.Fs } {
+priv fn mcpx_write_file_nofollow(path: str, data: [u8], overwrite: bool) -> Result<(), str> needs { NativeKeychain, std.sys.Fs } {
     if path.len() == 0 { return .Err("Invalid destination path.") }
     let osp = std.path.OsPath.from_str(path)
     if !overwrite {
@@ -546,6 +546,7 @@ priv fn mcpx_write_file_nofollow(path: str, data: [u8], overwrite: bool) -> Resu
                     let _ = try std.sys.Fs.remove(path)
                     return .Err("Could not finalize destination file.")
                 }
+                let _ = NativeKeychain.mark_downloaded(path)
                 .Ok(())
             }
         }
@@ -573,6 +574,7 @@ priv fn mcpx_write_file_nofollow(path: str, data: [u8], overwrite: bool) -> Resu
             }
             let ok_c = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
             if !ok_c { return .Err("Could not finalize destination file.") }
+            let _ = NativeKeychain.mark_downloaded(path)
             .Ok(())
         }
     }
@@ -1619,7 +1621,7 @@ priv enum McpxSaveOne {
 }
 
 priv fn mcpx_save_one(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    key_json: str, msg_id: str, fid: str, to: str, overwrite: bool) -> McpxSaveOne needs { std.sys.Fs } {
+    key_json: str, msg_id: str, fid: str, to: str, overwrite: bool) -> McpxSaveOne needs { NativeKeychain, std.sys.Fs } {
     let cmd = "{\"Attachment\":{\"key\":${key_json},\"message\":${std.json.encode(msg_id)},\"part\":${std.json.encode(fid)}}}"
     let ok = match mcpc_ask(tx, rx, cmd) {
         .Ok(v) => v
@@ -1646,7 +1648,7 @@ priv fn mcpx_save_one(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 
 priv fn mcpx_save_attachments(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Env, std.sys.Fs, std.sys.Random } {
     if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
     if !policy.allow_manage {
         return .Refused { sentence: "Saving attachments to disk requires manage permission for client \"${policy.id}\". Enable manage permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} manage" }

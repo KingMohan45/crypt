@@ -127,14 +127,16 @@ uint64_t blood_crypt_open_link(const uint8_t *data, uint64_t len) {
     return code > 32;
 }
 
-uint8_t blood_crypt_open_file(const uint8_t *path, uint64_t len) {
+extern uint8_t blood_crypt_prepare_open(const uint8_t *path, uint64_t len, int allow_sanitized_html);
+
+static uint8_t crypt_open_checked(const uint8_t *path, uint64_t len, int allow_sanitized_html) {
     if (!path || len == 0 || len > 32767 || memchr(path, 0, (size_t)len)) return 0;
     WCHAR *wpath = wide(path, len);
     if (!wpath) return 0;
     WCHAR c0 = wpath[0];
     BOOL abs_drive = ((c0 >= L'A' && c0 <= L'Z') || (c0 >= L'a' && c0 <= L'z')) &&
                      wpath[1] == L':' && (wpath[2] == L'\\' || wpath[2] == L'/');
-    if (!abs_drive) {
+    if (!abs_drive || !blood_crypt_prepare_open(path, len, allow_sanitized_html)) {
         HeapFree(GetProcessHeap(), 0, wpath);
         return 0;
     }
@@ -147,6 +149,14 @@ uint8_t blood_crypt_open_file(const uint8_t *path, uint64_t len) {
     INT_PTR code = (INT_PTR)ShellExecuteW(GetActiveWindow(), L"open", wpath, NULL, NULL, SW_SHOWNORMAL);
     HeapFree(GetProcessHeap(), 0, wpath);
     return code > 32 ? 1 : 0;
+}
+
+uint8_t blood_crypt_open_file(const uint8_t *path, uint64_t len) {
+    return crypt_open_checked(path, len, 0);
+}
+
+uint8_t blood_crypt_open_html(const uint8_t *path, uint64_t len) {
+    return crypt_open_checked(path, len, 1);
 }
 
 uint64_t blood_crypt_reduce_motion(void) {

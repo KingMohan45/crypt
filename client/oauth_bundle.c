@@ -12,6 +12,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#ifdef __APPLE__
+#include <sys/xattr.h>
+#endif
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -38,7 +43,7 @@
 #define INBOX_MICROSOFT_TENANT ""
 #endif
 #ifndef CRYPT_RELEASE_VERSION
-#define CRYPT_RELEASE_VERSION "0.2.0"
+#define CRYPT_RELEASE_VERSION "0.2.1"
 #endif
 #ifndef CRYPT_BUILD_NUMBER
 #define CRYPT_BUILD_NUMBER "0"
@@ -492,3 +497,208 @@ uint32_t blood_crypt_kc_file_write(const uint8_t *path, uint64_t path_len,
 }
 
 #endif
+
+static int is_allowed_open_ext(const char *ext) {
+    static const char *const allowed[] = {
+        "pdf", "txt", "text", "md", "markdown", "csv", "tsv", "json", "log",
+        "rtf", "ics", "vcf",
+        "docx", "xlsx", "pptx", "odt", "ods", "odp", "pages", "numbers", "key",
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "avif",
+        "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff",
+        "mp4", "m4v", "mov", "webm",
+        NULL
+    };
+    for (size_t i = 0; allowed[i] != NULL; i++) {
+        if (strcmp(ext, allowed[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int has_disallowed_colon(const uint8_t *path, uint64_t len) {
+    for (uint64_t i = 0; i < len; i++) {
+        if (path[i] == ':') {
+            if (i == 1 && len >= 3 &&
+                ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+                (path[2] == '\\' || path[2] == '/')) {
+                continue;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Strict filename-extension allowlist shared by all platforms before handing a file to the OS.
+// Strips trailing dots and spaces so platform-normalized names (such as Windows "x.cmd.") are
+// checked against the effective extension. Rejects alternate data stream colons.
+int blood_crypt_open_allowed_path(const uint8_t *path, uint64_t len, int allow_sanitized_html) {
+    if (!path || len == 0 || len > 32767) return 0;
+    for (uint64_t i = 0; i < len; i++) {
+        if (path[i] == 0) return 0;
+    }
+    if (has_disallowed_colon(path, len)) return 0;
+
+    uint64_t base = 0;
+    for (uint64_t i = 0; i < len; i++) {
+        if (path[i] == '/' || path[i] == '\\') base = i + 1;
+    }
+    uint64_t end = len;
+    while (end > base && (path[end - 1] == '.' || path[end - 1] == ' ' || path[end - 1] == '\t')) {
+        end--;
+    }
+    if (end <= base) return 0;
+    uint64_t blen = end - base;
+    if ((blen == 1 && path[base] == '.') || (blen == 2 && path[base] == '.' && path[base + 1] == '.')) {
+        return 0;
+    }
+
+    uint64_t dot = end;
+    for (uint64_t i = base; i < end; i++) {
+        if (path[i] == '.') dot = i;
+    }
+    if (dot <= base || dot + 1 >= end) return 0;
+    uint64_t elen = end - (dot + 1);
+    if (elen == 0 || elen > 12) return 0;
+
+    char ext[16];
+    for (uint64_t i = 0; i < elen; i++) {
+        uint8_t c = path[dot + 1 + i];
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
+        else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return 0;
+        ext[i] = (char)c;
+    }
+    ext[elen] = '\0';
+
+    if (allow_sanitized_html) {
+        static const char suffix[] = "-message.html";
+        size_t slen = sizeof(suffix) - 1;
+        if (blen <= slen || strcmp(ext, "html") != 0) return 0;
+        for (size_t i = 0; i < slen; i++) {
+            uint8_t c = path[end - slen + i];
+            if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
+            if (c != (uint8_t)suffix[i]) return 0;
+        }
+        return 1;
+    }
+    return is_allowed_open_ext(ext);
+}
+
+// Marks a regular file written from mail as downloaded:
+// - macOS: clears execute/special bits and sets com.apple.quarantine (flag 0081, via O_NOFOLLOW fd).
+// - Windows: writes Zone.Identifier alternate data stream with ZoneId=3.
+// - Linux/other POSIX: clears execute/special bits (mode & 0666).
+// Returns 1 on success, 0 on failure.
+uint8_t blood_crypt_mark_downloaded(const uint8_t *path, uint64_t len) {
+#ifdef _WIN32
+    if (!path || len == 0 || len > 32767) return 0;
+    for (uint64_t i = 0; i < len; i++) {
+        if (path[i] == 0) return 0;
+    }
+    if (has_disallowed_colon(path, len)) return 0;
+    WCHAR *wpath = to_wide((const char *)path, (size_t)len);
+    if (!wpath) return 0;
+    DWORD need = GetFullPathNameW(wpath, 0, NULL, NULL);
+    if (need == 0 || need > 32700) {
+        free(wpath);
+        return 0;
+    }
+    WCHAR *full = (WCHAR *)malloc((size_t)need * sizeof(WCHAR));
+    if (!full) {
+        free(wpath);
+        return 0;
+    }
+    DWORD got = GetFullPathNameW(wpath, need, full, NULL);
+    free(wpath);
+    if (got == 0 || got >= need) {
+        free(full);
+        return 0;
+    }
+    DWORD attrs = GetFileAttributesW(full);
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        free(full);
+        return 0;
+    }
+    size_t flen = (size_t)got;
+    int is_ext = (flen >= 4 && full[0] == L'\\' && full[1] == L'\\' && full[2] == L'?' && full[3] == L'\\');
+    int is_drive = (flen >= 3 && ((full[0] >= L'A' && full[0] <= L'Z') || (full[0] >= L'a' && full[0] <= L'z')) &&
+                    full[1] == L':' && full[2] == L'\\');
+    static const WCHAR suffix[] = L":Zone.Identifier";
+    size_t slen = (sizeof(suffix) / sizeof(WCHAR)) - 1;
+    size_t plen = (!is_ext && is_drive) ? 4 : 0;
+    WCHAR *ads = (WCHAR *)malloc((plen + flen + slen + 1) * sizeof(WCHAR));
+    if (!ads) {
+        free(full);
+        return 0;
+    }
+    if (plen == 4) {
+        ads[0] = L'\\'; ads[1] = L'\\'; ads[2] = L'?'; ads[3] = L'\\';
+    }
+    memcpy(ads + plen, full, flen * sizeof(WCHAR));
+    memcpy(ads + plen + flen, suffix, (slen + 1) * sizeof(WCHAR));
+    free(full);
+
+    HANDLE h = CreateFileW(ads, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(ads);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    static const char motw[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    DWORD want = (DWORD)(sizeof(motw) - 1);
+    DWORD wrote = 0;
+    BOOL ok = WriteFile(h, motw, want, &wrote, NULL) && wrote == want;
+    CloseHandle(h);
+    return ok ? 1 : 0;
+#else
+    char cpath[KC_MAX_PATH + 1];
+    if (!copy_cpath(path, len, cpath, sizeof cpath)) return 0;
+    int fd = open(cpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return 0;
+    }
+    mode_t safe_mode = st.st_mode & (mode_t)0666;
+    if ((st.st_mode & (mode_t)07777) != safe_mode) {
+        (void)fchmod(fd, safe_mode);
+    }
+#ifdef __APPLE__
+    time_t now = time(NULL);
+    unsigned long long stamp = now > 0 ? (unsigned long long)now : 0ULL;
+    char qval[64];
+    int qn = snprintf(qval, sizeof qval, "0081;%llx;Crypt;", stamp);
+    int ok = (qn > 0 && (size_t)qn < sizeof qval &&
+              fsetxattr(fd, "com.apple.quarantine", qval, (size_t)qn, 0, 0) == 0);
+    close(fd);
+    return ok ? 1 : 0;
+#else
+    close(fd);
+    return 1;
+#endif
+#endif
+}
+
+// Validates path + extension allowlist, marks the file as downloaded (failing closed), and
+// sets owner read-only (0400) on POSIX before delegating to the OS open handler.
+uint8_t blood_crypt_prepare_open(const uint8_t *path, uint64_t len, int allow_sanitized_html) {
+    if (!blood_crypt_open_allowed_path(path, len, allow_sanitized_html)) return 0;
+#ifdef _WIN32
+    if (path[len - 1] == '.' || path[len - 1] == ' ' || path[len - 1] == '\t') return 0;
+    return blood_crypt_mark_downloaded(path, len);
+#else
+    char cpath[KC_MAX_PATH + 1];
+    if (!copy_cpath(path, len, cpath, sizeof cpath)) return 0;
+    if (cpath[0] != '/' || cpath[1] == '/') return 0;
+    if (!blood_crypt_mark_downloaded(path, len)) return 0;
+    int fd = open(cpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return 0;
+    }
+    int ok = (fchmod(fd, (mode_t)0400) == 0);
+    close(fd);
+    return ok ? 1 : 0;
+#endif
+}
