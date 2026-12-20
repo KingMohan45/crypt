@@ -30,6 +30,10 @@ pub struct WebOptions {
     web_dir: str = ""
     /// Optional extra allowed Host / X-Forwarded-Host values (e.g. "crypt.i.vogel.dev" or "localhost:49731").
     allow_hosts: Vec<str> = []
+    /// Enable `POST /hooks/<provider>/<id>` on the main listener (after Host validation).
+    hooks_enabled: bool = false
+    /// Allowed `Host` values on the dedicated hooks-only listener (e.g. an OpenTunnel hostname).
+    hook_hosts: Vec<str> = []
 }
 
 /// One active browser session. Only the keyed BLAKE3 digest of the cookie token is retained.
@@ -220,6 +224,42 @@ fn web_host_allowed(host: [u8], guard: Guard, web: WebOptions) -> bool {
 fn web_xf_host_allowed(host: [u8], guard: Guard, web: WebOptions) -> bool {
     if host.len() == 0 { return false }
     bytes_eq_ci(host, guard.host) || web_in_allow_hosts(host, web.allow_hosts)
+}
+
+fn web_host_name_only(host: [u8]) -> Option<[u8]> {
+    if host.len() == 0 || host.len() > 255 { return .None }
+    let colon: u64 = host.len()
+    for i in 0..host.len() {
+        let c: u8 = host[i]
+        if c <= 0x20 || c >= 0x7f || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' { return .None }
+        if c == ':' {
+            if colon != host.len() { return .None }
+            colon = i
+        }
+    }
+    if colon == 0 { return .None }
+    if colon < host.len() {
+        if host.len() - colon - 1 == 0 || host.len() - colon - 1 > 5 { return .None }
+        for i in colon + 1..host.len() {
+            if host[i] < '0' || host[i] > '9' { return .None }
+        }
+    }
+    .Some(host[0..colon])
+}
+
+/// Whether `host` is accepted on the dedicated hooks-only listener: loopback (`127.0.0.1` or
+/// `localhost`), an entry in `web.hook_hosts` or `web.allow_hosts`, or (when `web.hook_hosts`
+/// is empty, e.g. manual `opentunnel route add`) a `*.opentunnel.xyz` hostname.
+fn web_hook_host_allowed(host: [u8], web: WebOptions) -> bool {
+    let .Some(name) = web_host_name_only(host) else { return false }
+    if bytes_eq_ci(name, "127.0.0.1") || bytes_eq_ci(name, "localhost") { return true }
+    if web_in_allow_hosts(host, web.hook_hosts) || web_in_allow_hosts(name, web.hook_hosts) { return true }
+    if web_in_allow_hosts(host, web.allow_hosts) || web_in_allow_hosts(name, web.allow_hosts) { return true }
+    if web.hook_hosts.len() == 0 && name.len() > 15 {
+        let tail: [u8] = name[name.len() - 15..name.len()]
+        if bytes_eq_ci(tail, ".opentunnel.xyz") { return true }
+    }
+    false
 }
 
 /// Parses `secret` from a `POST /auth/login` JSON (`{"secret":"..."}`) or form-urlencoded body.

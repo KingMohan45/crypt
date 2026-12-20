@@ -1,0 +1,351 @@
+/// Save-contact tier-3 sheet (launched from a clicked `tel:` link or `⌘K › New contact…`),
+/// `.vcf` import/export file panels, and optional macOS Contacts sync actions.
+/// Reuses `setup_well`, `setup_row`, `setup_well_end`, `setup_solid`, `sheet_layer`, and
+/// `sheet_style` so visuals match Crypt's flat Detent × Strata design system verbatim.
+namespace crypt
+
+@derive(Copy, Eq, Clone)
+pub enum ContactField { Name, Phone, Email, Org }
+
+@derive(Copy, Eq, Clone)
+pub enum ContactPanelWant { None, ImportVcf, ExportVcf, SyncMacos }
+
+@derive(Clone)
+pub enum ContactAct {
+    OpenNew
+    Close
+    Edit { field: ContactField, change: ui.FieldChange }
+    ToggleMacos
+    Submit
+    ImportVcf
+    ExportVcf
+    SyncMacos
+}
+
+pub struct ContactCard {
+    open: bool = false
+    busy: bool = false
+    name: ui.TextField = ui.TextField {}
+    phone: ui.TextField = ui.TextField {}
+    email: ui.TextField = ui.TextField {}
+    org: ui.TextField = ui.TextField {}
+    also_macos: bool = false
+    fault: str = ""
+    panel: ContactPanelWant = ContactPanelWant.None
+    export_path: str = ""
+    export_ready: bool = false
+    export_data: str = ""
+    pending_mac_save: bool = false
+    mac_name: str = ""
+    mac_email: str = ""
+    mac_phone: str = ""
+    mac_org: str = ""
+}
+
+pub fn on_contact_name(move change: ui.FieldChange) -> Act { Act.Contact { act: .Edit { field: .Name, change: move change } } }
+pub fn on_contact_phone(move change: ui.FieldChange) -> Act { Act.Contact { act: .Edit { field: .Phone, change: move change } } }
+pub fn on_contact_email(move change: ui.FieldChange) -> Act { Act.Contact { act: .Edit { field: .Email, change: move change } } }
+pub fn on_contact_org(move change: ui.FieldChange) -> Act { Act.Contact { act: .Edit { field: .Org, change: move change } } }
+
+fn ct_all_id() -> ui.Id { root_id().child("contact").child("place").child("sheet").child("all") }
+
+pub fn fid_contact(field: ContactField) -> ui.Id {
+    match field {
+        .Name => ct_all_id().child("fields").child("name").child("well").child("q")
+        .Phone => ct_all_id().child("fields").child("phone").child("well").child("q")
+        .Email => ct_all_id().child("fields").child("email").child("well").child("q")
+        .Org => ct_all_id().child("fields").child("org").child("well").child("q")
+    }
+}
+
+pub fn fid_contact_cancel() -> ui.Id { ct_all_id().child("keys").child("cancel") }
+pub fn fid_contact_save() -> ui.Id { ct_all_id().child("keys").child("save") }
+
+fn contact_strip_tel(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 4 && std.bytes.eq_ignore_ascii_case(t, 0, 4, "tel:") {
+        let rest = t[4..t.len()]
+        let semi = std.bytes.find_byte(rest, 0, rest.len(), ';')
+        return rest[0..semi].trim().clone()
+    }
+    t.clone()
+}
+
+pub fn contact_open(mut s: Shell, name: str, phone: str, email: str) {
+    s.link = LinkCard {}
+    s.palette.open = false
+    s.prefs_open = false
+    s.contact_card.open = true
+    s.contact_card.busy = false
+    s.contact_card.fault = ""
+    s.contact_card.name.set(name.trim().clone())
+    s.contact_card.phone.set(contact_strip_tel(phone))
+    s.contact_card.email.set(email.trim().clone())
+    s.contact_card.org.set("")
+    s.contact_card.also_macos = std.os.macos() && s.native.contacts_status == 3 && s.prefs.contact_pictures
+    s.focus_next = if name.trim().len() == 0 { fid_contact(.Name) } else { fid_contact_save() }
+    red_blur(mut s)
+}
+
+pub fn contact_open_from_link(mut s: Shell) {
+    if !s.link.open { return }
+    let phone = if s.link.kind is .Tel {
+        let lbl = s.link.label.trim()
+        if lbl.len() > 0 && lnk_same_number(lbl.clone(), s.link.host) { lbl.clone() } else { s.link.host.clone() }
+    } else { "" }
+    let email = if s.link.kind is .Mail { mail_address(s.link.href) } else { s.link.sender_email.clone() }
+    let name = s.link.sender_name.clone()
+    contact_open(mut s, name, phone, email)
+}
+
+pub fn contact_close(mut s: Shell) {
+    s.contact_card.open = false
+    s.contact_card.busy = false
+    s.contact_card.fault = ""
+    red_blur(mut s)
+}
+
+pub fn contact_reduce(mut s: Shell, act: ContactAct) {
+    match act.clone() {
+        .OpenNew => contact_open(mut s, "", "", "")
+        .Close => contact_close(mut s)
+        .Edit { field, change } => {
+            if !s.contact_card.open || s.contact_card.busy { return }
+            let _ = match field {
+                .Name => s.contact_card.name.apply_change(change)
+                .Phone => s.contact_card.phone.apply_change(change)
+                .Email => s.contact_card.email.apply_change(change)
+                .Org => s.contact_card.org.apply_change(change)
+            }
+            s.contact_card.fault = ""
+        }
+        .ToggleMacos => {
+            if std.os.macos() && s.native.contacts_status == 3 {
+                s.contact_card.also_macos = !s.contact_card.also_macos
+            } else if std.os.macos() && s.native.contacts_status == 0 {
+                s.native.contacts_ask_next = true
+            }
+        }
+        .Submit => {
+            if !s.contact_card.open || s.contact_card.busy { return }
+            let name = s.contact_card.name.value.trim().clone()
+            let phone = s.contact_card.phone.value.trim().clone()
+            let email = s.contact_card.email.value.trim().clone()
+            let org = s.contact_card.org.value.trim().clone()
+            if name.len() == 0 && phone.len() == 0 && email.len() == 0 {
+                s.contact_card.fault = "Enter a name, phone number, or email address."
+                return
+            }
+            s.contact_card.busy = true
+            s.contact_card.fault = ""
+            if std.os.macos() && s.contact_card.also_macos && s.native.contacts_status == 3 {
+                s.contact_card.pending_mac_save = true
+                s.contact_card.mac_name = name.clone()
+                s.contact_card.mac_email = email.clone()
+                s.contact_card.mac_phone = phone.clone()
+                s.contact_card.mac_org = org.clone()
+            } else {
+                s.contact_card.pending_mac_save = false
+            }
+            request(mut s, .SaveContact { name, email, phone, org })
+        }
+        .ImportVcf => {
+            s.palette.open = false
+            s.contact_card.panel = .ImportVcf
+        }
+        .ExportVcf => {
+            s.palette.open = false
+            s.contact_card.panel = .ExportVcf
+        }
+        .SyncMacos => {
+            s.palette.open = false
+            if !std.os.macos() {
+                s.say("Apple Contacts sync is only available on macOS. Use .vcf or CardDAV.", .Quiet, "", .Nothing, 4500)
+                return
+            }
+            if s.native.contacts_status == 0 {
+                s.native.contacts_ask_next = true
+                s.contact_card.panel = .SyncMacos
+                s.say("Approve Contacts access to sync Apple Contacts.", .Quiet, "", .Nothing, 4000)
+                return
+            }
+            if s.native.contacts_status != 3 && s.native.contacts_status != 4 {
+                s.say("Enable Contacts access for Crypt in System Settings.", .Warn, "", .Nothing, 5000)
+                return
+            }
+            s.contact_card.panel = .SyncMacos
+        }
+    }
+}
+
+/// Host-side pump for `.vcf` open/save panels and background macOS Contacts jobs.
+pub fn contact_panel(mut s: Shell, ntx: std.sync.Sink<NativeJob>) -> bool
+    needs { NativeDesktop, std.sys.Fs } {
+    let did = false
+    if s.contact_card.export_ready {
+        s.contact_card.export_ready = false
+        let payload = s.contact_card.export_data.clone()
+        s.contact_card.export_data = ""
+        contact_write_export(mut s, payload)
+        did = true
+    }
+    if s.contact_card.pending_mac_save && !s.contact_card.busy {
+        s.contact_card.pending_mac_save = false
+        let _ = ntx.try_send(.ContactSave {
+            name: s.contact_card.mac_name.clone(),
+            email: s.contact_card.mac_email.clone(),
+            phone: s.contact_card.mac_phone.clone(),
+            org: s.contact_card.mac_org.clone(),
+        })
+    }
+    match s.contact_card.panel {
+        .None => did
+        .ImportVcf => {
+            s.contact_card.panel = .None
+            let path = panel_path(7, "")
+            if path.len() == 0 { return false }
+            let .Some(bytes) = read_bounded(path, 16_777_216) else {
+                s.say("Couldn’t read that vCard file.", .Warn, "", .Nothing, 4500)
+                return true
+            }
+            let bv: [u8] = bytes.view_of()
+            let text = try { std.text.from_utf8_slice(bv)? } catch {
+                std.Malformed { .. } => {
+                    s.say("That vCard file isn’t valid UTF-8.", .Warn, "", .Nothing, 4500)
+                    return true
+                }
+            }
+            request(mut s, .ImportVcard { vcard: text, source: "vcf" })
+            true
+        }
+        .ExportVcf => {
+            s.contact_card.panel = .None
+            let path = panel_path(2, "contacts.vcf")
+            if path.len() == 0 { return false }
+            s.contact_card.export_path = path
+            request(mut s, .ExportVcard)
+            true
+        }
+        .SyncMacos => {
+            if std.os.macos() && (s.native.contacts_status == 3 || s.native.contacts_status == 4) {
+                s.contact_card.panel = .None
+                let _ = ntx.try_send(.ContactDumpMac)
+                return true
+            }
+            if !std.os.macos() || s.native.contacts_status == 1 || s.native.contacts_status == 2 {
+                s.contact_card.panel = .None
+            }
+            false
+        }
+    }
+}
+
+pub fn contact_write_export(mut s: Shell, vcard: str) needs { std.sys.Fs } {
+    let path = s.contact_card.export_path.clone()
+    s.contact_card.export_path = ""
+    if path.len() == 0 { return }
+    if fs_write_atomic_0600(path, vcard) {
+        s.say("Contacts exported", .Quiet, "", .Nothing, 3000)
+    } else {
+        s.say("Couldn’t write contacts file.", .Warn, "", .Nothing, 4500)
+    }
+}
+
+pub fn contacts_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open || s.prefs_open { return }
+    pal_offer(mut table, mut hits, query, "New contact…", "", "", "add person address book phone", Act.Contact { act: .OpenNew })
+    pal_offer(mut table, mut hits, query, "Import contacts (.vcf)…", "", "", "vcard address book", Act.Contact { act: .ImportVcf })
+    pal_offer(mut table, mut hits, query, "Export contacts (.vcf)…", "", "", "vcard address book backup", Act.Contact { act: .ExportVcf })
+    if std.os.macos() {
+        pal_offer(mut table, mut hits, query, "Sync Apple Contacts", "Import from Contacts.app", "", "mac contacts address book", Act.Contact { act: .SyncMacos })
+    }
+}
+
+pub fn draw_contact_card(s: Shell, mut v: ui.slab.View<Act>) {
+    if !s.contact_card.open || s.palette.open { return }
+    let k = s.look()
+    let m = metrics(s)
+    let width = std.num.min<f32>(SETUP_W, ui.nonneg_f32(m.width - 48.0))
+    let side = ui.nonneg_f32((m.width - width) / 2.0)
+    let top = std.num.max<f32>(BAND + 8.0, m.height / 2.0 - 180.0)
+    let inner = ui.nonneg_f32(width - 2.0 * SETUP_PAD)
+    let names: f32 = if inner < 300.0 { 76.0 } else { 92.0 }
+
+    let layer = sheet_layer(mut v, "contact", k)
+    v.button_box("close", "", .Fill, .Fill, ui.slab.Font.body(), Act.Contact { act: .Close })
+    v.style(ui.slab.Style { fill_color: .Some(ui.Color.clear()), ink_color: .Some(ui.Color.clear()) })
+    v.describe(0, "Close")
+    let place = v.col("place", .Fill, .Fill, 0.0)
+    v.pad(insets(side, top, side, 0.0))
+    let sheet = v.col("sheet", .Fill, .Hug, 0.0)
+    v.style(sheet_style(k))
+    v.describe_dialog()
+    v.describe(0, "Save contact")
+    let all = v.col("all", .Fill, .Hug, 0.0)
+    v.pad(ui.slab.Insets.all(SETUP_PAD))
+
+    let title = v.aligned("title", .Fill, .Fixed(SETUP_TITLE_H), 8.0, .Center)
+    line(mut v, "name", "Save contact", .Fill, LH_CONTROL, font(17.0, ui.FACE_SEMIBOLD), k.text)
+    v.end(move title)
+    v.spacer("under_title", .Fill, .Fixed(SETUP_OVER_FIELDS))
+
+    let fields = v.col("fields", .Fill, .Hug, SETUP_ROW_GAP)
+    let r_name = setup_row(k, "name", "Name", names, mut v)
+    let w_name = setup_well(k, "well", .Fill, mut v)
+    v.field_in("q", "Full name", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.contact_card.name, on_contact_name)
+    setup_well_end(k, s.contact_card.name, mut v, move w_name)
+    v.end(move r_name)
+
+    let r_phone = setup_row(k, "phone", "Phone", names, mut v)
+    let w_phone = setup_well(k, "well", .Fill, mut v)
+    v.field_in("q", "+1 (555) 000-0000", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.contact_card.phone, on_contact_phone)
+    setup_well_end(k, s.contact_card.phone, mut v, move w_phone)
+    v.end(move r_phone)
+
+    let r_email = setup_row(k, "email", "Email", names, mut v)
+    let w_email = setup_well(k, "well", .Fill, mut v)
+    v.field_in("q", "name@example.com", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.contact_card.email, on_contact_email)
+    setup_well_end(k, s.contact_card.email, mut v, move w_email)
+    v.end(move r_email)
+
+    let r_org = setup_row(k, "org", "Company", names, mut v)
+    let w_org = setup_well(k, "well", .Fill, mut v)
+    v.field_in("q", "Optional", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.contact_card.org, on_contact_org)
+    setup_well_end(k, s.contact_card.org, mut v, move w_org)
+    v.end(move r_org)
+    v.end(move fields)
+
+    if std.os.macos() && (s.native.contacts_status == 3 || (s.native.contacts_status == 0 && s.native.info.bundled)) {
+        v.spacer("over_mac", .Fill, .Fixed(10.0))
+        let note = if s.native.contacts_status == 3 {
+            if s.contact_card.also_macos { "Also saves to Apple Contacts." } else { "Saved locally in Crypt only." }
+        } else {
+            "Off by default. Click to allow saving to Apple Contacts."
+        }
+        prf_switch(s, k, "also-macos", "Also add to Apple Contacts", note, 18.0,
+            s.contact_card.also_macos && s.native.contacts_status == 3,
+            Act.Contact { act: .ToggleMacos }, mut v)
+    }
+
+    if s.contact_card.fault.len() > 0 {
+        v.spacer("over_fault", .Fill, .Fixed(10.0))
+        setup_words(mut v, "fault", s.contact_card.fault, inner, k.warn)
+    }
+
+    v.spacer("over_keys", .Fill, .Fixed(18.0))
+    let y = ui.nonneg_f32((LNK_KEY_H - LH_CONTROL) / 2.0)
+    let keys = v.aligned("keys", .Fill, .Fixed(LNK_KEY_H), 6.0, .Center)
+    let label = if s.contact_card.busy { "Saving…" } else { "Save contact" }
+    let _ = setup_solid(mut v, "save", label, .Hug, LNK_KEY_H, s, k, Act.Contact { act: .Submit })
+    keycap(mut v, "return", "↩", k)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    let _ = key_button(mut v, "cancel", "Cancel", LNK_KEY_H, s, Act.Contact { act: .Close })
+    v.pad(insets(12.0, y, 12.0, y))
+    keycap(mut v, "esc_k", "Esc", k)
+    v.end(move keys)
+
+    v.end(move all)
+    v.end(move sheet)
+    v.end(move place)
+    v.end(move layer)
+}

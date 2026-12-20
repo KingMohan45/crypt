@@ -86,6 +86,21 @@ uint64_t blood_crypt_contacts_lookup(const uint8_t *email, uint64_t email_len,
     return 0;
 }
 
+uint64_t blood_crypt_contacts_dump(uint8_t *out, uint64_t cap) {
+    (void)out;
+    (void)cap;
+    return 0;
+}
+
+uint64_t blood_crypt_contacts_save(const uint8_t *name_p, uint64_t name_len,
+                                   const uint8_t *email_p, uint64_t email_len,
+                                   const uint8_t *phone_p, uint64_t phone_len,
+                                   const uint8_t *org_p, uint64_t org_len) {
+    (void)name_p; (void)name_len; (void)email_p; (void)email_len;
+    (void)phone_p; (void)phone_len; (void)org_p; (void)org_len;
+    return 0;
+}
+
 uint64_t blood_crypt_quicklook_show(const uint8_t *path, uint64_t path_len) {
     (void)path;
     (void)path_len;

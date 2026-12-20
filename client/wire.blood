@@ -218,6 +218,9 @@ pub fn wire_command(s: Shell, r: Req) -> str {
         .Photo { ask } => photo_command(ask)
         .ArchiveCodes { on } => if on { "{\"SetAutoArchiveSignin\":true}" } else { "{\"SetAutoArchiveSignin\":false}" }
         .RenameAccount { account, name } => "{\"RenameAccount\":{\"account\":${std.json.encode(account)},\"name\":${std.json.encode(name)}}}"
+        .SaveContact { name, email, phone, org } => "{\"SaveContact\":{\"name\":${std.json.encode(name)},\"email\":${std.json.encode(email)},\"phone\":${std.json.encode(phone)},\"org\":${std.json.encode(org)}}}"
+        .ImportVcard { vcard, source } => "{\"ImportVcard\":{\"vcard\":${std.json.encode(vcard)},\"source\":${std.json.encode(source)}}}"
+        .ExportVcard => "{\"ExportVcard\":{}}"
         .PlanApply { edit } => plan_request(edit)
         .Meet { ask } => meet_command(s, ask)
         .People { query, .. } => "{\"People\":{\"account\":${wire_optional(s.draft.account)},\"query\":${std.json.encode(query)},\"limit\":5}}"
@@ -1235,6 +1238,25 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
             request(mut s, .Directory)
             s.say("Account renamed", .Quiet, "", .Nothing, 2500)
         }
+        .SaveContact { .. } => {
+            if tag != "ContactSaved" { return false }
+            let upd = match field(data, "updated") { .Bool { value } => value, _ => false }
+            contact_close(mut s)
+            s.say(if upd { "Contact updated" } else { "Saved to contacts" }, .Quiet, "", .Nothing, 2500)
+        }
+        .ImportVcard { .. } => {
+            if tag != "ContactsImported" { return false }
+            let added = wire_num(data, "added")
+            let updated = wire_num(data, "updated")
+            s.say("Contacts imported (${added} added, ${updated} updated)", .Quiet, "", .Nothing, 3500)
+        }
+        .ExportVcard => {
+            if tag != "Vcard" { return false }
+            if data is .Str { value } {
+                s.contact_card.export_data = value.clone()
+                s.contact_card.export_ready = true
+            }
+        }
         .PlanApply { edit } => return plan_done(mut s, edit, tag, data)
         .Meet { ask } => return meet_answered(mut s, ask, tag, data)
         .People { .. } => {
@@ -1688,6 +1710,21 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
         .DismissRepair | .ArchiveCodes { .. } => { tell = true }
         .RenameAccount { .. } => {
             if name == "Invalid" { words = "That account name isn’t available." }
+            tell = true
+        }
+        .SaveContact { .. } => {
+            s.contact_card.busy = false
+            s.contact_card.pending_mac_save = false
+            s.contact_card.fault = if name == "Invalid" { "Check the email address or phone number." } else { "Couldn’t save contact." }
+            return
+        }
+        .ImportVcard { .. } => {
+            words = "Couldn’t import contacts."
+            tell = true
+        }
+        .ExportVcard => {
+            s.contact_card.export_path = ""
+            words = "Couldn’t export contacts."
             tell = true
         }
         .People { .. } => dismiss_people(mut s)

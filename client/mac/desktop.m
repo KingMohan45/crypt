@@ -371,8 +371,12 @@ uint64_t blood_crypt_panel(uint64_t kind, const uint8_t *name, uint64_t length,
             open.canChooseDirectories = NO;
             open.canChooseFiles = YES;
             open.allowsMultipleSelection = kind == 1;
-            open.prompt = kind == 0 ? @"Import" : @"Attach";
+            open.prompt = (kind == 0 || kind == 7) ? @"Import" : @"Attach";
             if (kind == 0) open.allowedContentTypes = @[[UTType typeWithFilenameExtension:@"eml"]];
+            else if (kind == 7) {
+                UTType *vcf = [UTType typeWithFilenameExtension:@"vcf"];
+                if (vcf) open.allowedContentTypes = @[vcf];
+            }
             panel = open;
         }
         if ([panel runModal] != NSModalResponseOK) return 0;

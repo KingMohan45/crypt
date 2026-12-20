@@ -86,7 +86,7 @@ static uint64_t chosen_paths(const WCHAR *file, uint8_t *bytes, uint64_t capacit
 uint64_t blood_crypt_panel(uint64_t kind, const uint8_t *name, uint64_t length,
                            uint8_t *bytes, uint64_t capacity) {
     if (kind == 5) return paste_paths(bytes, capacity);
-    if (kind > 2) return 0;
+    if (kind > 2 && kind != 7) return 0;
     WCHAR *file = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 32770 * sizeof(WCHAR));
     if (!file) return 0;
     if (kind == 2) {
@@ -101,8 +101,8 @@ uint64_t blood_crypt_panel(uint64_t kind, const uint8_t *name, uint64_t length,
     dialog.hwndOwner = GetActiveWindow();
     dialog.lpstrFile = file;
     dialog.nMaxFile = 32768;
-    dialog.lpstrFilter = kind == 0 ? L"Email messages\0*.eml\0" : L"All files\0*.*\0";
-    dialog.lpstrTitle = kind == 0 ? L"Import message" : kind == 1 ? L"Attach file" : L"Save attachment";
+    dialog.lpstrFilter = kind == 0 ? L"Email messages\0*.eml\0" : kind == 7 ? L"vCard files\0*.vcf\0All files\0*.*\0" : L"All files\0*.*\0";
+    dialog.lpstrTitle = kind == 0 ? L"Import message" : kind == 7 ? L"Import contacts" : kind == 1 ? L"Attach file" : L"Save file";
     dialog.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST |
                    (kind == 2 ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
     if (kind == 1) dialog.Flags |= OFN_ALLOWMULTISELECT | OFN_DONTADDTORECENT;

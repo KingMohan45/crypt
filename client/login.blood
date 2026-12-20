@@ -22,6 +22,7 @@ pub struct SignIn {
     smtp_host: str
     smtp_port: u16
     head_only: bool = false
+    skip_meta: bool = false
     retry: bool = false
     page_limit: u64 = 0
     send: bool

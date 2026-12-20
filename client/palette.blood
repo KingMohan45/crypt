@@ -263,6 +263,7 @@ fn pal_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec
     screening_commands(s, query, mut table, mut hits)
     suggest_commands(s, query, mut table, mut hits)
     rule_commands(s, query, mut table, mut hits)
+    contacts_commands(s, query, mut table, mut hits)
     later_commands(s, query, mut table, mut hits)
     follow_commands(s, query, mut table, mut hits)
     meet_commands(s, query, mut table, mut hits)

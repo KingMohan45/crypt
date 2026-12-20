@@ -15,6 +15,12 @@ struct ImapcPending {
     awaiting_initial: bool = false
     held: Vec<u8> = []
     challenges: u8 = 0
+    /// RFC 2177 IDLE: server sent `+ idling` continuation.
+    idle_entered: bool = false
+    /// RFC 2177 IDLE: untagged `DONE\r\n` has been queued.
+    idle_done_sent: bool = false
+    /// RFC 2177 IDLE: mailbox-changing untagged response observed while idling.
+    idle_dirty: bool = false
 }
 
 /// A transport-independent IMAP connection. The caller provides verified transport and drains
@@ -301,6 +307,56 @@ pub fn ImapSession.uid_expunge(mut s: ImapSession, epoch: ImapEpoch, uid: u32) f
     imapc_command(mut s, .Expunge, "UID EXPUNGE ${uid}")
 }
 
+/// Begin RFC 2177 IDLE on the currently selected/examined mailbox.
+pub fn ImapSession.start_idle(mut s: ImapSession) fails { ProviderError } {
+    imapc_idle(s)?
+    if s.stage != .Selected { fail .Protocol }
+    if !s.has_capability("IDLE") { fail .Unsupported }
+    imapc_command(mut s, .Idle, "IDLE")
+}
+
+/// Queue the untagged `DONE\r\n` termination line for an active IDLE command.
+pub fn ImapSession.end_idle(mut s: ImapSession) fails { ProviderError } {
+    let active: Option<ImapcPending> = std.mem.replace(mut s.pending, .None)
+    let .Some(cmd) = move active else { fail .Protocol }
+    if cmd.done.kind != .Idle {
+        s.pending = .Some(cmd)
+        fail .Protocol
+    }
+    if !cmd.idle_done_sent {
+        s.out.push_bytes(b"DONE\r\n")
+        s.taken = false
+        cmd.idle_done_sent = true
+    }
+    s.pending = .Some(cmd)
+}
+
+/// Whether an RFC 2177 IDLE command is currently in flight.
+pub fn ImapSession.in_idle(s: ImapSession) -> bool {
+    imapc_active(s, .Idle)
+}
+
+/// Whether the server has accepted IDLE (`+` continuation received).
+pub fn ImapSession.idle_ready(s: ImapSession) -> bool {
+    s.pending is .Some(cmd) && cmd.done.kind == .Idle && cmd.idle_entered
+}
+
+/// Whether untagged mailbox activity arrived during the active IDLE.
+pub fn ImapSession.idle_changed(s: ImapSession) -> bool {
+    s.pending is .Some(cmd) && cmd.done.kind == .Idle && cmd.idle_dirty
+}
+
+fn imapc_mark_idle_dirty(mut s: ImapSession) {
+    let active: Option<ImapcPending> = std.mem.replace(mut s.pending, .None)
+    let .Some(cmd) = move active else { return }
+    if cmd.done.kind == .Idle { cmd.idle_dirty = true }
+    s.pending = .Some(cmd)
+}
+
+fn imapc_idle_awaiting(s: ImapSession) -> bool {
+    s.pending is .Some(cmd) && cmd.done.kind == .Idle && !cmd.idle_entered
+}
+
 pub fn ImapSession.logout(mut s: ImapSession) fails { ProviderError } {
     imapc_idle(s)?
     imapc_command(mut s, .Logout, "LOGOUT")
@@ -457,7 +513,9 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
             if pending.tag != tag { fail .Protocol }
         },
         .Continue(_) => {
-            if !imapc_active(s, .Authenticate) && !imapc_literal_due(s) { fail .Protocol }
+            if !imapc_active(s, .Authenticate) && !imapc_literal_due(s) && !imapc_idle_awaiting(s) {
+                fail .Protocol
+            }
         },
         .Status { status, code, text } => {
             if status == .Bye {
@@ -483,11 +541,17 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
         .Exists(n) => {
             if !imapc_active(s, .Select) {
                 if s.stage == .Selected { s.selected.exists = n }
+                imapc_mark_idle_dirty(mut s)
                 return
             }
         },
+        .Recent(n) => {
+            if n > 0 { imapc_mark_idle_dirty(mut s) }
+            return
+        },
         .Expunge(_) => {
             if s.stage == .Selected && s.selected.exists > 0 { s.selected.exists -= 1 }
+            imapc_mark_idle_dirty(mut s)
             return
         },
         .Vanished { earlier, uids } => {
@@ -496,6 +560,14 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
                 let gone: u64 = imap_set_count(uids)
                 let had: u64 = s.selected.exists.to_u64()
                 s.selected.exists = if had > gone { (had - gone).to_u32() } else { 0 }
+                imapc_mark_idle_dirty(mut s)
+            }
+            if imapc_active(s, .Idle) { return }
+        },
+        .Fetch(_) => {
+            if imapc_active(s, .Idle) {
+                imapc_mark_idle_dirty(mut s)
+                return
             }
         },
         _ => (),
@@ -515,9 +587,13 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
             return
         },
         .Continue(_) => {
-            imapc_continue(mut cmd, mut s.out)
-            // An APPEND's literal is queued now and has not left yet.
-            if cmd.done.kind == .Append { s.taken = false }
+            if cmd.done.kind == .Idle {
+                cmd.idle_entered = true
+            } else {
+                imapc_continue(mut cmd, mut s.out)
+                // An APPEND's literal is queued now and has not left yet.
+                if cmd.done.kind == .Append { s.taken = false }
+            }
         },
         .Status { status, code, text } => {
             if cmd.done.kind == .Select { imapc_select_code(mut cmd.proposed, code) }

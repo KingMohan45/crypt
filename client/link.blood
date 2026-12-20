@@ -101,6 +101,7 @@ pub fn draw_link(s: Shell, mut v: ui.slab.View<Act>) {
 /// The identities of the card's keys other than its solid one (the layer, then the keys down
 /// to each), so the key bindings can tell when Tab has put the keys on one of them.
 pub fn fid_link_copy() -> ui.Id { root_id().child("link").child("pos").child("sheet").child("keys").child("copy") }
+pub fn fid_link_save() -> ui.Id { root_id().child("link").child("pos").child("sheet").child("keys").child("save") }
 pub fn fid_link_cancel() -> ui.Id { root_id().child("link").child("pos").child("sheet").child("keys").child("cancel") }
 
 /// What the card asks, by what the link is.
@@ -164,15 +165,19 @@ fn lnk_about(s: Shell, k: Look, plan: LnkPlan, inner: f32, mut v: ui.slab.View<A
 /// (the chord's, then the rest), then some of the keys' own air: their words are never cut.
 fn lnk_keys(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
     let action = if s.link.leave is .Some(_) { "Unsubscribe" } else { lnk_action(s.link.kind) }
-    let copies = !(s.link.kind is .Tel)
+    let is_tel = s.link.kind is .Tel
+    let copies = !is_tel
+    let saves = is_tel
     // What the row takes: the keys with their own air, six points between neighbours, a
     // little more after the solid key's group.
-    let keys: f32 = if copies { 3.0 } else { 2.0 }
+    let has_mid = copies || saves
+    let mid_label = if copies { "Copy address" } else { "Save contact" }
+    let keys: f32 = if has_mid { 3.0 } else { 2.0 }
     let words = lnk_wide(action, PT_CONTROL, true) + lnk_wide("Cancel", PT_CONTROL, true)
-        + if copies { lnk_wide("Copy address", PT_CONTROL, true) } else { 0.0 }
+        + if has_mid { lnk_wide(mid_label, PT_CONTROL, true) } else { 0.0 }
     let roomy = words + 36.0 + (keys - 1.0) * 24.0
     let ends = lnk_cap("↩") + lnk_cap("Esc")
-    let caps = roomy + ends + (if copies { 46.0 } else { 24.0 }) <= inner
+    let caps = roomy + ends + (if has_mid { 46.0 } else { 24.0 }) <= inner
     let chord = caps && copies && roomy + ends + lnk_cap("⌘") + lnk_cap("C") + 56.0 <= inner
     let tight = !caps && roomy + (keys + 1.0) * 6.0 + 2.0 > inner
     let solid_x: f32 = if tight { 14.0 } else { 18.0 }
@@ -199,6 +204,14 @@ fn lnk_keys(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
             keycap(mut v, "c", "C", k)
             v.end(move pair)
         }
+    } else if saves {
+        if caps {
+            v.spacer("then", .Fixed(10.0), .Fixed(1.0))
+        } else if !tight {
+            v.spacer("then", .Fixed(2.0), .Fixed(1.0))
+        }
+        let _ = key_button(mut v, "save", "Save contact", LNK_KEY_H, s, Act.LinkSaveContact)
+        v.pad(insets(key_x, y, key_x, y))
     }
     v.spacer("gap", .Fill, .Fixed(1.0))
     let _ = key_button(mut v, "cancel", "Cancel", LNK_KEY_H, s, Act.LinkClose)

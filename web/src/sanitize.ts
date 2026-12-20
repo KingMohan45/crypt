@@ -36,7 +36,7 @@ function safeHref(raw: string | null): string | null {
   if (trimmed.startsWith("#")) return null
   try {
     const u = new URL(trimmed, "https://invalid.local")
-    if (trimmed.startsWith("mailto:")) return trimmed
+    if (trimmed.startsWith("mailto:") || /^tel:[+\d().\-\s;,#*]{3,64}$/i.test(trimmed)) return trimmed
     if (u.protocol === "http:" || u.protocol === "https:") {
       // Reject relative URLs that got resolved against invalid.local
       if (!/^https?:\/\//i.test(trimmed) && !trimmed.startsWith("//")) return null
@@ -146,7 +146,7 @@ export function sanitizeHtml(html: string): SanitizeResult {
       const href = safeHref(el.getAttribute("href"))
       if (href) {
         dst.setAttribute("href", href)
-        if (!href.startsWith("mailto:")) {
+        if (!href.startsWith("mailto:") && !href.startsWith("tel:")) {
           dst.setAttribute("target", "_blank")
           dst.setAttribute("rel", "noopener noreferrer nofollow")
         }

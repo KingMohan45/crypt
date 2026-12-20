@@ -125,3 +125,172 @@ uint64_t blood_crypt_contacts_lookup(const uint8_t *email, uint64_t email_len,
         return (nlen << 32) | ilen;
     }
 }
+
+static NSString *vcardEscape(NSString *s) {
+    if (!s || s.length == 0) return @"";
+    NSMutableString *m = [s mutableCopy];
+    [m replaceOccurrencesOfString:@"\\" withString:@"\\\\" options:0 range:NSMakeRange(0, m.length)];
+    [m replaceOccurrencesOfString:@"," withString:@"\\," options:0 range:NSMakeRange(0, m.length)];
+    [m replaceOccurrencesOfString:@";" withString:@"\\;" options:0 range:NSMakeRange(0, m.length)];
+    [m replaceOccurrencesOfString:@"\r" withString:@"" options:0 range:NSMakeRange(0, m.length)];
+    [m replaceOccurrencesOfString:@"\n" withString:@"\\n" options:0 range:NSMakeRange(0, m.length)];
+    return m;
+}
+
+static NSString *normPhoneDigits(NSString *s) {
+    if (!s) return @"";
+    NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
+    BOOL sawDigit = NO;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c == '+' && !sawDigit && out.length == 0) {
+            [out appendString:@"+"];
+        } else if (c >= '0' && c <= '9') {
+            sawDigit = YES;
+            [out appendFormat:@"%C", c];
+        }
+    }
+    return sawDigit ? out : @"";
+}
+
+// Dumps authorized Apple Contacts as vCard 4.0 UTF-8 bytes into `out`. Never prompts.
+// Deliberately omits CNContactNoteKey (which requires a restricted macOS entitlement).
+uint64_t blood_crypt_contacts_dump(uint8_t *out, uint64_t cap) {
+    if (!out || cap == 0) return 0;
+    @autoreleasepool {
+        uint64_t status = blood_crypt_contacts_status();
+        if (status != 3 && status != 4) return 0;
+        @try {
+            CNContactStore *store = [[CNContactStore alloc] init];
+            if (!store) return 0;
+            NSArray<id<CNKeyDescriptor>> *keys = @[
+                CNContactIdentifierKey,
+                CNContactGivenNameKey,
+                CNContactFamilyNameKey,
+                CNContactOrganizationNameKey,
+                CNContactNicknameKey,
+                CNContactEmailAddressesKey,
+                CNContactPhoneNumbersKey,
+            ];
+            CNContactFetchRequest *req = [[CNContactFetchRequest alloc] initWithKeysToFetch:keys];
+            NSMutableData *buf = [NSMutableData data];
+            NSError *error = nil;
+            [store enumerateContactsWithFetchRequest:req error:&error usingBlock:^(CNContact *c, BOOL *stop) {
+                NSString *name = formatContactName(c);
+                NSString *email = c.emailAddresses.count > 0 ? (c.emailAddresses.firstObject.value ?: @"") : @"";
+                NSString *phone = c.phoneNumbers.count > 0 ? (c.phoneNumbers.firstObject.value.stringValue ?: @"") : @"";
+                NSString *org = c.organizationName ?: @"";
+                if (name.length == 0 && email.length == 0 && phone.length == 0) return;
+                NSString *fn = name.length ? name : (email.length ? email : phone);
+                NSMutableString *card = [NSMutableString string];
+                [card appendString:@"BEGIN:VCARD\r\nVERSION:4.0\r\n"];
+                if (c.identifier.length) [card appendFormat:@"UID:macos:%@\r\n", vcardEscape(c.identifier)];
+                [card appendFormat:@"FN:%@\r\n", vcardEscape(fn)];
+                [card appendFormat:@"N:%@;%@;;;\r\n", vcardEscape(c.familyName ?: @""), vcardEscape(c.givenName ?: @"")];
+                if (email.length) [card appendFormat:@"EMAIL:%@\r\n", vcardEscape(email)];
+                if (phone.length) [card appendFormat:@"TEL:%@\r\n", vcardEscape(phone)];
+                if (org.length) [card appendFormat:@"ORG:%@\r\n", vcardEscape(org)];
+                [card appendString:@"END:VCARD\r\n"];
+                NSData *d = [card dataUsingEncoding:NSUTF8StringEncoding];
+                if (!d) return;
+                if (buf.length + d.length > cap) {
+                    *stop = YES;
+                    return;
+                }
+                [buf appendData:d];
+            }];
+            if (buf.length == 0 || buf.length > cap) return 0;
+            memcpy(out, buf.bytes, buf.length);
+            return (uint64_t)buf.length;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0;
+        }
+    }
+}
+
+// Adds or updates a contact in Apple Contacts when fully authorized (status == 3). Never prompts.
+// Returns 1 if added, 2 if updated, 0 if unauthorized or failed.
+uint64_t blood_crypt_contacts_save(const uint8_t *name_p, uint64_t name_len,
+                                   const uint8_t *email_p, uint64_t email_len,
+                                   const uint8_t *phone_p, uint64_t phone_len,
+                                   const uint8_t *org_p, uint64_t org_len) {
+    @autoreleasepool {
+        if (blood_crypt_contacts_status() != 3) return 0;
+        @try {
+            NSString *name = (name_p && name_len) ? [[NSString alloc] initWithBytes:name_p length:(NSUInteger)name_len encoding:NSUTF8StringEncoding] : @"";
+            NSString *email = (email_p && email_len) ? [[NSString alloc] initWithBytes:email_p length:(NSUInteger)email_len encoding:NSUTF8StringEncoding] : @"";
+            NSString *phone = (phone_p && phone_len) ? [[NSString alloc] initWithBytes:phone_p length:(NSUInteger)phone_len encoding:NSUTF8StringEncoding] : @"";
+            NSString *org = (org_p && org_len) ? [[NSString alloc] initWithBytes:org_p length:(NSUInteger)org_len encoding:NSUTF8StringEncoding] : @"";
+            name = [name ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            email = [email ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+            phone = [phone ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            org = [org ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (name.length == 0 && email.length == 0 && phone.length == 0) return 0;
+
+            CNContactStore *store = [[CNContactStore alloc] init];
+            if (!store) return 0;
+            NSArray<id<CNKeyDescriptor>> *keys = @[
+                CNContactGivenNameKey, CNContactFamilyNameKey, CNContactOrganizationNameKey,
+                CNContactEmailAddressesKey, CNContactPhoneNumbersKey,
+            ];
+            CNContact *existing = nil;
+            NSError *error = nil;
+            if (email.length && [email containsString:@"@"]) {
+                NSPredicate *pred = [CNContact predicateForContactsMatchingEmailAddress:email];
+                NSArray<CNContact *> *found = pred ? [store unifiedContactsMatchingPredicate:pred keysToFetch:keys error:&error] : nil;
+                if (found.count > 0) existing = found.firstObject;
+            }
+            if (!existing && phone.length) {
+                CNPhoneNumber *pn = [CNPhoneNumber phoneNumberWithStringValue:phone];
+                NSPredicate *pred = pn ? [CNContact predicateForContactsMatchingPhoneNumber:pn] : nil;
+                NSArray<CNContact *> *found = pred ? [store unifiedContactsMatchingPredicate:pred keysToFetch:keys error:&error] : nil;
+                if (found.count > 0) existing = found.firstObject;
+            }
+
+            CNMutableContact *mc = existing ? [existing mutableCopy] : [[CNMutableContact alloc] init];
+            if (name.length && (mc.givenName.length == 0 && mc.familyName.length == 0)) {
+                NSRange sp = [name rangeOfString:@" " options:NSBackwardsSearch];
+                if (sp.location != NSNotFound && sp.location > 0 && sp.location + 1 < name.length) {
+                    mc.givenName = [name substringToIndex:sp.location];
+                    mc.familyName = [name substringFromIndex:sp.location + 1];
+                } else {
+                    mc.givenName = name;
+                }
+            }
+            if (org.length && mc.organizationName.length == 0) mc.organizationName = org;
+            if (email.length) {
+                BOOL has = NO;
+                for (CNLabeledValue<NSString *> *ev in mc.emailAddresses) {
+                    if ([ev.value.lowercaseString isEqualToString:email]) { has = YES; break; }
+                }
+                if (!has) {
+                    NSMutableArray *arr = [mc.emailAddresses mutableCopy];
+                    [arr addObject:[CNLabeledValue labeledValueWithLabel:CNLabelOther value:email]];
+                    mc.emailAddresses = arr;
+                }
+            }
+            if (phone.length) {
+                NSString *want = normPhoneDigits(phone);
+                BOOL has = NO;
+                for (CNLabeledValue<CNPhoneNumber *> *pv in mc.phoneNumbers) {
+                    if (want.length && [normPhoneDigits(pv.value.stringValue) isEqualToString:want]) { has = YES; break; }
+                }
+                if (!has) {
+                    NSMutableArray *arr = [mc.phoneNumbers mutableCopy];
+                    [arr addObject:[CNLabeledValue labeledValueWithLabel:CNLabelOther value:[CNPhoneNumber phoneNumberWithStringValue:phone]]];
+                    mc.phoneNumbers = arr;
+                }
+            }
+            CNSaveRequest *save = [[CNSaveRequest alloc] init];
+            if (existing) [save updateContact:mc];
+            else [save addContact:mc toContainerWithIdentifier:nil];
+            error = nil;
+            if (![store executeSaveRequest:save error:&error]) return 0;
+            return existing ? 2 : 1;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 0;
+        }
+    }
+}

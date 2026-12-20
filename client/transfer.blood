@@ -160,8 +160,8 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
         let profile = link.profile(login.secret)?
         if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
         if pull { prepare_pull(mut db, login)? }
-        if login.send { google_senders(mut db, mut link, login)? }
-        if pull { pull_google(mut db, mut link, login, mut result)? }
+        if login.send && !login.skip_meta { google_senders(mut db, mut link, login)? }
+        if pull { pull_google(mut db, mut link, login, profile.history_id, mut result)? }
         else {
             if login.write { apply_google(mut db, mut link, login, mut result)? }
             if login.send { deliver_google(mut db, mut link, login, mut result)? }

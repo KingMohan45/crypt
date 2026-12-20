@@ -5,8 +5,14 @@ namespace crypt
 priv const CTL_USAGE: str = "usage: inboxctl [--profile PATH] COMMAND
   mcp [--client ID] [--read-only] [--demo]       Run MCP server over stdio
   tool NAME [JSON|-] [--client ID] [--read-only] Invoke one MCP tool and print JSON
-  serve [--demo]                                 Serve profile over Crypt protocol 1
+  serve [--demo] [--port N] [--web-dir DIR] [--no-web] [--allow-host H]
+        [--hooks] [--hooks-port N] [--tunnel] [--tunnel-profile NAME]
+                                                 Serve profile, web UI, and optional webhook ingress
   service status | stop                          Inspect or stop the profile's service
+  hooks list | add | set-secret | remove | worker | tunnel
+                                                 Manage Resend, Cloudflare Email, and Nightmail webhooks
+  contacts list | add | remove | import | export | carddav | sync-macos
+                                                 Manage local contacts, .vcf files, CardDAV, and Apple Contacts
   directory                                      Print profile directory (JSON)
   stats [--expect accounts=N,conversations=N]    Print account and conversation counts
   view [--scope BOX] [--preset P] [--limit N]    Read a mailbox view (JSON)
@@ -345,7 +351,10 @@ priv fn ctl_service(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.
             return 0
         }
         if svc_info(reg.clone()) is .Some(info) {
-            ctl_println("running pid=${reg.pid} url=${reg.url} version=${std.json.encode(info.version)} protocol=${info.protocol}")
+            let extra = ""
+            if reg.hooks_url.len() > 0 { extra.push(" hooks=${reg.hooks_url}") }
+            if reg.tunnel_url.len() > 0 { extra.push(" tunnel=${reg.tunnel_url}") }
+            ctl_println("running pid=${reg.pid} url=${reg.url}${extra} version=${std.json.encode(info.version)} protocol=${info.protocol}")
         } else {
             ctl_println("not answering pid=${reg.pid}")
         }
@@ -379,6 +388,557 @@ priv fn ctl_confirm_agent(client: str, action: str, confirmed_flag: bool) -> boo
     if confirmed_flag { return true }
     std.sys.Stdio.eprintln("inboxctl: allowing an agent is yours to do: run this in Terminal to confirm, pass --confirm, or use Crypt > Settings > Agents. Nothing was changed.")
     false
+}
+
+priv const CTL_HOOKS_USAGE: str = "usage: inboxctl [--profile PATH] hooks COMMAND
+  list
+  add <resend|cloudflare|nightmail> [--id ID] [--name NAME] [--account ID] [--address EMAIL] [--api-host HOST] [--secret VAL|-] [--api-key VAL|-]
+  set-secret ID [--secret VAL|-] [--api-key VAL|-]
+  remove ID --confirm
+  worker ID
+  tunnel status | remove [--profile-name NAME]"
+
+priv fn ctl_read_secret_arg(val: str) -> Option<str> needs { std.sys.Stdio } {
+    if val != "-" { return .Some(val.trim().clone()) }
+    let line = ctl_read_line_stdin()
+    if line.len() == 0 { .None } else { .Some(line) }
+}
+
+priv fn ctl_hooks_base_url(profile: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if svc_read_live(profile) is .Some(reg) {
+        if reg.tunnel_url.len() > 0 { return reg.tunnel_url.clone() }
+        if reg.hooks_url.len() > 0 { return reg.hooks_url.clone() }
+        return reg.url.clone()
+    }
+    ""
+}
+
+priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
+    needs { NativeKeychain, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Time, std.sys.Process, std.sys.Stdio } {
+    if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
+        ctl_println(CTL_HOOKS_USAGE)
+        return 0
+    }
+    let sub = args[0]
+    let rest = ctl_slice(args, 1)
+    let as_json = ctl_has_flag(rest, "--json")
+    let base_url = ctl_hooks_base_url(profile)
+
+    if sub == "list" {
+        let cfg = hooks_load(profile)
+        if as_json {
+            let out = post.Out.new()
+            out.obj()
+            if cfg.tunnel_route != "" { out.field_text("tunnel_route", cfg.tunnel_route) }
+            if base_url != "" { out.field_text("base_url", base_url) }
+            out.key("hooks")
+            out.list()
+            for h in cfg.hooks {
+                out.obj()
+                out.field_text("id", h.id)
+                out.field_text("provider", h.provider)
+                out.field_text("account", h.account)
+                out.field_text("name", h.name)
+                out.field_text("address", h.address)
+                out.field_text("api_host", h.api_host)
+                out.field_bool("enabled", h.enabled)
+                out.field_bool("has_secret", h.has_secret)
+                out.field_bool("has_api_key", h.has_api_key)
+                out.field_text("url", hooks_url_for(base_url, h))
+                out.end_obj()
+            }
+            out.end_list()
+            out.end_obj()
+            ctl_println(out.finish())
+            return 0
+        }
+        if cfg.hooks.len() == 0 {
+            ctl_println("no hooks configured")
+            return 0
+        }
+        for h in cfg.hooks {
+            let sec_state = if h.has_secret { "ready" } else { "no-secret" }
+            let key_state = if h.has_api_key { " api-key" } else { "" }
+            ctl_println("${h.id}  ${h.provider}  account=${h.account}  [${sec_state}${key_state}]  ${hooks_url_for(base_url, h)}")
+        }
+        return 0
+    }
+
+    if sub == "add" {
+        if rest.len() == 0 || !hooks_valid_provider(rest[0]) {
+            return ctl_err("usage: inboxctl hooks add <resend|cloudflare|nightmail> [options]")
+        }
+        let provider = rest[0].clone()
+        let id = ""
+        let name = ""
+        let account = ""
+        let address = ""
+        let api_host = ""
+        let secret_arg = ""
+        let api_key_arg = ""
+        let i: u64 = 1
+        while i < rest.len() {
+            let flag = rest[i]
+            if flag == "--json" { i += 1; continue }
+            if i + 1 >= rest.len() { return ctl_err("missing value for ${flag}") }
+            let val = rest[i + 1].clone()
+            i += 2
+            match flag {
+                "--id" => id = val
+                "--name" => name = val
+                "--account" => account = val
+                "--address" => address = val
+                "--api-host" => api_host = val
+                "--secret" => secret_arg = val
+                "--api-key" => api_key_arg = val
+                _ => return ctl_err("unknown hooks add option \"${flag}\"")
+            }
+        }
+        if id == "" {
+            let .Some(gen) = hooks_random_label(16) else { return ctl_err("could not generate hook id") }
+            id = gen
+        }
+        if !hooks_valid_id(id) { return ctl_err("invalid hook id (use 1..64 ASCII letters, digits, '-' or '_')") }
+        if account == "" { account = provider.clone() }
+        if name == "" { name = hooks_default_name(provider) }
+        if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
+        let cfg = hooks_load(profile)
+        for existing in cfg.hooks {
+            if existing.id == id { return ctl_err("hook \"${id}\" already exists") }
+        }
+        if secret_arg == "-" && api_key_arg == "-" {
+            return ctl_err("cannot read both --secret and --api-key from stdin in one command; run `hooks set-secret` for the second")
+        }
+        let secret = ""
+        let generated_token = ""
+        if secret_arg != "" {
+            let .Some(s) = ctl_read_secret_arg(secret_arg) else { return ctl_err("empty --secret") }
+            secret = s
+        } else if provider == "cloudflare" {
+            let .Some(tok) = svc_new_secret() else { return ctl_err("could not generate bearer token") }
+            secret = tok.clone()
+            generated_token = tok
+        }
+        let api_key = ""
+        if api_key_arg != "" {
+            let .Some(k) = ctl_read_secret_arg(api_key_arg) else { return ctl_err("empty --api-key") }
+            api_key = k
+        }
+        if secret.len() > 0 || api_key.len() > 0 {
+            if !hooks_secret_save(profile, id, secret, api_key) {
+                return ctl_err("could not save hook secret in keychain")
+            }
+        }
+        let entry = HookConfig {
+            id: id.clone(),
+            provider: provider.clone(),
+            account: account.clone(),
+            name: name.clone(),
+            address,
+            api_host,
+            enabled: true,
+            has_secret: secret.len() > 0,
+            has_api_key: api_key.len() > 0,
+            created_ms: wall_ms(),
+        }
+        cfg.hooks.push(entry.clone())
+        if !hooks_save(profile, cfg) { return ctl_err("could not write ${profile}/${HOOKS_FILE}") }
+        let url = hooks_url_for(base_url, entry)
+        if as_json {
+            let out = post.Out.new()
+            out.obj()
+            out.field_text("id", id)
+            out.field_text("provider", provider)
+            out.field_text("account", account)
+            out.field_text("url", url)
+            out.field_bool("has_secret", entry.has_secret)
+            out.field_bool("has_api_key", entry.has_api_key)
+            if generated_token.len() > 0 { out.field_text("secret", generated_token) }
+            out.end_obj()
+            ctl_println(out.finish())
+            return 0
+        }
+        ctl_println("added ${provider} hook ${id} -> ${url}")
+        if generated_token.len() > 0 {
+            ctl_println("bearer secret (shown once): ${generated_token}")
+            ctl_println("run `inboxctl hooks worker ${id}` for a ready-to-paste Cloudflare Email Worker.")
+        } else if !entry.has_secret {
+            ctl_println("paste the URL above into ${name}, then save its whsec_ signing secret:")
+            ctl_println("  printf '%s\\n' 'whsec_...' | inboxctl hooks set-secret ${id} --secret -")
+        }
+        if provider == "resend" && !entry.has_api_key {
+            ctl_println("optional: add a Resend API key so Crypt fetches full bodies/attachments:")
+            ctl_println("  printf '%s\\n' 're_...' | inboxctl hooks set-secret ${id} --api-key -")
+        }
+        return 0
+    }
+
+    if sub == "set-secret" {
+        if rest.len() < 2 { return ctl_err("usage: inboxctl hooks set-secret ID [--secret VAL|-] [--api-key VAL|-]") }
+        let id = rest[0].clone()
+        let new_sec = ""
+        let set_sec = false
+        let new_key = ""
+        let set_key = false
+        let sec_raw = ""
+        let key_raw = ""
+        let i: u64 = 1
+        while i < rest.len() {
+            let flag = rest[i]
+            if i + 1 >= rest.len() { return ctl_err("missing value for ${flag}") }
+            let val = rest[i + 1].clone()
+            i += 2
+            if flag == "--secret" { sec_raw = val; set_sec = true }
+            else if flag == "--api-key" { key_raw = val; set_key = true }
+            else { return ctl_err("unknown option \"${flag}\"") }
+        }
+        if !set_sec && !set_key { return ctl_err("pass --secret and/or --api-key") }
+        if set_sec && set_key && sec_raw == "-" && key_raw == "-" {
+            return ctl_err("cannot read both --secret and --api-key from stdin in one command; run twice")
+        }
+        if set_sec {
+            let .Some(s) = ctl_read_secret_arg(sec_raw) else { return ctl_err("empty --secret") }
+            new_sec = s
+        }
+        if set_key {
+            let .Some(k) = ctl_read_secret_arg(key_raw) else { return ctl_err("empty --api-key") }
+            new_key = k
+        }
+        let cfg = hooks_load(profile)
+        let idx: u64 = cfg.hooks.len()
+        for k in 0..cfg.hooks.len() {
+            if cfg.hooks[k].id == id { idx = k; break }
+        }
+        if idx == cfg.hooks.len() { return ctl_err("unknown hook \"${id}\"") }
+        let (cur_sec, cur_key) = hooks_secret_load(profile, id) ?? ("", "")
+        let final_sec = if set_sec { new_sec } else { cur_sec }
+        let final_key = if set_key { new_key } else { cur_key }
+        if !hooks_secret_save(profile, id, final_sec, final_key) {
+            return ctl_err("could not save hook secret in keychain")
+        }
+        cfg.hooks[idx].has_secret = final_sec.len() > 0
+        cfg.hooks[idx].has_api_key = final_key.len() > 0
+        if !hooks_save(profile, cfg) { return ctl_err("could not write ${profile}/${HOOKS_FILE}") }
+        ctl_println("updated credentials for hook ${id}")
+        return 0
+    }
+
+    if sub == "remove" {
+        if rest.len() == 0 { return ctl_err("usage: inboxctl hooks remove ID --confirm") }
+        let id = rest[0].clone()
+        if !ctl_has_flag(rest, "--confirm") {
+            return ctl_err("add --confirm to remove hook \"${id}\". Existing mail is kept.")
+        }
+        let cfg = hooks_load(profile)
+        let kept: Vec<HookConfig> = []
+        let removed = false
+        for h in cfg.hooks {
+            if h.id == id { removed = true } else { kept.push(h.clone()) }
+        }
+        if !removed { return ctl_err("unknown hook \"${id}\"") }
+        cfg.hooks = kept
+        let _ = hooks_secret_delete(profile, id)
+        if !hooks_save(profile, cfg) { return ctl_err("could not write ${profile}/${HOOKS_FILE}") }
+        ctl_println("removed hook ${id}")
+        return 0
+    }
+
+    if sub == "worker" {
+        if rest.len() == 0 { return ctl_err("usage: inboxctl hooks worker ID") }
+        let id = rest[0]
+        let cfg = hooks_load(profile)
+        for h in cfg.hooks {
+            if h.id == id {
+                ctl_println(hooks_worker_snippet(hooks_url_for(base_url, h)))
+                return 0
+            }
+        }
+        return ctl_err("unknown hook \"${id}\"")
+    }
+
+    if sub == "tunnel" {
+        let tsub = if rest.len() > 0 { rest[0] } else { "status" }
+        let tprof = ""
+        for i in 1..rest.len() {
+            if rest[i] == "--profile-name" && i + 1 < rest.len() { tprof = rest[i + 1].clone() }
+        }
+        let cfg = hooks_load(profile)
+        if tprof == "" { tprof = cfg.tunnel_profile.clone() }
+        if tsub == "status" {
+            if cfg.tunnel_route != "" { ctl_println("saved route: ${cfg.tunnel_route}") }
+            else { ctl_println("saved route: (none; generated on first `serve --tunnel`)") }
+            match opentunnel_find() {
+                .Some(bin) => match opentunnel_status(bin, tprof) {
+                    .Ok(text) => { ctl_println(text); return 0 }
+                    .Err(reason) => return ctl_err(reason)
+                }
+                .None => {
+                    ctl_println("opentunnel: not installed")
+                    ctl_println(OT_INSTALL_HINT)
+                    return 0
+                }
+            }
+        }
+        if tsub == "remove" {
+            if cfg.tunnel_route == "" { ctl_println("no saved tunnel route"); return 0 }
+            if opentunnel_find() is .Some(bin) {
+                opentunnel_route_remove(bin, tprof, cfg.tunnel_route)
+            }
+            cfg.tunnel_route = ""
+            if !hooks_save(profile, cfg) { return ctl_err("could not write ${profile}/${HOOKS_FILE}") }
+            ctl_println("removed saved tunnel route")
+            return 0
+        }
+        return ctl_err("usage: inboxctl hooks tunnel status | remove [--profile-name NAME]")
+    }
+
+    ctl_err("unknown hooks command \"${sub}\"")
+}
+
+priv const CTL_CONTACTS_USAGE: str = "usage: inboxctl [--profile PATH] contacts COMMAND
+  list [QUERY] [--json]
+  add [--name N] [--email E] [--phone P] [--org O] [--note T]
+  remove ID --confirm
+  import FILE.vcf [--source S]
+  export FILE.vcf [--source S]
+  carddav list | add --url URL --user USER [--password PW|-] [--name N] [--id ID] | remove ID --confirm | sync [ID]
+  sync-macos"
+
+priv fn ctl_contacts_cmd(profile: str, json: str, must_exist: bool) -> u8
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    ctl_exec(profile, false, false, must_exist, .Cmd { json: json.clone(), mode: .Json })
+}
+
+priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
+    needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
+        ctl_println(CTL_CONTACTS_USAGE)
+        return 0
+    }
+    let sub = args[0]
+    let rest = ctl_slice(args, 1)
+    let as_json = ctl_has_flag(rest, "--json")
+
+    if sub == "list" {
+        let q = ""
+        for a in rest { if !a.starts_with("--") && q.len() == 0 { q = a.clone() } }
+        let cmd = "{\"ContactsList\":{\"query\":${std.json.encode(q)}}}"
+        if as_json { return ctl_contacts_cmd(profile, cmd, false) }
+        if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
+        let db_path = "${profile}/mail.sqlite3"
+        if !(try { std.sys.Fs.exists(db_path)? } catch { _ => false }) {
+            ctl_println("no contacts")
+            return 0
+        }
+        let raw = try {
+            let db = sqlite.Db.open_readonly(db_path)?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init_path(mut db)?
+            post.run(mut db, cmd, wall_ms())?
+        } catch { _ => return ctl_contacts_cmd(profile, cmd, false) }
+        let rows = field(field(json_value(raw), "ok"), "Contacts")
+        let n = length(rows)
+        if n == 0 { ctl_println("no contacts"); return 0 }
+        for i in 0..n {
+            let r = wire_at(rows, i)
+            let id = word(r, "id")
+            let name = word(r, "name")
+            let email = word(r, "email")
+            let phone = word(r, "phone")
+            let org = word(r, "org")
+            let src = word(r, "source")
+            let line = "${id}  ${if name.len() > 0 { name } else { "(no name)" }}"
+            if email.len() > 0 { line.push("  <${email}>") }
+            if phone.len() > 0 { line.push("  ${phone}") }
+            if org.len() > 0 { line.push("  (${org})") }
+            if src != "local" && src.len() > 0 { line.push("  [${src}]") }
+            ctl_println(line)
+        }
+        return 0
+    }
+
+    if sub == "add" {
+        let name = ""; let email = ""; let phone = ""; let org = ""; let note = ""
+        let i: u64 = 0
+        while i < rest.len() {
+            let f = rest[i]
+            if f == "--json" { i += 1; continue }
+            if i + 1 >= rest.len() { return ctl_err("missing value for ${f}") }
+            let v = rest[i + 1].clone()
+            i += 2
+            match f {
+                "--name" => name = v
+                "--email" => email = v
+                "--phone" => phone = v
+                "--org" => org = v
+                "--note" => note = v
+                _ => return ctl_err("unknown option \"${f}\"")
+            }
+        }
+        if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
+        let cmd = "{\"SaveContact\":{\"name\":${std.json.encode(name)},\"email\":${std.json.encode(email)},\"phone\":${std.json.encode(phone)},\"org\":${std.json.encode(org)},\"note\":${std.json.encode(note)}}}"
+        return ctl_contacts_cmd(profile, cmd, false)
+    }
+
+    if sub == "remove" {
+        if rest.len() == 0 { return ctl_err("usage: inboxctl contacts remove ID --confirm") }
+        if !ctl_has_flag(rest, "--confirm") { return ctl_err("add --confirm to remove contact \"${rest[0]}\".") }
+        return ctl_contacts_cmd(profile, "{\"DeleteContact\":${std.json.encode(rest[0])}}", true)
+    }
+
+    if sub == "import" {
+        if rest.len() == 0 { return ctl_err("usage: inboxctl contacts import FILE.vcf [--source S]") }
+        let file = rest[0]
+        let source = "vcf"
+        for i in 1..rest.len() {
+            if rest[i] == "--source" && i + 1 < rest.len() { source = rest[i + 1].clone() }
+        }
+        let .Some(bytes) = read_bounded(file, 16_777_216) else { return ctl_err("could not read ${file}") }
+        let bv: [u8] = bytes.view_of()
+        let vcard = try { std.text.from_utf8_slice(bv)? } catch { std.Malformed { .. } => return ctl_err("${file} is not valid UTF-8") }
+        if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
+        let cmd = "{\"ImportVcard\":{\"vcard\":${std.json.encode(vcard)},\"source\":${std.json.encode(source)}}}"
+        return ctl_contacts_cmd(profile, cmd, false)
+    }
+
+    if sub == "export" {
+        if rest.len() == 0 { return ctl_err("usage: inboxctl contacts export FILE.vcf [--source S]") }
+        let file = rest[0]
+        let source = ""
+        for i in 1..rest.len() {
+            if rest[i] == "--source" && i + 1 < rest.len() { source = rest[i + 1].clone() }
+        }
+        if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
+        let db_path = "${profile}/mail.sqlite3"
+        let cmd = if source.len() > 0 { "{\"ExportVcard\":{\"source\":${std.json.encode(source)}}}" } else { "{\"ExportVcard\":{}}" }
+        let vcard = if (try { std.sys.Fs.exists(db_path)? } catch { _ => false }) {
+            let raw = try {
+                let db = sqlite.Db.open_readonly(db_path)?
+                defer { sqlite.Db.close(move db) ?? () }
+                post.init_path(mut db)?
+                post.run(mut db, cmd, wall_ms())?
+            } catch { _ => return ctl_err("could not read contacts database") }
+            word(field(json_value(raw), "ok"), "Vcard")
+        } else { "" }
+        if !fs_write_atomic_0600(file, vcard) { return ctl_err("could not write ${file}") }
+        ctl_println("exported contacts to ${file}")
+        return 0
+    }
+
+    if sub == "sync-macos" {
+        if !std.os.macos() {
+            return ctl_err("Apple Contacts sync is only available on macOS; use `inboxctl contacts import` or `carddav`.")
+        }
+        let .Some(vcard) = contacts_dump_macos_vcard() else {
+            return ctl_err("Apple Contacts unavailable or not yet authorized (approve Contacts access in Crypt Settings first).")
+        }
+        if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
+        let cmd = "{\"ImportVcard\":{\"vcard\":${std.json.encode(vcard)},\"source\":\"macos\"}}"
+        return ctl_contacts_cmd(profile, cmd, false)
+    }
+
+    if sub == "carddav" {
+        if rest.len() == 0 {
+            return ctl_err("usage: inboxctl contacts carddav list | add | remove | sync")
+        }
+        let csub = rest[0]
+        let crest = ctl_slice(rest, 1)
+        if csub == "list" {
+            let cfg = contacts_cfg_load(profile)
+            if cfg.carddav.len() == 0 { ctl_println("no CardDAV accounts configured"); return 0 }
+            for a in cfg.carddav {
+                let st = if a.has_password { "ready" } else { "no-password" }
+                ctl_println("${a.id}  ${a.name}  user=${a.username}  [${st}]  ${a.url}")
+            }
+            return 0
+        }
+        if csub == "add" {
+            let id = ""; let name = ""; let url = ""; let user = ""; let pw_arg = ""
+            let i: u64 = 0
+            while i < crest.len() {
+                let f = crest[i]
+                if i + 1 >= crest.len() { return ctl_err("missing value for ${f}") }
+                let v = crest[i + 1].clone()
+                i += 2
+                match f {
+                    "--id" => id = v
+                    "--name" => name = v
+                    "--url" => url = v
+                    "--user" => user = v
+                    "--password" => pw_arg = v
+                    _ => return ctl_err("unknown option \"${f}\"")
+                }
+            }
+            if !url.starts_with("https://") { return ctl_err("--url must start with https://") }
+            if user.len() == 0 { return ctl_err("--user is required") }
+            if id.len() == 0 {
+                let .Some(gen) = hooks_random_label(12) else { return ctl_err("could not generate id") }
+                id = gen
+            }
+            if !hooks_valid_id(id) { return ctl_err("invalid id") }
+            if name.len() == 0 { name = user.clone() }
+            if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
+            let cfg = contacts_cfg_load(profile)
+            for ex in cfg.carddav { if ex.id == id { return ctl_err("CardDAV account \"${id}\" already exists") } }
+            let pw = ""
+            if pw_arg.len() > 0 {
+                let .Some(p) = ctl_read_secret_arg(pw_arg) else { return ctl_err("empty --password") }
+                pw = p
+                if !carddav_secret_save(profile, id, pw) { return ctl_err("could not save password in keychain") }
+            }
+            cfg.carddav.push(CardDavConfig { id: id.clone(), name, url, username: user, enabled: true, has_password: pw.len() > 0, last_sync_ms: 0 })
+            if !contacts_cfg_save(profile, cfg) { return ctl_err("could not write ${profile}/${CONTACTS_FILE}") }
+            ctl_println("added CardDAV account ${id}")
+            return 0
+        }
+        if csub == "remove" {
+            if crest.len() == 0 { return ctl_err("usage: inboxctl contacts carddav remove ID --confirm") }
+            if !ctl_has_flag(crest, "--confirm") { return ctl_err("add --confirm to remove CardDAV account \"${crest[0]}\".") }
+            let cfg = contacts_cfg_load(profile)
+            let kept: Vec<CardDavConfig> = []
+            let removed = false
+            for a in cfg.carddav { if a.id == crest[0] { removed = true } else { kept.push(a.clone()) } }
+            if !removed { return ctl_err("unknown CardDAV account \"${crest[0]}\"") }
+            cfg.carddav = kept
+            let _ = carddav_secret_delete(profile, crest[0])
+            if !contacts_cfg_save(profile, cfg) { return ctl_err("could not write ${profile}/${CONTACTS_FILE}") }
+            ctl_println("removed CardDAV account ${crest[0]}")
+            return 0
+        }
+        if csub == "sync" {
+            let only = if crest.len() > 0 && !crest[0].starts_with("--") { crest[0].clone() } else { "" }
+            let cfg = contacts_cfg_load(profile)
+            if cfg.carddav.len() == 0 { return ctl_err("no CardDAV accounts configured") }
+            if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
+            let matched: u64 = 0
+            let failed: u64 = 0
+            for i in 0..cfg.carddav.len() {
+                let a = cfg.carddav[i]
+                if !a.enabled || (only.len() > 0 && a.id != only) { continue }
+                matched += 1
+                let pw = carddav_secret_load(profile, a.id)
+                match carddav_fetch_vcards(a, pw) {
+                    .Ok(vcard) => {
+                        let cmd = "{\"ImportVcard\":{\"vcard\":${std.json.encode(vcard)},\"source\":\"carddav:${a.id}\"}}"
+                        let rc = ctl_contacts_cmd(profile, cmd, false)
+                        if rc == 0 { cfg.carddav[i].last_sync_ms = wall_ms() } else { failed += 1 }
+                    }
+                    .Err(reason) => {
+                        let _ = ctl_err(reason)
+                        failed += 1
+                    }
+                }
+            }
+            let _ = contacts_cfg_save(profile, cfg)
+            if matched == 0 { return ctl_err("no matching enabled CardDAV account") }
+            return if failed > 0 { 1u8 } else { 0u8 }
+        }
+        return ctl_err("unknown carddav subcommand \"${csub}\"")
+    }
+
+    ctl_err("unknown contacts command \"${sub}\"")
 }
 
 priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Time, std.sys.Stdio } {
@@ -564,7 +1124,7 @@ priv fn ctl_mail(profile: str, args: Vec<str>) -> u8
 
 /// Entry point for `inboxctl` / `--ctl`.
 pub fn ctl_main() -> u8
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll,
+    needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll,
             std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
     let raw = std.os.args()
     let idx: u64 = 0
@@ -605,6 +1165,8 @@ pub fn ctl_main() -> u8
     let rest = ctl_slice(cmd, 1)
 
     if verb == "agents" { return ctl_agents(profile, rest) }
+    if verb == "hooks" { return ctl_hooks(profile, rest) }
+    if verb == "contacts" { return ctl_contacts(profile, rest) }
     if verb == "service" { return ctl_service(profile, rest) }
     if verb == "migrate" { return ctl_migrate(profile, rest) }
     if verb == "demo" {
@@ -612,7 +1174,48 @@ pub fn ctl_main() -> u8
         return ctl_err("usage: inboxctl [--profile PATH] demo init [--seed N] [--scale N]")
     }
     if verb == "serve" {
-        let demo = ctl_has_flag(rest, "--demo")
+        let demo = false
+        let offline = false
+        let no_web = false
+        let hooks = false
+        let tunnel = false
+        let port: u16 = 0
+        let hooks_port: u16 = 0
+        let web_dir = ""
+        let tunnel_profile = ""
+        let allow_hosts: Vec<str> = []
+        let i: u64 = 0
+        while i < rest.len() {
+            let a = rest[i]
+            if a == "--demo" { demo = true; i += 1 }
+            else if a == "--offline" { offline = true; i += 1 }
+            else if a == "--no-web" { no_web = true; i += 1 }
+            else if a == "--hooks" { hooks = true; i += 1 }
+            else if a == "--tunnel" { tunnel = true; i += 1 }
+            else {
+                if i + 1 >= rest.len() { return ctl_err("missing value for ${a}") }
+                let v = rest[i + 1]
+                i += 2
+                if a == "--port" {
+                    let .Some(p) = parse_port(v) else { return ctl_err("invalid --port (use 1024..65535)") }
+                    port = p
+                } else if a == "--hooks-port" {
+                    let .Some(p) = parse_port(v) else { return ctl_err("invalid --hooks-port (use 1024..65535)") }
+                    hooks_port = p
+                } else if a == "--web-dir" {
+                    web_dir = v.clone()
+                } else if a == "--allow-host" {
+                    let .Some(h) = parse_allow_host(v) else { return ctl_err("invalid --allow-host") }
+                    allow_hosts.push(h)
+                } else if a == "--tunnel-profile" {
+                    if !hooks_valid_id(v) { return ctl_err("invalid --tunnel-profile") }
+                    tunnel_profile = v.clone()
+                } else {
+                    return ctl_err("unknown serve option \"${a}\"")
+                }
+            }
+        }
+        if tunnel_profile.len() > 0 && !tunnel { return ctl_err("--tunnel-profile requires --tunnel") }
         if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
         let db_path = "${profile}/${if demo { "demo.sqlite3" } else { "mail.sqlite3" }}"
         let lock = try { std.sys.Fs.open("${db_path}.lock", .ReadWriteCreateNoFollow)? } catch {
@@ -621,7 +1224,7 @@ pub fn ctl_main() -> u8
         defer std.sys.Fs.close_quiet(move lock)
         let locked = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
         if !locked { return ctl_err("this profile is already open") }
-        return run_server(db_path, demo, [], !demo, false, 0, "", false, [])
+        return run_server(db_path, demo, [], !demo && !offline, offline, port, web_dir, no_web, allow_hosts, hooks, hooks_port, tunnel, tunnel_profile)
     }
     if verb == "mcp" {
         let client_id = "default"

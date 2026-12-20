@@ -269,6 +269,85 @@ pub fn ImapLink.apply(mut l: ImapLink, place: ImapPlace, uids: Vec<u32>, mutatio
     }
 }
 
+/// Open `mailbox` read-only (`EXAMINE`) so watching it never clears `\Recent` or alters flags.
+pub fn ImapLink.select_readonly(mut l: ImapLink, mailbox: str) -> ImapMailbox
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.idle_ms)
+    l.session.select(mailbox, true)?
+    imapd_await_ok(mut l, by)?
+    match l.session.mailbox() {
+        .Some(mb) => mb,
+        .None => fail .Protocol,
+    }
+}
+
+/// Issue RFC 2177 `IDLE` and wait for the server's `+` continuation.
+pub fn ImapLink.idle_begin(mut l: ImapLink) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    l.session.start_idle()?
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.idle_ms)
+    loop {
+        if l.session.idle_ready() { return }
+        if l.session.poll() is .Some(done) {
+            try { done.check()? } catch { e => fail imapd_refine(l, e) }
+            fail .Protocol
+        }
+        if !l.session.in_idle() || !l.alive() { fail imapd_cause(l) }
+        imapd_turn(mut l, by)
+    }
+}
+
+/// Wait up to `wait_ms` for untagged mailbox activity during an active `IDLE`.
+/// A read timeout returns `.Timeout` without closing or failing the underlying connection.
+pub fn ImapLink.idle_poll(mut l: ImapLink, wait_ms: u64) -> ImapIdleEvent
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    if l.session.idle_changed() { return .Changed }
+    if l.session.poll() is .Some(done) {
+        try { done.check()? } catch { e => fail imapd_refine(l, e) }
+        return .Ended
+    }
+    if !l.session.in_idle() { fail .Protocol }
+    let slice: u64 = if wait_ms == 0 { 1 } else { wait_ms }
+    let bytes: Vec<u8> = try {
+        MailWire.read(l.conn, WIRE_READ_MAX, slice)?
+    } catch {
+        WireFault.Timeout => return .Timeout,
+        f => {
+            imapd_wire_lost(mut l, f)
+            fail wire_error(f)
+        },
+    }
+    if bytes.len() == 0 {
+        imapd_wire_lost(mut l, WireFault.Closed)
+        fail .Offline
+    }
+    try {
+        l.session.receive(bytes)?
+    } catch {
+        e => {
+            if l.broke is .None { l.broke = .Some(e.clone()) }
+            fail e
+        },
+    }
+    if l.session.idle_changed() { return .Changed }
+    if l.session.poll() is .Some(done) {
+        try { done.check()? } catch { e => fail imapd_refine(l, e) }
+        return .Ended
+    }
+    if !l.alive() { fail imapd_cause(l) }
+    .Timeout
+}
+
+/// Terminate an active `IDLE` with untagged `DONE\r\n` and await its tagged completion.
+pub fn ImapLink.idle_end(mut l: ImapLink) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() || !l.session.in_idle() { return }
+    l.session.end_idle()?
+    let by: u64 = wire_deadline(std.sys.Clock.now(), 10_000)
+    imapd_await_ok(mut l, by)?
+}
+
 fn imapd_logout(mut l: ImapLink) needs { MailWire, std.sys.Clock } {
     if l.alive() && !l.session.busy() {
         l.session.logout() ?? ()

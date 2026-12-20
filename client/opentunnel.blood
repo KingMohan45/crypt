@@ -1,0 +1,150 @@
+/// OpenTunnel CLI integration for exposing Crypt's dedicated hooks-only loopback listener.
+///
+/// Always routes a separate hooks-only listener (never the main `/api/*` or web UI port) under
+/// a persisted random 16-character subdomain label (36^16 ~= 82 bits) so the public URL
+/// `https://<route>.<tunnel>.opentunnel.xyz` cannot be guessed from certificate transparency
+/// logs yet stays stable across restarts. The route is removed on clean shutdown so an
+/// ephemeral loopback port is never left exposed after Crypt stops.
+namespace crypt
+
+const OT_ROUTE_LEN: u64 = 16
+const OT_ADD_TIMEOUT_NS: u64 = 120_000_000_000
+const OT_CMD_TIMEOUT_NS: u64 = 15_000_000_000
+pub const OT_INSTALL_HINT: str = "Install OpenTunnel from https://opentunnel.xyz (e.g. `brew install anomalyco/tap/opentunnel` or `curl -fsSL https://opentunnel.xyz/install | sh`)."
+
+priv fn ot_is_exec_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 { return false }
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .File && (std.os.windows() || (st.mode & 73u16) != 0u16)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Locate the `opentunnel` CLI binary via `PATH` and common install locations.
+/// Call only outside `fork` (reads `std.sys.Env`).
+pub fn opentunnel_find() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which("opentunnel", std.sys.WhichMode.BinaryOnly) is .Some(found) {
+        return .Some(found)
+    }
+    if std.os.windows() {
+        let home = std.sys.Env.var("USERPROFILE") ?? ""
+        if home.len() > 0 {
+            for rel in ["\\.local\\bin\\opentunnel.exe", "\\.bun\\bin\\opentunnel.exe"] {
+                let p = "${home}${rel}"
+                if ot_is_exec_file(p) { return .Some(p) }
+            }
+        }
+        return .None
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() > 0 {
+        for rel in ["/.local/bin/opentunnel", "/.cargo/bin/opentunnel"] {
+            let p = "${home}${rel}"
+            if ot_is_exec_file(p) { return .Some(p) }
+        }
+    }
+    for abs in ["/opt/homebrew/bin/opentunnel", "/usr/local/bin/opentunnel"] {
+        if ot_is_exec_file(abs) { return .Some(abs.clone()) }
+    }
+    if home.len() > 0 {
+        let bun_p = "${home}/.bun/bin/opentunnel"
+        if ot_is_exec_file(bun_p) { return .Some(bun_p) }
+    }
+    .None
+}
+
+/// Return the persisted random 16-char route label for `profile_dir`, generating and saving one
+/// on first use.
+pub fn opentunnel_ensure_route(profile_dir: str, mut cfg: HooksFile) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random } {
+    if cfg.tunnel_route != "" && hooks_valid_route_name(cfg.tunnel_route) {
+        return .Some(cfg.tunnel_route.clone())
+    }
+    let label = hooks_random_label(OT_ROUTE_LEN)?
+    cfg.tunnel_route = label.clone()
+    if profile_dir.len() > 0 && !hooks_save(profile_dir, cfg) { return .None }
+    .Some(label)
+}
+
+priv fn ot_extract_https_url(stdout: str) -> Option<str> {
+    let found: Option<str> = .None
+    for raw_line in stdout.split("\n") {
+        let line = raw_line.trim()
+        if line.starts_with("https://") && line.len() > 8 && line.len() <= 300 {
+            found = .Some(line.clone())
+        }
+    }
+    found
+}
+
+/// Extract the lowercase hostname from an `https://<host>` URL.
+pub fn opentunnel_url_host(url: str) -> str {
+    if !url.starts_with("https://") { return "" }
+    let rest = url[8..url.len()]
+    let slash = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    std.text.ascii_lower_str(rest[0..slash].clone())
+}
+
+/// Attach `route_name` on OpenTunnel to `127.0.0.1:<port>` and return its `https://...` URL.
+pub fn opentunnel_route_add(bin: str, profile: str, route_name: str, port: u16) -> Result<str, str>
+    needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    if profile != "" {
+        std.sys.arg(mut cmd, "--profile")
+        std.sys.arg(mut cmd, profile)
+    }
+    std.sys.arg(mut cmd, "route")
+    std.sys.arg(mut cmd, "add")
+    std.sys.arg(mut cmd, "127.0.0.1:${port}")
+    std.sys.arg(mut cmd, "--name")
+    std.sys.arg(mut cmd, route_name)
+    std.sys.timeout(mut cmd, OT_ADD_TIMEOUT_NS)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        err => return .Err("failed to run opentunnel: ${err}")
+    }
+    if out.timed_out { return .Err("opentunnel timed out while attaching route") }
+    if !(out.status is .Code { code: 0 }) {
+        let detail = out.stderr.trim()
+        let msg = if detail.len() > 0 { detail.clone() } else { out.stdout.trim().clone() }
+        return .Err(if msg.len() > 0 { "opentunnel failed: ${msg}" } else { "opentunnel exited with ${out.status}" })
+    }
+    match ot_extract_https_url(out.stdout) {
+        .Some(url) => .Ok(url)
+        .None => .Err("opentunnel did not return a public https:// URL")
+    }
+}
+
+/// Best-effort removal of `route_name` when Crypt's hooks listener shuts down.
+pub fn opentunnel_route_remove(bin: str, profile: str, route_name: str) needs { std.sys.Process } {
+    if bin.len() == 0 || route_name.len() == 0 { return }
+    let cmd = std.sys.command(bin)
+    if profile != "" {
+        std.sys.arg(mut cmd, "--profile")
+        std.sys.arg(mut cmd, profile)
+    }
+    std.sys.arg(mut cmd, "route")
+    std.sys.arg(mut cmd, "remove")
+    std.sys.arg(mut cmd, route_name)
+    std.sys.timeout(mut cmd, OT_CMD_TIMEOUT_NS)
+    try { let _ = std.sys.Process.run_status(cmd)?; () } catch { _ => () }
+}
+
+/// Return the raw output of `opentunnel status`.
+pub fn opentunnel_status(bin: str, profile: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    if profile != "" {
+        std.sys.arg(mut cmd, "--profile")
+        std.sys.arg(mut cmd, profile)
+    }
+    std.sys.arg(mut cmd, "status")
+    std.sys.timeout(mut cmd, OT_CMD_TIMEOUT_NS)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        err => return .Err("failed to run opentunnel status: ${err}")
+    }
+    if out.timed_out { return .Err("opentunnel status timed out") }
+    if !(out.status is .Code { code: 0 }) {
+        let detail = out.stderr.trim()
+        return .Err(if detail.len() > 0 { detail.clone() } else { "opentunnel status failed" })
+    }
+    .Ok(out.stdout.trim().clone())
+}

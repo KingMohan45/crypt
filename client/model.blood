@@ -594,6 +594,9 @@ pub enum ReqKind {
     ImapRole { account: str, role: str, mailbox: str }
     ImapName { account: str, name: str, address: str }
     RenameAccount { account: str, name: str }
+    SaveContact { name: str, email: str, phone: str, org: str }
+    ImportVcard { vcard: str, source: str }
+    ExportVcard
     People { draft: str, edit: u64, query: str }
     TaskPage { generation: u64, account: str, after: i64 }
     PlanApply { edit: PlanEdit }
@@ -955,6 +958,8 @@ pub struct Shell {
     blink_ms: u64 = 0
     /// The link the person pressed, shown with where it goes until they open it or put it away.
     link: LinkCard = LinkCard {}
+    /// Save-contact sheet opened from a phone number link or `⌘K › New contact…` (contacts_ui.blood).
+    contact_card: ContactCard = ContactCard {}
     /// The pictures the conversation being read carries in its own messages, as far as they are
     /// loaded (pictures.blood): the host's loop is their only writer besides their answers.
     photos: Photos = Photos {}
@@ -995,6 +1000,9 @@ pub struct LinkCard {
     flags: u8 = 0
     /// The link's own words in the message.
     label: str = ""
+    /// Sender metadata from the message holding this link (used to pre-fill Save contact).
+    sender_name: str = ""
+    sender_email: str = ""
 }
 
 /// Every interactive workflow. Keys (keys.blood), buttons and the command menu send these, and
@@ -1111,7 +1119,9 @@ pub enum Act {
     ReviewLeave { item: ListRequest }
     LinkOpen
     LinkCopy
+    LinkSaveContact
     LinkClose
+    Contact { act: ContactAct }
     /// "Copy link…" and "Open link…": the command menu as the links the reader shows, and the
     /// one chosen there (link_pick.blood `LinkStep`). A link chosen is read again where it
     /// stands, then gets the card a press on it gets, or the card's own copy: nothing opens here.

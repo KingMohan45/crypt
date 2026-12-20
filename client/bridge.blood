@@ -42,6 +42,7 @@ pub enum Work {
 pub enum MailEvent {
     WarmImages { plans: Vec<PhotoPlan> }
     WakeAt { at: u64 }
+    IdleNudge
     Ready
     Sessions { online: bool, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, signed: Vec<str>, blocked: Vec<str> }
     Answer { result: str }
@@ -188,7 +189,9 @@ fn sign_in_wake(sessions: Vec<SignIn>, next: u64) -> u64 {
     at
 }
 
-priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initial: Vec<SignIn>, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64)
+priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initial: Vec<SignIn>,
+                   rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
+                   idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>)
     needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs, MailWake, std.sys.Net, std.sys.Poll, std.sys.Random } fails { sqlite.SqliteError } {
     let db = sqlite.Db.open(path, .ReadWrite { create: true })?
     defer { sqlite.Db.close(move db) ?? () }
@@ -205,6 +208,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
         autosync_load_sessions(mut db, mut logins, profile_dir, demo)?
     } else { [] }
     let sched = autosync_start(path, wall_ms())
+    let idle_state = IdleState {}
+    let init_path = post.path_state(mut db)?
+    idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !setup && host != 0 && init_path.path != "Offline" && !init_path.limited())
     let age = InboxAge {}
     advance_mail(mut db, mut age, 1)?
     let images = host != 0 && !demo && !setup
@@ -219,6 +225,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
     }
     loop {
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let _ = idle_drain(idle_ev, mut sched, wall_ms())
         advance_mail(mut db, mut age, due)?
         if !expire_sign_ins(mut db, profile_dir, mut logins, tx, host)? { return }
         let online_now = post.path_state(mut db)?.path != "Offline"
@@ -306,6 +313,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             .Import { path } => import_file(mut db, path)
             .Filters { path } => rule_filters_file(path)
         }
+        let _ = idle_drain(idle_ev, mut sched, wall_ms())
+        let end_path = post.path_state(mut db)?
+        idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !setup && host != 0 && end_path.path != "Offline" && !end_path.limited())
         due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
         if host != 0 && tx.send(.WakeAt { at: sign_in_wake(logins, due) }) is .Err(_) { break }
         if !emit_mail(tx, host, .Answer { result }) { break }
@@ -392,12 +402,26 @@ priv fn read_mail(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailE
 
 pub fn serve_mail(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool)
     needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
+    let dummy_ctl = std.sync.Channel.new<IdleCtl>(1)
+    let dummy_ev = std.sync.Channel.new<IdleEvent>(1)
+    let dummy_tx = dummy_ctl.sink()
+    dummy_ctl.close()
+    dummy_ev.close()
+    serve_mail_with_idle(b, logins, auto_online, rx, tx, host, mode, read_only, dummy_tx, dummy_ev)
+    dummy_tx.release()
+    let _ = std.sync.Channel.into_vec(move dummy_ctl)
+    let _ = std.sync.Channel.into_vec(move dummy_ev)
+}
+
+pub fn serve_mail_with_idle(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool,
+                            idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>)
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
     defer tx.close()
     defer rx.close()
     match b {
         .Local { path, demo } => try {
             if read_only && path != ":memory:" { read_mail(path, rx, tx)? }
-            else { local_loop(path, demo, mode is .SetupStdio, auto_online, logins, rx, tx, host)? }
+            else { local_loop(path, demo, mode is .SetupStdio, auto_online, logins, rx, tx, host, idle_ctl, idle_ev)? }
         } catch {
             sqlite.SqliteError { .. } => { let _ = emit_mail(tx, host, .Stopped { fault: "Storage" }) }
         }

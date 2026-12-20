@@ -82,7 +82,7 @@ fn google_wait(listener: std.os.Fd, mut attempt: provider.ConsentAttempt, rx: st
                     }
                     if close { callback_end(mut sockets, mut peers[slot], slot) }
                 }
-                .Stale => ()
+                .Stale | .HooksListener => ()
             }
         }
         for i in 0..peers.len() {

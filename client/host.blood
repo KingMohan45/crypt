@@ -73,6 +73,9 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
                 s.next_incoming = at
             }
         }
+        .IdleNudge => {
+            if s.automatic { s.next_incoming = 1 }
+        }
         .Ready => {
             if p.reconnecting {
                 p.reconnecting = false
@@ -701,6 +704,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         menu_sync(s, mut bar)
         // An import's filter file is chosen in the system's panel once the menu has gone.
         if !closing && rule_import_panel(mut s) { w.invalidate(); continue }
+        if !closing && contact_panel(mut s, ntx) { w.invalidate(); continue }
         let wait: u64 = if w.wants_frame() { 16 } else { 200 }
         let n = {
             let into = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)

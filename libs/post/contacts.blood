@@ -1,0 +1,538 @@
+/// OS-agnostic local contacts store, vCard 2.1/3.0/4.0 import/export, and recipient-completion
+/// merging. Stored in SQLite beside the mail schema (`init_contacts` is idempotent and does not
+/// bump `SCHEMA_VERSION`, keeping existing profiles readable without migration).
+namespace post
+
+const CT_MAX_FIELD: u64 = 512
+const CT_MAX_NOTE: u64 = 4096
+const CT_MAX_VCARD: u64 = 16_777_216
+const CT_MAX_IMPORT: u64 = 10_000
+
+/// Create the `contacts` table and lookup indexes when absent.
+pub fn init_contacts(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS contacts (
+        id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
+        email TEXT NOT NULL DEFAULT '',
+        phone TEXT NOT NULL DEFAULT '',
+        phone_norm TEXT NOT NULL DEFAULT '',
+        org TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'local',
+        uid TEXT NOT NULL DEFAULT '',
+        etag TEXT NOT NULL DEFAULT '',
+        href TEXT NOT NULL DEFAULT '',
+        updated_ms INTEGER NOT NULL
+    ) WITHOUT ROWID")?
+    db.exec("CREATE INDEX IF NOT EXISTS contacts_email ON contacts(email) WHERE email <> ''")?
+    db.exec("CREATE INDEX IF NOT EXISTS contacts_phone ON contacts(phone_norm) WHERE phone_norm <> ''")?
+    db.exec("CREATE INDEX IF NOT EXISTS contacts_source_uid ON contacts(source, uid) WHERE uid <> ''")?
+}
+
+pub fn contacts_table_exists(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='contacts'", [])?
+}
+
+/// Normalize a phone number to an optional leading `+` followed by ASCII digits only.
+pub fn ct_norm_phone(raw: str) -> str {
+    let t = raw.trim()
+    let out = std.text.with_capacity(t.len())
+    let saw_digit = false
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '+' && !saw_digit && out.len() == 0 {
+            out.push_byte('+')
+        } else if c >= '0' && c <= '9' {
+            saw_digit = true
+            out.push_byte(c)
+        }
+    }
+    if !saw_digit { return "" }
+    out
+}
+
+priv fn ct_clean_line(raw: str, max_len: u64) -> str fails { Fault } {
+    let t = raw.trim()
+    if t.len() > max_len { fail invalid() }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < 32 || b == 127 { fail invalid() }
+    }
+    t.clone()
+}
+
+priv fn ct_clean_note(raw: str) -> str fails { Fault } {
+    let t = raw.trim()
+    if t.len() > CT_MAX_NOTE { fail invalid() }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if (b < 32 && b != '\n' && b != '\r' && b != '\t') || b == 127 { fail invalid() }
+    }
+    t.clone()
+}
+
+priv fn ct_clean_source(raw: str) -> str fails { Fault } {
+    let s = ct_clean_line(raw, 128)?
+    if s.len() == 0 { "local" } else { s }
+}
+
+priv fn ct_strip_tel_scheme(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 4 && std.bytes.eq_ignore_ascii_case(t, 0, 4, "tel:") {
+        let rest = t[4..t.len()]
+        let semi = std.bytes.find_byte(rest, 0, rest.len(), ';')
+        return rest[0..semi].trim().clone()
+    }
+    t.clone()
+}
+
+priv fn ct_clean_email(raw: str) -> str fails { Fault } {
+    let t = lower(ct_clean_line(raw, 320)?)
+    if t.len() == 0 { return "" }
+    let at = std.bytes.find_byte(t, 0, t.len(), '@')
+    if at == 0 || at + 1 >= t.len() || std.bytes.find_byte(t, at + 1, t.len(), '@') < t.len() {
+        fail invalid()
+    }
+    t
+}
+
+/// Upsert one contact. Returns `(id, was_updated)`.
+pub fn ct_upsert_row(mut db: sqlite.Db, explicit_id: str, name: str, email: str, phone: str,
+                     org: str, note: str, source: str, uid: str, etag: str, href: str, now_ms: u64) -> (str, bool)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let clean_name = ct_clean_line(name, CT_MAX_FIELD)?
+    let clean_email = ct_clean_email(email)?
+    let clean_phone = ct_clean_line(ct_strip_tel_scheme(phone), 128)?
+    let phone_norm = ct_norm_phone(clean_phone)
+    if clean_phone.len() > 0 && phone_norm.len() == 0 { fail invalid() }
+    let clean_org = ct_clean_line(org, CT_MAX_FIELD)?
+    let clean_note = ct_clean_note(note)?
+    let clean_source = ct_clean_source(source)?
+    let clean_uid = ct_clean_line(uid, 256)?
+    let clean_etag = ct_clean_line(etag, 256)?
+    let clean_href = ct_clean_line(href, 1024)?
+    if clean_name.len() == 0 && clean_email.len() == 0 && clean_phone.len() == 0 {
+        fail invalid()
+    }
+
+    let match_id = ""
+    let by_explicit = false
+    if explicit_id.len() > 0 {
+        let eid = ct_clean_line(explicit_id, 128)?
+        if has_row(mut db, "SELECT 1 FROM contacts WHERE id=?1", [.Text(eid.clone())])? {
+            match_id = eid
+            by_explicit = true
+        }
+    }
+    if match_id.len() == 0 && clean_uid.len() > 0 {
+        if find_text(mut db, "SELECT id FROM contacts WHERE source=?1 AND uid=?2 LIMIT 1",
+            [.Text(clean_source.clone()), .Text(clean_uid.clone())])? is .Some(found) {
+            match_id = found
+        }
+    }
+    if match_id.len() == 0 && clean_email.len() > 0 {
+        if find_text(mut db, "SELECT id FROM contacts WHERE email=?1 LIMIT 1",
+            [.Text(clean_email.clone())])? is .Some(found) {
+            match_id = found
+        }
+    }
+    if match_id.len() == 0 && phone_norm.len() > 0 {
+        if find_text(mut db, "SELECT id FROM contacts WHERE phone_norm=?1 LIMIT 1",
+            [.Text(phone_norm.clone())])? is .Some(found) {
+            match_id = found
+        }
+    }
+
+    let updated = false
+    if match_id.len() > 0 {
+        updated = true
+        if by_explicit {
+            exec(mut db, "UPDATE contacts SET name=?2, email=?3, phone=?4, phone_norm=?5, org=?6, note=?7,
+                source=CASE WHEN ?8<>'' THEN ?8 ELSE source END,
+                uid=CASE WHEN ?9<>'' THEN ?9 ELSE uid END,
+                etag=CASE WHEN ?10<>'' THEN ?10 ELSE etag END,
+                href=CASE WHEN ?11<>'' THEN ?11 ELSE href END,
+                updated_ms=?12 WHERE id=?1",
+                [.Text(match_id.clone()), .Text(clean_name.clone()), .Text(clean_email.clone()),
+                 .Text(clean_phone), .Text(phone_norm), .Text(clean_org), .Text(clean_note),
+                 .Text(clean_source), .Text(clean_uid), .Text(clean_etag), .Text(clean_href), .UInt(now_ms)])?
+        } else {
+            exec(mut db, "UPDATE contacts SET
+                name=CASE WHEN ?2<>'' THEN ?2 ELSE name END,
+                email=CASE WHEN ?3<>'' THEN ?3 ELSE email END,
+                phone=CASE WHEN ?4<>'' THEN ?4 ELSE phone END,
+                phone_norm=CASE WHEN ?5<>'' THEN ?5 ELSE phone_norm END,
+                org=CASE WHEN ?6<>'' THEN ?6 ELSE org END,
+                note=CASE WHEN ?7<>'' THEN ?7 ELSE note END,
+                uid=CASE WHEN ?8<>'' THEN ?8 ELSE uid END,
+                etag=CASE WHEN ?9<>'' THEN ?9 ELSE etag END,
+                href=CASE WHEN ?10<>'' THEN ?10 ELSE href END,
+                updated_ms=?11 WHERE id=?1",
+                [.Text(match_id.clone()), .Text(clean_name.clone()), .Text(clean_email.clone()),
+                 .Text(clean_phone), .Text(phone_norm), .Text(clean_org), .Text(clean_note),
+                 .Text(clean_uid), .Text(clean_etag), .Text(clean_href), .UInt(now_ms)])?
+        }
+    } else {
+        let seed = "${clean_source}\n${clean_uid}\n${clean_email}\n${phone_norm}\n${clean_name}\n${now_ms}"
+        let digest = sha256_hex(seed)
+        match_id = "c-${digest[0..16]}"
+        let final_uid = if clean_uid.len() > 0 { clean_uid } else { match_id.clone() }
+        exec(mut db, "INSERT INTO contacts(id, name, email, phone, phone_norm, org, note, source, uid, etag, href, updated_ms)
+            VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            [.Text(match_id.clone()), .Text(clean_name.clone()), .Text(clean_email.clone()),
+             .Text(clean_phone), .Text(phone_norm), .Text(clean_org), .Text(clean_note),
+             .Text(clean_source), .Text(final_uid), .Text(clean_etag), .Text(clean_href), .UInt(now_ms)])?
+    }
+
+    if clean_email.len() > 0 {
+        let p_name = if clean_name.len() > 0 { clean_name } else { clean_email.clone() }
+        exec(mut db, "INSERT INTO people (address, name, seen, last_seen_ms) VALUES (?1, ?2, 0, ?3)
+            ON CONFLICT (address) DO UPDATE SET
+            name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE people.name END",
+            [.Text(clean_email), .Text(p_name), .UInt(now_ms)])?
+    }
+    (match_id, updated)
+}
+
+pub fn ct_list(mut db: sqlite.Db, args: std.json.Value, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let query = lower(if args is .Null { "" } else { opt_text(args, "query")? ?? "" }).trim().clone()
+    let q_phone = ct_norm_phone(query)
+    let lim_i = if args is .Null { 500i64 } else { opt_int(args, "limit")? ?? 500i64 }
+    let limit = std.num.max<i64>(1, std.num.min<i64>(lim_i, 5000)).to_u64()
+    out.obj()
+    out.key("Contacts")
+    out.list()
+    if contacts_table_exists(mut db)? {
+        let st = db.prepare(if query.len() == 0 {
+            "SELECT id, name, email, phone, org, note, source, updated_ms
+             FROM contacts ORDER BY lower(CASE WHEN name<>'' THEN name WHEN email<>'' THEN email ELSE phone END), id LIMIT ?1"
+        } else {
+            "SELECT id, name, email, phone, org, note, source, updated_ms
+             FROM contacts WHERE instr(lower(name), ?1) > 0 OR instr(email, ?1) > 0
+             OR instr(lower(org), ?1) > 0 OR (?2 <> '' AND instr(phone_norm, ?2) > 0)
+             ORDER BY lower(CASE WHEN name<>'' THEN name WHEN email<>'' THEN email ELSE phone END), id LIMIT ?3"
+        })?
+        defer { let _ = try st.close() }
+        if query.len() == 0 { bind(mut st, [.UInt(limit)])? }
+        else { bind(mut st, [.Text(query), .Text(q_phone), .UInt(limit)])? }
+        while st.step()? {
+            out.obj()
+            out.field_text("id", st.text(0)?)
+            out.field_text("name", st.text(1)?)
+            out.field_text("email", st.text(2)?)
+            out.field_text("phone", st.text(3)?)
+            out.field_text("org", st.text(4)?)
+            out.field_text("note", st.text(5)?)
+            out.field_text("source", st.text(6)?)
+            out.field_int("updated_ms", st.int(7)?)
+            out.end_obj()
+        }
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+pub fn ct_save(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    init_contacts(mut db)?
+    let (id, updated) = ct_upsert_row(
+        mut db,
+        opt_text(args, "id")? ?? "",
+        opt_text(args, "name")? ?? "",
+        opt_text(args, "email")? ?? "",
+        opt_text(args, "phone")? ?? "",
+        opt_text(args, "org")? ?? "",
+        opt_text(args, "note")? ?? "",
+        opt_text(args, "source")? ?? "local",
+        opt_text(args, "uid")? ?? "",
+        opt_text(args, "etag")? ?? "",
+        opt_text(args, "href")? ?? "",
+        now_ms
+    )?
+    out.obj()
+    out.key("ContactSaved")
+    out.obj()
+    out.field_text("id", id)
+    out.field_bool("updated", updated)
+    out.end_obj()
+    out.end_obj()
+}
+
+pub fn ct_delete(mut db: sqlite.Db, args: std.json.Value, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id = ct_clean_line(as_text(args)?, 128)?
+    if id.len() == 0 { fail invalid() }
+    if !contacts_table_exists(mut db)? { fail stale() }
+    exec(mut db, "DELETE FROM contacts WHERE id=?1", [.Text(id)])?
+    if get_int(mut db, "SELECT changes()", [])? == 0 { fail stale() }
+    out.text("Removed")
+}
+
+/// Return matching saved contacts `(name, email)` for recipient completion (`in_people`).
+pub fn ct_search_emails(mut db: sqlite.Db, query: str, limit: u64) -> Vec<(str, str)>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let out: Vec<(str, str)> = []
+    if query.len() == 0 || !contacts_table_exists(mut db)? { return out }
+    let q_phone = ct_norm_phone(query)
+    let st = db.prepare("SELECT name, email FROM contacts WHERE email <> ''
+        AND (instr(lower(name), ?1) > 0 OR instr(email, ?1) > 0 OR (?2 <> '' AND instr(phone_norm, ?2) > 0))
+        ORDER BY lower(CASE WHEN name<>'' THEN name ELSE email END) LIMIT ?3")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(query.clone()), .Text(q_phone), .UInt(limit)])?
+    while st.step()? {
+        out.push((st.text(0)?, st.text(1)?))
+    }
+    out
+}
+
+// ---- vCard 2.1 / 3.0 / 4.0 parser & RFC 6350 exporter ----
+
+priv fn ct_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { (b - '0').to_i32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_i32() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_i32() + 10 }
+    else { -1 }
+}
+
+priv fn ct_decode_qp(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '=' && i + 2 < raw.len() {
+            let hi = ct_hex_val(raw.byte(i + 1))
+            let lo = ct_hex_val(raw.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn ct_vcard_unescape(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < raw.len() {
+            let n = raw.byte(i + 1)
+            if n == 'n' || n == 'N' { out.push_byte('\n') }
+            else if n == ',' || n == ';' || n == ':' || n == '\\' { out.push_byte(n) }
+            else { out.push_byte(n) }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn ct_vcard_escape(raw: str, escape_semi: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' { out.push_str("\\\\") }
+        else if b == ',' { out.push_str("\\,") }
+        else if b == ';' && escape_semi { out.push_str("\\;") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { () }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn ct_unfold_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_cur = false
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let end = i
+        while end < n && text.byte(end) != '\n' && text.byte(end) != '\r' { end += 1 }
+        let line = text[i..end]
+        let next = end
+        if next < n && text.byte(next) == '\r' { next += 1 }
+        if next < n && text.byte(next) == '\n' { next += 1 }
+        if line.len() > 0 && (line.byte(0) == ' ' || line.byte(0) == '\t') && has_cur {
+            cur.push_str(line[1..line.len()])
+        } else {
+            if has_cur {
+                let s = cur.to_str() ?? ""
+                if s.len() > 0 { lines.push(s) }
+                cur.clear()
+            }
+            cur.push_str(line)
+            has_cur = true
+        }
+        i = next
+    }
+    if has_cur {
+        let s = cur.to_str() ?? ""
+        if s.len() > 0 { lines.push(s) }
+    }
+    lines
+}
+
+priv fn ct_parse_n_name(val: str) -> str {
+    // N:Family;Given;Additional;Prefix;Suffix
+    let parts = val.split(";")
+    let family = if parts.len() >= 1 { ct_vcard_unescape(parts[0]).trim().clone() } else { "" }
+    let given = if parts.len() >= 2 { ct_vcard_unescape(parts[1]).trim().clone() } else { "" }
+    if given.len() > 0 && family.len() > 0 { "${given} ${family}" }
+    else if given.len() > 0 { given }
+    else { family }
+}
+
+priv fn ct_strip_ctrl(raw: str, max_len: u64, allow_nl: bool) -> str {
+    let end = std.num.min<u64>(raw.len(), max_len)
+    while end > 0 && !raw.is_char_boundary(end) { end -= 1 }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let b = raw.byte(i)
+        if b == '\r' { continue }
+        if (b < 32 && !(allow_nl && (b == '\n' || b == '\t'))) || b == 127 { continue }
+        out.push_byte(b)
+    }
+    (out.to_str() ?? "").trim().clone()
+}
+
+pub fn ct_import_vcard(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let vcard = want_text(args, "vcard")?
+    if vcard.len() > CT_MAX_VCARD { fail invalid() }
+    let source = ct_clean_source(opt_text(args, "source")? ?? "vcf")?
+    init_contacts(mut db)?
+
+    let added: u64 = 0
+    let updated: u64 = 0
+    let skipped: u64 = 0
+    let in_card = false
+    let fn_name = ""
+    let n_name = ""
+    let email = ""
+    let phone = ""
+    let org = ""
+    let note = ""
+    let uid = ""
+
+    let lines = ct_unfold_lines(vcard)
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.eq_ignore_ascii_case("BEGIN:VCARD") {
+            in_card = true
+            fn_name = ""; n_name = ""; email = ""; phone = ""; org = ""; note = ""; uid = ""
+            continue
+        }
+        if trimmed.eq_ignore_ascii_case("END:VCARD") {
+            if in_card && added + updated + skipped < CT_MAX_IMPORT {
+                let best_name = if fn_name.len() > 0 { fn_name.clone() } else { n_name.clone() }
+                let saved = try {
+                    let (_, was_upd) = ct_upsert_row(
+                        mut db, "", best_name, email, phone, org, note, source, uid, "", "", now_ms
+                    )?
+                    if was_upd { updated += 1 } else { added += 1 }
+                    true
+                } catch {
+                    Fault { .. } => false
+                    err => fail err
+                }
+                if !saved { skipped += 1 }
+            }
+            in_card = false
+            continue
+        }
+        if !in_card { continue }
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == 0 || colon >= line.len() { continue }
+        let head = line[0..colon]
+        let val_raw = line[colon + 1..line.len()].clone()
+        // Strip optional vCard group prefix (`item1.EMAIL` -> `EMAIL`).
+        let semi = std.bytes.find_byte(head, 0, head.len(), ';')
+        let prop_full = head[0..semi]
+        let params = if semi < head.len() { head[semi + 1..head.len()] } else { "" }
+        let dot = std.bytes.find_byte(prop_full, 0, prop_full.len(), '.')
+        let prop = lower(if dot < prop_full.len() { prop_full[dot + 1..prop_full.len()] } else { prop_full }).trim().clone()
+        let is_qp = lower(params).contains("quoted-printable")
+        let decoded = if is_qp { ct_decode_qp(val_raw) } else { val_raw.clone() }
+        let val = ct_vcard_unescape(decoded)
+
+        if prop == "fn" && fn_name.len() == 0 {
+            fn_name = ct_strip_ctrl(val, CT_MAX_FIELD, false)
+        } else if prop == "n" && n_name.len() == 0 {
+            n_name = ct_strip_ctrl(ct_parse_n_name(decoded), CT_MAX_FIELD, false)
+        } else if prop == "email" && email.len() == 0 {
+            let cand = ct_strip_ctrl(val, 320, false)
+            if cand.contains("@") { email = cand }
+        } else if prop == "tel" && phone.len() == 0 {
+            let cand = ct_strip_ctrl(ct_strip_tel_scheme(val), 128, false)
+            if ct_norm_phone(cand).len() > 0 { phone = cand }
+        } else if prop == "org" && org.len() == 0 {
+            let parts = val.split(";")
+            org = ct_strip_ctrl(if parts.len() > 0 { parts[0].clone() } else { val.clone() }, CT_MAX_FIELD, false)
+        } else if prop == "note" && note.len() == 0 {
+            note = ct_strip_ctrl(val, CT_MAX_NOTE, true)
+        } else if prop == "uid" && uid.len() == 0 {
+            uid = ct_strip_ctrl(val, 256, false)
+        }
+    }
+
+    out.obj()
+    out.key("ContactsImported")
+    out.obj()
+    out.field_uint("added", added)
+    out.field_uint("updated", updated)
+    out.field_uint("skipped", skipped)
+    out.end_obj()
+    out.end_obj()
+}
+
+pub fn ct_export_vcard(mut db: sqlite.Db, args: std.json.Value, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let source = if args is .Null { "" } else { (opt_text(args, "source")? ?? "").trim().clone() }
+    let buf = ""
+    if contacts_table_exists(mut db)? {
+        let st = db.prepare(if source.len() == 0 {
+            "SELECT id, name, email, phone, org, note, uid FROM contacts
+             ORDER BY lower(CASE WHEN name<>'' THEN name WHEN email<>'' THEN email ELSE phone END), id LIMIT 10000"
+        } else {
+            "SELECT id, name, email, phone, org, note, uid FROM contacts
+             WHERE source=?1 ORDER BY lower(CASE WHEN name<>'' THEN name WHEN email<>'' THEN email ELSE phone END), id LIMIT 10000"
+        })?
+        defer { let _ = try st.close() }
+        if source.len() > 0 { bind(mut st, [.Text(source)])? }
+        while st.step()? {
+            let id = st.text(0)?
+            let name = st.text(1)?
+            let email = st.text(2)?
+            let phone = st.text(3)?
+            let org = st.text(4)?
+            let note = st.text(5)?
+            let uid = st.text(6)?
+            let fn_val = if name.len() > 0 { name.clone() } else if email.len() > 0 { email.clone() } else { phone.clone() }
+            let uid_val = if uid.len() > 0 { uid } else { id }
+            buf.push("BEGIN:VCARD\r\nVERSION:4.0\r\n")
+            buf.push("UID:${ct_vcard_escape(uid_val, true)}\r\n")
+            buf.push("FN:${ct_vcard_escape(fn_val, true)}\r\n")
+            buf.push("N:;${ct_vcard_escape(fn_val, true)};;;\r\n")
+            if email.len() > 0 { buf.push("EMAIL:${ct_vcard_escape(email, true)}\r\n") }
+            if phone.len() > 0 { buf.push("TEL:${ct_vcard_escape(phone, true)}\r\n") }
+            if org.len() > 0 { buf.push("ORG:${ct_vcard_escape(org, false)}\r\n") }
+            if note.len() > 0 { buf.push("NOTE:${ct_vcard_escape(note, true)}\r\n") }
+            buf.push("END:VCARD\r\n")
+        }
+    }
+    out.obj()
+    out.key("Vcard")
+    out.text(buf)
+    out.end_obj()
+}

@@ -96,7 +96,7 @@ uint64_t blood_crypt_panel(uint64_t kind, const uint8_t *name, uint64_t length,
     void *lib = desktop();
     if (!lib) return kind == 5 ? 0 : UINT64_MAX;
     if (kind == 5) return paste_paths(lib, bytes, capacity);
-    if (kind > 2) return 0;
+    if (kind > 2 && kind != 7) return 0;
     void (*multiple)(void *, int) = dlsym(lib, "gtk_file_chooser_set_select_multiple");
     void (*local_only)(void *, int) = dlsym(lib, "gtk_file_chooser_set_local_only");
     if (!multiple || !local_only) return UINT64_MAX;
@@ -108,9 +108,9 @@ uint64_t blood_crypt_panel(uint64_t kind, const uint8_t *name, uint64_t length,
     void (*release)(void *) = dlsym(lib, "g_object_unref");
     void (*drop)(void *) = dlsym(lib, "g_free");
     if (!create || !title || !confirm || !run || !selected || !release || !drop) return UINT64_MAX;
-    const char *action = kind == 0 ? "Import" : kind == 1 ? "Attach" : "Save";
-    void *dialog = create(kind == 0 ? "Import message" : kind == 1 ? "Attach file" : "Save attachment",
-                          NULL, kind == 2 ? 1 : 0, action, "Cancel");
+    const char *action = (kind == 0 || kind == 7) ? "Import" : kind == 1 ? "Attach" : "Save";
+    const char *dtitle = kind == 0 ? "Import message" : kind == 7 ? "Import contacts" : kind == 1 ? "Attach file" : "Save file";
+    void *dialog = create(dtitle, NULL, kind == 2 ? 1 : 0, action, "Cancel");
     if (!dialog) return UINT64_MAX;
     local_only(dialog, 1);
     if (kind == 1) multiple(dialog, 1);

@@ -2,7 +2,7 @@ namespace crypt
 
 priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.WindowShell) -> u8
     needs { provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Sleep } {
     let authorized: Vec<str> = []
     let incoming: Vec<str> = []
     let writable: Vec<str> = []
@@ -21,24 +21,39 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let events = std.sync.Channel.new<MailEvent>(32)
     let njobs = std.sync.Channel.new<NativeJob>(16)
     let nreplies = std.sync.Channel.new<NativeReply>(32)
+    let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(8)
+    let idle_ev_ch = std.sync.Channel.new<IdleEvent>(32)
+    let idle_nudge_ch = std.sync.Channel.new<u8>(1)
     let tx = commands.sink()
     let replies = events.sink()
+    let idle_mail_tx = events.sink()
     let ntx = njobs.sink()
     let ntx_reply = nreplies.sink()
+    let idle_ctl_tx = idle_ctl_ch.sink()
+    let idle_ev_tx = idle_ev_ch.sink()
+    let idle_nudge_tx = idle_nudge_ch.sink()
     let host = if l.mode is .Window { sh.host_handle() } else { 0u64 }
     let mode = l.mode
     let auto_online = !l.demo && !l.service && !l.offline && !l.online && (l.mode is .Window)
+    let run_idle = (l.mode is .Window) && !l.demo && !l.service && !l.offline
     let ro = l.read_only
     let cache = if l.mode is .Window | .Capture { photo_file(b) } else { "" }
-    let code: u8 = scope(max_concurrency = 4) {
+    let code: u8 = scope(max_concurrency = 5) {
         let pictures = fork {
             provide { provider.NativeMailWire } { photo_worker(photos, delivered, host, cache) }
         }
         let worker = fork {
-            provide { provider.NativeMailWire } { serve_mail(b, logins, auto_online, commands, replies, host, mode, ro) }
+            provide { provider.NativeMailWire } {
+                serve_mail_with_idle(b, logins, auto_online, commands, replies, host, mode, ro, idle_ctl_tx, idle_ev_ch)
+            }
         }
         let bg = fork {
             if mode is .Window { native_worker(njobs, ntx_reply, host) }
+        }
+        let idler = fork {
+            if run_idle {
+                idle_supervisor(idle_ctl_ch, idle_ev_tx, idle_mail_tx, idle_nudge_tx, host)
+            }
         }
         let result = if l.mode is .Window | .Capture {
             desktop(l, preferences(b), authorized, incoming, writable, mut sh, tx, events, fetch, loaded, ntx, nreplies)
@@ -50,6 +65,9 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
             }
         }
         // Wake both a waiting reader and a writer blocked on a full notification queue.
+        idle_ctl_tx.close()
+        idle_ev_ch.close()
+        idle_nudge_ch.close()
         tx.close()
         events.close()
         fetch.close()
@@ -59,6 +77,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         nreplies.close()
         let _ = worker.join()
         let _ = bg.join()
+        let _ = idler.join()
         result
     }
     fetch.release()
@@ -69,6 +88,13 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     replies.release()
     ntx.release()
     ntx_reply.release()
+    idle_ctl_tx.release()
+    idle_ev_tx.release()
+    idle_mail_tx.release()
+    idle_nudge_tx.release()
+    let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
+    let _ = std.sync.Channel.into_vec(move idle_ev_ch)
+    let _ = std.sync.Channel.into_vec(move idle_nudge_ch)
     let _ = std.sync.Channel.into_vec(move commands)
     let _ = std.sync.Channel.into_vec(move events)
     let _ = std.sync.Channel.into_vec(move njobs)
@@ -78,7 +104,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
 
 priv fn start_client(l: Launch, b: Backend) -> u8
     needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
     if l.mode is .Pull | .Flush {
         let .Local { path, .. } = b else { return 2 }
         return provider_run(path, l.mode is .Pull, l.retry)
@@ -91,7 +117,7 @@ priv fn start_client(l: Launch, b: Backend) -> u8
     if l.mode is .Serve {
         let .Local { path, demo } = b else { return 2 }
         let auto_online = !demo && !l.service && !l.offline && !l.online
-        return run_server(path, demo, logins, auto_online, l.offline, l.port, l.web_dir, l.no_web, l.allow_hosts)
+        return run_server(path, demo, logins, auto_online, l.offline, l.port, l.web_dir, l.no_web, l.allow_hosts, l.hooks, l.hooks_port, l.tunnel, l.tunnel_profile)
     }
     if !(l.mode is .Window | .Capture) {
         let headless = ui.WindowShell.headless(.Dark)
