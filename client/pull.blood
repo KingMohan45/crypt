@@ -191,18 +191,26 @@ fn google_item(mut link: provider.GmailLink, token: str, key: str, known: bool, 
     received(key, 0, m.thread, move m.raw, (m.internal_ms ?? 0).to_i64(), unread, starred, m.labels)
 }
 
-fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, mut result: Transfer)
+fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, profile_history: str, mut result: Transfer)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    let places: Vec<post.Place> = []
-    for label in link.labels(login.secret)? {
-        let .Some(role) = gmail_role(label) else { continue }
-        places.push(post.Place { key: label.id.clone(), remote: label.id.clone(), name: label.name.clone(), role })
+    if !login.skip_meta {
+        let places: Vec<post.Place> = []
+        for label in link.labels(login.secret)? {
+            let .Some(role) = gmail_role(label) else { continue }
+            places.push(post.Place { key: label.id.clone(), remote: label.id.clone(), name: label.name.clone(), role })
+        }
+        result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
     }
-    result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
     let progress = post.sync_progress(mut db, login.account, "")?
     let cursor = if progress.cursor != "" { progress.cursor.clone() } else { progress.checkpoint.clone() }
     let revisit: Vec<str> = if login.head_only { [] } else { post.unreadable_due(mut db, login.account, "", wall_ms(), login.retry)? }
+    if login.skip_meta && progress.cursor == "" && cursor != "" && profile_history != "" &&
+        cursor == profile_history && revisit.len() == 0 {
+        let batch = post.SyncBatch { account: login.account.clone(), reset: false, end: .Complete(cursor) }
+        pull_items(mut db, batch, mut result)?
+        return
+    }
     let restarted = false
     loop {
         let page = try { link.pull(login.secret, cursor, 100)? } catch {

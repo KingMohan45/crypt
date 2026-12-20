@@ -82,7 +82,8 @@ pub fn pane_overlays(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
     draw_natural(s, m, k, mut v)
     if pane_notice_up(s) { pane_notice(mut v, s, k, m) }
     if s.folders_open { pane_folders(mut v, s, k, m) }
-    if s.link.open { draw_link(s, mut v) }
+    if s.contact_card.open { draw_contact_card(s, mut v) }
+    else if s.link.open { draw_link(s, mut v) }
     else if s.reader.open && s.reader.headers_open && !s.draft.open && !s.palette.open && !s.prefs_open && !s.keys_open { draw_reader_headers(s, mut v) }
     if s.signature.address != "" { signature_draw(s, mut v) }
     else if s.setup.open { draw_setup(s, mut v) }
@@ -95,7 +96,7 @@ pub fn pane_overlays(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
 /// it, so what floats under a sheet (the notice, the list's foot line) waits for it to close,
 /// as docs/style.md has a notice do.
 fn pane_sheet_up(s: Shell) -> bool {
-    s.keys_open || s.signature.address != "" || s.setup.open || s.folders_open || s.prefs_open || s.palette.open || s.link.open || (s.reader.open && s.reader.headers_open)
+    s.keys_open || s.signature.address != "" || s.setup.open || s.folders_open || s.prefs_open || s.palette.open || s.link.open || s.contact_card.open || (s.reader.open && s.reader.headers_open)
 }
 
 fn pane_notice_up(s: Shell) -> bool { s.notice.on && !pane_sheet_up(s) }

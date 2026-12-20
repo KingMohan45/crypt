@@ -58,6 +58,8 @@ struct Peer {
     stall_ms: u64
     /// Our side of the connection has ended.
     shut: bool
+    /// Accepted on the dedicated hooks-only listener.
+    hooks_only: bool = false
     refresh: bool = false
     check_op: i64 = 0
     check_id: u64 = 0
@@ -77,6 +79,8 @@ pub struct Reply {
     stop_part: bool = false
     /// The engine’s next UTC deadline; zero when no work is scheduled.
     wake_at: u64 = 0
+    /// Nonzero only when answering an `Ask.hook` webhook delivery.
+    http_status: u16 = 0
     result: str
     changed: bool = false
 }
@@ -247,11 +251,18 @@ fn took(mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessio
                 return
             }
             let wall_ms: u64 = if web.web_dir.len() > 0 { wall_now_ms() } else { 0 }
-            match turn_web(mut p.conn, mut p.intake, guard, web, mut web_sessions, wall_ms, mut hub.large_free, MAX_SESSIONS - hub.sessions, now) {
+            match turn_peer(mut p.conn, mut p.intake, guard, web, p.hooks_only, mut web_sessions, wall_ms, mut hub.large_free, MAX_SESSIONS - hub.sessions, now) {
                 .Wait => ()
                 .Command { command } => {
                     let reply = ask(requests, answers, mut hub, move command) ?? Reply { result: Fault.Closed.outcome() }
                     respond(mut p, 0, move reply, now)
+                }
+                .Hook { hook } => {
+                    let reply = ask(requests, answers, mut hub, Ask { command: "", hook: .Some(move hook) })
+                        ?? Reply { http_status: 503, result: "{\"error\":\"unavailable\"}" }
+                    let st: u16 = if reply.http_status != 0 { reply.http_status } else { 500 }
+                    let body: str = if reply.result.len() > 0 { reply.result } else { "{\"ok\":true}" }
+                    answer_hook(mut p.conn, st, body, now)
                 }
                 .Upgraded => {
                     p.mode = .Socket
@@ -404,13 +415,16 @@ fn on_time(mut sockets: Sockets, slot: u64, mut p: Peer, mut hub: Hub, guard: Gu
     settle(mut sockets, slot, mut p, mut hub, guard, web, mut web_sessions, requests, answers, now)
 }
 
-/// Takes the connections waiting on the listener.
-fn welcome(mut sockets: Sockets, mut peers: Vec<Peer>, now: http.Now) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+/// Takes the connections waiting on the main or hooks-only listener.
+fn welcome(mut sockets: Sockets, mut peers: Vec<Peer>, hooks_only: bool, now: http.Now) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     for _i in 0..ACCEPT_BURST {
-        match sockets.accept(now.ms)? {
+        let got: Accepted = if hooks_only { sockets.accept_hooks(now.ms)? } else { sockets.accept(now.ms)? }
+        match got {
             .Peer { slot } => {
                 while peers.len() <= slot { peers.push(no_peer()) }
-                peers[slot] = fresh_peer(now.ms)
+                let peer: Peer = fresh_peer(now.ms)
+                peer.hooks_only = hooks_only
+                peers[slot] = peer
             }
             .Empty => break
         }
@@ -461,7 +475,8 @@ fn turn_once(mut sockets: Sockets, mut peers: Vec<Peer>, mut hub: Hub, guard: Gu
     for i in 0..events {
         let event: Ready = sockets.ready(i)
         match event {
-            .Listener => if accepting && !hub.stopping { welcome(mut sockets, mut peers, now)? }
+            .Listener => if accepting && !hub.stopping { welcome(mut sockets, mut peers, false, now)? }
+            .HooksListener => if accepting && !hub.stopping { welcome(mut sockets, mut peers, true, now)? }
             .Peer { slot, .. } => {
                 if slot < peers.len() {
                     on_ready(mut sockets, mut peers[slot], mut hub, guard, web, mut web_sessions, requests, answers, now, event)
@@ -581,25 +596,42 @@ pub fn serve_with_web(listener: std.os.Fd, grant: str, account_count: u64, initi
     web: WebOptions, requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs }
     fails { std.sys.IoError } {
+    let dummy: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1)
+    dummy.close()
+    let res: Result<(), std.sys.IoError> = try {
+        .Ok(serve_with_options(listener, -1, grant, account_count, initial_wake, web, dummy, requests, answers)?)
+    } catch { e => .Err(e) }
+    let _ = std.sync.Channel.into_vec(move dummy)
+    if res is .Err(e) { fail e }
+}
+
+/// Like `serve_with_web`, plus an optional dedicated hooks-only listener fd (`hooks_fd >= 0`,
+/// never closed here) and an async `nudge` channel (e.g. from IMAP IDLE watchers) that triggers
+/// an immediate engine turn.
+pub fn serve_with_options(listener: std.os.Fd, hooks_fd: i32, grant: str, account_count: u64, initial_wake: u64,
+    web: WebOptions, nudge: std.sync.Channel<u8>, requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs }
+    fails { std.sys.IoError } {
     let port: u16 = std.sys.Net.local_port(listener)?
     let key: [u8; 32] = fresh_key()?
     let made: Option<Guard> = Guard.new(grant, port, key)
     let .Some(guard) = made else { fail std.sys.io(std.sys.IoKind.Invalid, "grant") }
     let sockets: Sockets = Sockets.open(listener, MAX_PEERS)?
     defer sockets.close()
+    if hooks_fd >= 0 { sockets.watch_hooks_raw(hooks_fd)? }
     let peers: Vec<Peer> = []
     let hub: Hub = Hub { room: QUEUE_ROOM, large_free: LARGE_BODIES, sessions: 0, accounts: account_count, wake_at: initial_wake, cursor: 0, away_ms: 0, stopping: false }
     let web_sessions: BrowserSessions = BrowserSessions.new()
     let dates: http.DateCache = http.DateCache.new()
     while !hub.stopping && !engine_gone(answers) {
         let now: http.Now = loop_now(mut dates, hub)
+        let nudged: bool = false
+        while nudge.try_recv() is .Ok(_) { nudged = true }
         // Socket deadlines use the paused monotonic clock. Reminders use
         // wall time, including the interval the computer was asleep.
-        if hub.wake_at != 0 {
-            if wall_now_ms() >= hub.wake_at {
-                let _ = ask(requests, answers, mut hub, Ask { command: "" })
-                if hub.stopping { break }
-            }
+        if nudged || (hub.wake_at != 0 && wall_now_ms() >= hub.wake_at) {
+            let _ = ask(requests, answers, mut hub, Ask { command: "" })
+            if hub.stopping { break }
         }
         let events: u64 = sockets.wait(now.ms, .Some(wake_at(peers, hub, now.ms)))?
         turn_once(mut sockets, mut peers, mut hub, guard, web, mut web_sessions, requests, answers, loop_now(mut dates, hub), events, true)?

@@ -81,7 +81,7 @@ fn microsoft_wait(listener: std.os.Fd, mut attempt: provider.MsAttempt, rx: std.
                     }
                     if close { microsoft_peer_end(mut sockets, mut peers[slot], slot) }
                 }
-                .Stale => ()
+                .Stale | .HooksListener => ()
             }
         }
         for i in 0..peers.len() {

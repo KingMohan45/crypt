@@ -15,6 +15,13 @@
 namespace crypt
 
 pub const AUTOSYNC_INTERVAL_MS: u64 = 60_000
+/// Faster delta-poll cadence for Gmail accounts (`profile` / `history.list` uses 1–3 quota units
+/// out of 15,000/min).
+pub const AUTOSYNC_GMAIL_INTERVAL_MS: u64 = 15_000
+/// Safety reconciliation poll cadence for IMAP accounts currently watched by an active IDLE session.
+pub const AUTOSYNC_IDLE_FALLBACK_MS: u64 = 300_000
+/// How often background Gmail polls refresh `sendAs` aliases and the full label list.
+pub const AUTOSYNC_META_INTERVAL_MS: u64 = 600_000
 pub const AUTOSYNC_INITIAL_MS: u64 = 2_000
 pub const AUTOSYNC_REFRESH_MARGIN_MS: u64 = 120_000
 pub const AUTOSYNC_UNDO_GRACE_MS: u64 = 10_000
@@ -25,10 +32,13 @@ pub const AUTOSYNC_FLUSH_BACKOFF_MS: u64 = 30_000
 pub struct AccountPace {
     account: str
     last_sync_ms: u64 = 0
+    last_meta_ms: u64 = 0
     next_sync_ms: u64 = 0
     next_flush_ms: u64 = 0
     failures: u32 = 0
     flush_failures: u32 = 0
+    idle_active: bool = false
+    nudged: bool = false
 }
 
 pub struct AutoSync {
@@ -112,14 +122,49 @@ priv fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
             return .Some(AccountPace {
                 account: p.account.clone(),
                 last_sync_ms: p.last_sync_ms,
+                last_meta_ms: p.last_meta_ms,
                 next_sync_ms: p.next_sync_ms,
                 next_flush_ms: p.next_flush_ms,
                 failures: p.failures,
                 flush_failures: p.flush_failures,
+                idle_active: p.idle_active,
+                nudged: p.nudged,
             })
         }
     }
     .None
+}
+
+/// Mark `account` due immediately (e.g. after an IMAP IDLE notification) so the next pull turn
+/// prioritizes it ahead of round-robin polling.
+pub fn autosync_nudge(mut sched: AutoSync, account: str) {
+    if account == "" { return }
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].next_sync_ms = 1
+    sched.paces[idx].nudged = true
+    sched.paces[idx].failures = 0
+}
+
+/// Record whether `account` currently has a live IMAP IDLE watcher. Dropping from active to
+/// inactive pulls a 5-minute fallback deadline back inside the normal 60-second poll window.
+pub fn autosync_set_idle_active(mut sched: AutoSync, account: str, active: bool, now_ms: u64) {
+    if account == "" { return }
+    let idx = pace_index(mut sched, account)
+    let was = sched.paces[idx].idle_active
+    sched.paces[idx].idle_active = active
+    if was && !active && sched.paces[idx].failures == 0 {
+        let cap = now_ms + sched.interval_ms
+        if sched.paces[idx].next_sync_ms > cap { sched.paces[idx].next_sync_ms = cap }
+    } else if !was && active && sched.paces[idx].failures == 0 && !sched.paces[idx].nudged &&
+        sched.paces[idx].last_sync_ms != 0 {
+        sched.paces[idx].next_sync_ms = now_ms + AUTOSYNC_IDLE_FALLBACK_MS
+    }
+}
+
+priv fn autosync_interval_for(sched: AutoSync, kind: str, idle_active: bool) -> u64 {
+    if kind == "gmail" { return AUTOSYNC_GMAIL_INTERVAL_MS }
+    if kind == "imap" && idle_active { return AUTOSYNC_IDLE_FALLBACK_MS }
+    sched.interval_ms
 }
 
 /// Reset per-account backoff after success or an explicit manual `CheckNow` (Command-R).
@@ -129,6 +174,7 @@ pub fn autosync_reset_backoff(mut sched: AutoSync, account: str) {
         if account == "" || sched.paces[i].account == account {
             sched.paces[i].failures = 0
             sched.paces[i].flush_failures = 0
+            sched.paces[i].last_meta_ms = 0
             sched.paces[i].next_sync_ms = 0
             sched.paces[i].next_flush_ms = 0
         }
@@ -478,49 +524,65 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
     fails { sqlite.SqliteError } {
     if logins.len() == 0 { return (false, false) }
-    for offset in 0..logins.len() {
-        let i = (sched.cursor + offset) % logins.len()
-        let account = logins[i].account.clone()
-        if sync_due_at(sched, account) > now_ms { continue }
-        if account_blocked_trouble(mut db, account)? { continue }
-        let enabled = post.has_row(mut db, "SELECT 1 FROM remotes WHERE account=?1 AND enabled=1",
-            [.Text(account.clone())])?
-        if !enabled {
-            let exists = post.account_exists(mut db, account)?
-            if exists { continue }
-        }
-        sched.cursor = (i + 1) % logins.len()
-        if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
+    // Pass 0 prioritizes accounts nudged by IMAP IDLE; pass 1 runs round-robin polling.
+    for pass in 0..2u64 {
+        let want_nudge = pass == 0
+        for offset in 0..logins.len() {
+            let i = (sched.cursor + offset) % logins.len()
+            let account = logins[i].account.clone()
+            let prior = pace_find(sched, account)
+            let is_nudged = if prior is .Some(p) { p.nudged } else { false }
+            if want_nudge && !is_nudged { continue }
+            if !want_nudge && sync_due_at(sched, account) > now_ms { continue }
+            if account_blocked_trouble(mut db, account)? { continue }
+            let enabled = post.has_row(mut db, "SELECT 1 FROM remotes WHERE account=?1 AND enabled=1",
+                [.Text(account.clone())])?
+            if !enabled {
+                let exists = post.account_exists(mut db, account)?
+                if exists { continue }
+            }
+            sched.cursor = (i + 1) % logins.len()
+            let pre_idx = pace_index(mut sched, account)
+            sched.paces[pre_idx].nudged = false
+            if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
+                let idx = pace_index(mut sched, account)
+                sched.paces[idx].failures += 1
+                sched.paces[idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[idx].failures)
+                return (true, false)
+            }
+            let place = login_place(logins[i])
+            let has_cp = post.has_row(mut db, "SELECT 1 FROM streams WHERE account=?1 AND place=?2 AND checkpoint<>'' AND resetting=0",
+                [.Text(account.clone()), .Text(place)])?
+            let last_meta = sched.paces[pre_idx].last_meta_ms
+            let login = logins[i].clone()
+            login.page_limit = 1
+            login.head_only = has_cp
+            login.skip_meta = login.kind == "gmail" && has_cp && last_meta != 0 &&
+                now_ms < last_meta + AUTOSYNC_META_INTERVAL_MS
+            let rev = post.revision(mut db)?
+            let ok = try {
+                let _ = transfer_mail(mut db, login, true)?
+                true
+            } catch {
+                sqlite.SqliteError { kind, extended, offset, message } =>
+                    fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+                _ => false
+            }
             let idx = pace_index(mut sched, account)
-            sched.paces[idx].failures += 1
-            sched.paces[idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[idx].failures)
-            return (true, false)
+            if ok {
+                sched.paces[idx].failures = 0
+                sched.paces[idx].last_sync_ms = now_ms
+                if !login.skip_meta { sched.paces[idx].last_meta_ms = now_ms }
+                if !sched.paces[idx].nudged {
+                    let step = autosync_interval_for(sched, login.kind, sched.paces[idx].idle_active)
+                    sched.paces[idx].next_sync_ms = now_ms + step
+                }
+            } else {
+                sched.paces[idx].failures += 1
+                sched.paces[idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[idx].failures)
+            }
+            return (true, post.revision(mut db)? != rev || !ok)
         }
-        let place = login_place(logins[i])
-        let has_cp = post.has_row(mut db, "SELECT 1 FROM streams WHERE account=?1 AND place=?2 AND checkpoint<>'' AND resetting=0",
-            [.Text(account.clone()), .Text(place)])?
-        let login = logins[i].clone()
-        login.page_limit = 1
-        login.head_only = has_cp
-        let rev = post.revision(mut db)?
-        let ok = try {
-            let _ = transfer_mail(mut db, login, true)?
-            true
-        } catch {
-            sqlite.SqliteError { kind, extended, offset, message } =>
-                fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
-            _ => false
-        }
-        let idx = pace_index(mut sched, account)
-        if ok {
-            sched.paces[idx].failures = 0
-            sched.paces[idx].last_sync_ms = now_ms
-            sched.paces[idx].next_sync_ms = now_ms + sched.interval_ms
-        } else {
-            sched.paces[idx].failures += 1
-            sched.paces[idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[idx].failures)
-        }
-        return (true, post.revision(mut db)? != rev || !ok)
     }
     (false, false)
 }

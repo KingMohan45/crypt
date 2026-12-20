@@ -54,6 +54,7 @@ priv fn writes(name: str) -> bool {
         || name == "Open"
         || org_writes(name)
         || name == "RespondInvitation"
+        || name == "SaveContact" || name == "DeleteContact" || name == "ImportVcard"
         || sender_writes(name)
 }
 
@@ -149,6 +150,11 @@ priv fn route(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64, m
     else if name == "Append" { in_append(mut db, args, now_ms, mut out)? }
     else if name == "NewMail" { in_new_mail(mut db, args, now_ms, mut out)? }
     else if name == "People" { in_people(mut db, args, now_ms, mut out)? }
+    else if name == "ContactsList" { ct_list(mut db, args, mut out)? }
+    else if name == "SaveContact" { ct_save(mut db, args, now_ms, mut out)? }
+    else if name == "DeleteContact" { ct_delete(mut db, args, mut out)? }
+    else if name == "ImportVcard" { ct_import_vcard(mut db, args, now_ms, mut out)? }
+    else if name == "ExportVcard" { ct_export_vcard(mut db, args, mut out)? }
     else if name == "SetImapIdentity" { sender_imap_name(mut db, args, mut out)? }
     else if name == "NoteIdentityCheck" { sender_check(mut db, args, now_ms, mut out)? }
     else if name == "Unreadable" || name == "RetryUnreadable" { unreadable_list(mut db, args, name == "RetryUnreadable", mut out)? }

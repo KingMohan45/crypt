@@ -1,0 +1,951 @@
+/// Inbound webhook configuration, cryptographic verification, replay deduplication, and message
+/// ingestion for Resend, Cloudflare Email, and Nightmail integrations.
+///
+/// Storage contract (matches `keychain_store.blood` and `mcp_policy.blood`):
+/// - Non-secret metadata and OpenTunnel route preferences live in `<profile_dir>/hooks.json`
+///   (written atomically with mode 0600).
+/// - Signing secrets and optional API keys live exclusively in `NativeKeychain` under service
+///   `ly.anoma.inbox.crypt` with account key `hook:<id>` (never in SQLite or logs). Because
+///   hooks are never registered in `saved_endpoints`, `kc_load_all_sessions` ignores them.
+/// - Ingested messages land in a local account (`accounts.kind = "local"`), and
+///   `post.import_account_original` refuses any account backed by an IMAP or Gmail remote.
+namespace crypt
+
+pub const HOOKS_FILE: str = "hooks.json"
+const HOOKS_MAX_FILE: u64 = 262_144
+const HOOKS_MAX_COUNT: u64 = 64
+const HOOKS_TOLERANCE_S: u64 = 300
+const HOOKS_DEDUPE_TTL_MS: u64 = 604_800_000
+const HOOKS_FETCH_RAW_MAX: u64 = 26_214_400
+const HOOKS_FETCH_JSON_MAX: u64 = 8_388_608
+const HOOKS_KC_PREFIX: str = "hook:"
+const HOOKS_RESEND_HOST: str = "api.resend.com"
+const HOOKS_NIGHTMAIL_DEFAULT_HOST: str = "nightmail.dev"
+const HOOKS_ROUTE_CHARS: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+@derive(Clone)
+pub struct HookConfig {
+    id: str = ""
+    /// `"resend"`, `"cloudflare"`, or `"nightmail"`.
+    provider: str = ""
+    /// Destination Crypt local account id (e.g. `"resend"`, `"cloudflare"`, `"nightmail"`, or custom).
+    account: str = ""
+    /// Display name for the account.
+    name: str = ""
+    /// Optional recipient address hint shown for the account.
+    address: str = ""
+    /// Optional allowed API host for fetching oversized Nightmail `rawUrl` payloads.
+    api_host: str = ""
+    enabled: bool = true
+    has_secret: bool = false
+    has_api_key: bool = false
+    created_ms: u64 = 0
+}
+
+@derive(Clone)
+pub struct HooksFile {
+    version: u64 = 1
+    /// Saved 16-char lowercase route label so `https://<route>.<id>.opentunnel.xyz` stays stable.
+    tunnel_route: str = ""
+    /// Optional OpenTunnel profile name (empty means `"default"`).
+    tunnel_profile: str = ""
+    /// Optional fixed loopback port for the hooks-only listener (0 means ephemeral).
+    tunnel_port: u16 = 0
+    hooks: Vec<HookConfig> = []
+}
+
+pub fn hooks_valid_provider(p: str) -> bool {
+    p == "resend" || p == "cloudflare" || p == "nightmail"
+}
+
+pub fn hooks_valid_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn hooks_valid_route_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 63 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    name.byte(0) != '-' && name.byte(name.len() - 1) != '-'
+}
+
+pub fn hooks_random_label(len: u64) -> Option<str> needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(len * 2)? } catch { std.os.Errno { .. } => return .None }
+    let out = std.text.with_capacity(len)
+    let alpha = HOOKS_ROUTE_CHARS
+    let i: u64 = 0
+    while out.len() < len && i < raw.len() {
+        let b = raw[i].to_u64()
+        if b < 252 {
+            out.push_byte(alpha.byte(b % 36))
+        }
+        i += 1
+    }
+    while out.len() < len {
+        let more = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => return .None }
+        for j in 0..more.len() {
+            if out.len() >= len { break }
+            let b = more[j].to_u64()
+            if b < 252 { out.push_byte(alpha.byte(b % 36)) }
+        }
+    }
+    .Some(out)
+}
+
+pub fn hooks_path(profile_dir: str) -> str {
+    if profile_dir.len() == 0 { "" } else { "${profile_dir}/${HOOKS_FILE}" }
+}
+
+pub fn hooks_kc_key(id: str) -> str {
+    "${HOOKS_KC_PREFIX}${id}"
+}
+
+pub fn hooks_default_name(provider: str) -> str {
+    if provider == "resend" { "Resend" }
+    else if provider == "cloudflare" { "Cloudflare Email" }
+    else if provider == "nightmail" { "Nightmail" }
+    else { "Webhooks" }
+}
+
+pub fn hooks_url_for(base_url: str, h: HookConfig) -> str {
+    if base_url.len() == 0 { return "/hooks/${h.provider}/${h.id}" }
+    let b = if base_url.ends_with("/") { base_url[0..base_url.len() - 1].clone() } else { base_url.clone() }
+    "${b}/hooks/${h.provider}/${h.id}"
+}
+
+priv fn hk_bool(v: std.json.Value, name: str, def: bool) -> bool {
+    match field(v, name) {
+        .Bool { value } => value
+        _ => def
+    }
+}
+
+pub fn hooks_load(profile_dir: str) -> HooksFile needs { std.sys.Fs } {
+    let path = hooks_path(profile_dir)
+    if path.len() == 0 { return HooksFile {} }
+    let text = try {
+        if !std.sys.Fs.exists(path)? { return HooksFile {} }
+        let st = std.sys.Fs.lstat(path)?
+        if !(st.kind is .File) || st.len > HOOKS_MAX_FILE { return HooksFile {} }
+        if !std.os.windows() && (st.mode & 63u16) != 0u16 { return HooksFile {} }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return HooksFile {}
+        std.Malformed { .. } => return HooksFile {}
+    }
+    let root = json_value(text)
+    if !(root is .Object { .. }) { return HooksFile {} }
+    let cfg = HooksFile {
+        version: wire_num(root, "version"),
+        tunnel_route: word(root, "tunnel_route"),
+        tunnel_profile: word(root, "tunnel_profile"),
+    }
+    if cfg.version == 0 { cfg.version = 1 }
+    let tp = wire_num(root, "tunnel_port")
+    if tp >= 1024 && tp <= 65535 { cfg.tunnel_port = tp.to_u16() }
+    if cfg.tunnel_route != "" && !hooks_valid_route_name(cfg.tunnel_route) { cfg.tunnel_route = "" }
+    let arr = field(root, "hooks")
+    let n = std.num.min<u64>(length(arr), HOOKS_MAX_COUNT)
+    for i in 0..n {
+        let item = wire_at(arr, i)
+        let id = word(item, "id")
+        let provider = word(item, "provider")
+        let account = word(item, "account")
+        if !hooks_valid_id(id) || !hooks_valid_provider(provider) || account.len() == 0 || account.len() > 128 {
+            continue
+        }
+        cfg.hooks.push(HookConfig {
+            id,
+            provider,
+            account,
+            name: word(item, "name"),
+            address: word(item, "address"),
+            api_host: word(item, "api_host"),
+            enabled: hk_bool(item, "enabled", true),
+            has_secret: hk_bool(item, "has_secret", false),
+            has_api_key: hk_bool(item, "has_api_key", false),
+            created_ms: wire_num(item, "created_ms"),
+        })
+    }
+    cfg
+}
+
+pub fn hooks_save(profile_dir: str, cfg: HooksFile) -> bool needs { std.sys.Fs } {
+    let path = hooks_path(profile_dir)
+    if path.len() == 0 { return false }
+    let out = post.Out.new()
+    out.obj()
+    out.field_uint("version", 1)
+    if cfg.tunnel_route != "" { out.field_text("tunnel_route", cfg.tunnel_route) }
+    if cfg.tunnel_profile != "" { out.field_text("tunnel_profile", cfg.tunnel_profile) }
+    if cfg.tunnel_port != 0 { out.field_uint("tunnel_port", cfg.tunnel_port.to_u64()) }
+    out.key("hooks")
+    out.list()
+    for h in cfg.hooks {
+        out.obj()
+        out.field_text("id", h.id)
+        out.field_text("provider", h.provider)
+        out.field_text("account", h.account)
+        if h.name != "" { out.field_text("name", h.name) }
+        if h.address != "" { out.field_text("address", h.address) }
+        if h.api_host != "" { out.field_text("api_host", h.api_host) }
+        out.field_bool("enabled", h.enabled)
+        out.field_bool("has_secret", h.has_secret)
+        out.field_bool("has_api_key", h.has_api_key)
+        out.field_uint("created_ms", h.created_ms)
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+    fs_write_atomic_0600(path, out.finish())
+}
+
+pub fn hooks_secret_save(profile_dir: str, id: str, secret: str, api_key: str) -> bool needs { NativeKeychain } {
+    kc_save(profile_dir, StoredSecret {
+        kind: "hook",
+        account: hooks_kc_key(id),
+        secret: secret.clone(),
+        smtp_secret: api_key.clone(),
+    })
+}
+
+pub fn hooks_secret_load(profile_dir: str, id: str) -> Option<(str, str)> needs { NativeKeychain } {
+    match kc_load_silent(profile_dir, hooks_kc_key(id)) {
+        .Ok { value } => .Some((value.secret.clone(), value.smtp_secret.clone()))
+        _ => .None
+    }
+}
+
+pub fn hooks_secret_delete(profile_dir: str, id: str) -> bool needs { NativeKeychain } {
+    kc_delete(profile_dir, hooks_kc_key(id))
+}
+
+pub fn hooks_init_db(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS hook_deliveries (
+        hook_id TEXT NOT NULL,
+        delivery_id TEXT NOT NULL,
+        seen_ms INTEGER NOT NULL,
+        PRIMARY KEY (hook_id, delivery_id)) WITHOUT ROWID")?
+    db.exec("CREATE INDEX IF NOT EXISTS hook_deliveries_seen ON hook_deliveries(seen_ms)")?
+}
+
+priv fn hooks_claim_delivery(mut db: sqlite.Db, hook_id: str, delivery_id: str, now_ms: u64) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if delivery_id == "" || delivery_id.len() > 256 { return true }
+    if now_ms > HOOKS_DEDUPE_TTL_MS {
+        post.exec(mut db, "DELETE FROM hook_deliveries WHERE seen_ms <= ?1", [.UInt(now_ms - HOOKS_DEDUPE_TTL_MS)])?
+    }
+    post.exec(mut db, "INSERT OR IGNORE INTO hook_deliveries(hook_id, delivery_id, seen_ms) VALUES(?1, ?2, ?3)",
+        [.Text(hook_id.clone()), .Text(delivery_id.clone()), .UInt(now_ms)])?
+    post.get_int(mut db, "SELECT changes()", [])? > 0
+}
+
+priv fn hooks_unclaim_delivery(mut db: sqlite.Db, hook_id: str, delivery_id: str)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if delivery_id == "" || delivery_id.len() > 256 { return }
+    post.exec(mut db, "DELETE FROM hook_deliveries WHERE hook_id=?1 AND delivery_id=?2",
+        [.Text(hook_id.clone()), .Text(delivery_id.clone())])?
+}
+
+/// Constant-time comparison of two arbitrary-length byte strings without leaking length.
+priv fn hooks_ct_secret_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() == 0 || b.len() == 0 { return false }
+    let da: [u8; 32] = std.crypto.sha256(a)
+    let db: [u8; 32] = std.crypto.sha256(b)
+    tls.ct_eq(da, db)
+}
+
+/// Verify `Authorization: Bearer <secret>` in constant time.
+pub fn hooks_verify_bearer(auth_header: str, secret: str) -> bool {
+    if secret.len() == 0 || auth_header.len() < 8 { return false }
+    let hb: [u8] = auth_header
+    if !std.bytes.eq_ignore_ascii_case(hb, 0, 6, "bearer") || hb[6] != ' ' { return false }
+    let tok: [u8] = hb[7..hb.len()]
+    let sb: [u8] = secret
+    hooks_ct_secret_eq(tok, sb)
+}
+
+priv fn hooks_parse_ascii_u64(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 16 { return .None }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+}
+
+/// Verify a Standard Webhooks / Svix signature (`v1,<base64>` HMAC-SHA256 over
+/// `"{id}.{timestamp}.{raw_body}"`) using a `whsec_<base64>` secret within `±300s`.
+pub fn hooks_verify_standard_webhooks(secret: str, id: str, timestamp: str, sig_header: str,
+                                      raw_body: [u8], now_s: u64) -> bool {
+    if id.len() == 0 || id.len() > 256 || sig_header.len() == 0 || !secret.starts_with("whsec_") {
+        return false
+    }
+    let .Some(ts) = hooks_parse_ascii_u64(timestamp) else { return false }
+    let diff = if now_s >= ts { now_s - ts } else { ts - now_s }
+    if diff > HOOKS_TOLERANCE_S { return false }
+
+    let key_b64 = secret[6..secret.len()]
+    let key_buf: buf<u8> = std.buf.new<u8>()
+    let key_len: u64 = try {
+        let kb: [u8] = key_b64
+        std.enc.base64_decode(kb, std.enc.Base64.Standard, mut key_buf)?
+    } catch { std.Malformed { .. } => return false }
+    if key_len < 16 || key_len > 64 { return false }
+
+    let expected: [u8; 32] = [0; 32]
+    let key_slice: [u8] = std.buf.slice<u8>(key_buf, 0, key_len)
+    let mac = tls.Hmac.new(tls.HashAlg.Sha256, key_slice)
+    let id_b: [u8] = id
+    let ts_b: [u8] = timestamp
+    mac.update(id_b)
+    mac.update(b".")
+    mac.update(ts_b)
+    mac.update(b".")
+    mac.update(raw_body)
+    mac.finish_into_wipe(mut expected)
+    mac.disarm()
+    // Wipe decoded key material from the scratch buffer.
+    let key_mut = std.buf.slice_mut<u8>(mut key_buf, 0, key_len)
+    for i in 0..key_len { key_mut[i] = 0 }
+
+    let matched = false
+    let n = sig_header.len()
+    let pos: u64 = 0
+    while pos < n {
+        while pos < n && (sig_header.byte(pos) == ' ' || sig_header.byte(pos) == '\t') { pos += 1 }
+        let start = pos
+        while pos < n && sig_header.byte(pos) != ' ' && sig_header.byte(pos) != '\t' { pos += 1 }
+        if pos - start <= 3 { continue }
+        let tok = sig_header[start..pos]
+        if !tok.starts_with("v1,") { continue }
+        let sig_b64 = tok[3..tok.len()]
+        let got_buf: buf<u8> = std.buf.new<u8>()
+        let got_len: u64 = try {
+            let sb: [u8] = sig_b64
+            std.enc.base64_decode(sb, std.enc.Base64.Standard, mut got_buf)?
+        } catch { std.Malformed { .. } => continue }
+        if got_len == 32 {
+            let got_slice: [u8] = std.buf.slice<u8>(got_buf, 0, 32)
+            if tls.ct_eq(got_slice, expected) { matched = true }
+        }
+    }
+    matched
+}
+
+/// Civil date (YYYY, MM 1..12, DD 1..31) to days since 1970-01-01 (Howard Hinnant's algorithm).
+priv fn hooks_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yr = if m <= 2 { y - 1 } else { y }
+    let era = if yr >= 0 { yr } else { yr - 399 } / 400
+    let yoe = yr - era * 400
+    let mp = m + (if m > 2 { -3 } else { 9 })
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn hooks_digits_at(s: str, off: u64, len: u64) -> Option<i64> {
+    if off + len > s.len() { return .None }
+    let v: i64 = 0
+    for i in 0..len {
+        let c = s.byte(off + i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    .Some(v)
+}
+
+/// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff]Z` or `±HH:MM`) or RFC 5322 date
+/// into UTC milliseconds since epoch.
+priv fn hooks_parse_date_ms(s: str, fallback: i64) -> i64 {
+    let t = s.trim()
+    if t.len() >= 19 && t.byte(4) == '-' && t.byte(7) == '-' && (t.byte(10) == 'T' || t.byte(10) == ' ') &&
+        t.byte(13) == ':' && t.byte(16) == ':' {
+        if hooks_digits_at(t, 0, 4) is .Some(y) &&
+            hooks_digits_at(t, 5, 2) is .Some(mo) &&
+            hooks_digits_at(t, 8, 2) is .Some(d) &&
+            hooks_digits_at(t, 11, 2) is .Some(h) &&
+            hooks_digits_at(t, 14, 2) is .Some(mi) &&
+            hooks_digits_at(t, 17, 2) is .Some(se) {
+            if y >= 1970 && y <= 9999 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31 &&
+                h >= 0 && h <= 23 && mi >= 0 && mi <= 59 && se >= 0 && se <= 60 {
+                let sec = if se == 60 { 59 } else { se }
+                let pos: u64 = 19
+                let ms: i64 = 0
+                if pos < t.len() && t.byte(pos) == '.' {
+                    pos += 1
+                    let scale: i64 = 100
+                    while pos < t.len() && t.byte(pos) >= '0' && t.byte(pos) <= '9' {
+                        if scale >= 1 {
+                            ms += (t.byte(pos) - '0').to_i64() * scale
+                            scale /= 10
+                        }
+                        pos += 1
+                    }
+                }
+                let tz_s: i64 = 0
+                if pos < t.len() && (t.byte(pos) == '+' || t.byte(pos) == '-') && pos + 6 <= t.len() && t.byte(pos + 3) == ':' {
+                    let sign: i64 = if t.byte(pos) == '+' { 1 } else { -1 }
+                    if hooks_digits_at(t, pos + 1, 2) is .Some(th) && hooks_digits_at(t, pos + 4, 2) is .Some(tm) {
+                        tz_s = sign * (th * 3600 + tm * 60)
+                    }
+                }
+                let days = hooks_days_from_civil(y, mo, d)
+                let total_s = days * 86400 + h * 3600 + mi * 60 + sec - tz_s
+                if total_s > 0 { return total_s * 1000 + ms }
+            }
+        }
+    }
+    let tb: [u8] = t
+    if letter.date_parse(tb, 0, tb.len()) is .Some(st) && st.ms > 0 {
+        return st.ms.to_i64()
+    }
+    fallback
+}
+
+priv fn hooks_strip_brackets(s: str) -> str {
+    let t = s.trim()
+    let a: u64 = if t.len() > 0 && t.byte(0) == '<' { 1 } else { 0 }
+    let b: u64 = if t.len() > a && t.byte(t.len() - 1) == '>' { t.len() - 1 } else { t.len() }
+    t[a..b].trim().clone()
+}
+
+/// Split `"Display Name <user@host>"` or `"user@host"` into `(name, address)`.
+priv fn hooks_split_mailbox(raw: str) -> (str, str) {
+    let t = raw.trim()
+    let lt = std.bytes.find_byte(t, 0, t.len(), '<')
+    let gt = if lt < t.len() { std.bytes.find_byte(t, lt + 1, t.len(), '>') } else { t.len() }
+    if lt < gt && gt < t.len() {
+        let addr = t[lt + 1..gt].trim().clone()
+        let name = t[0..lt].trim().clone()
+        if name.len() >= 2 && name.byte(0) == '"' && name.byte(name.len() - 1) == '"' {
+            name = name[1..name.len() - 1].clone()
+        }
+        return (if name != "" { name } else { addr.clone() }, addr)
+    }
+    (t.clone(), t.clone())
+}
+
+priv fn hooks_join_str_list(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .List { items } => {
+            let out = ""
+            for i in 0..items.len() {
+                let s = match items[i] {
+                    .Str { value } => value.trim().clone()
+                    .Object { .. } => {
+                        let addr = word(items[i], "address")
+                        let nm = word(items[i], "name")
+                        if nm != "" && addr != "" { "${nm} <${addr}>" } else { addr }
+                    }
+                    _ => ""
+                }
+                if s == "" { continue }
+                if out.len() > 0 { out.push(", ") }
+                out.push(s)
+            }
+            out
+        }
+        _ => ""
+    }
+}
+
+priv fn hooks_content_is_json(ct: str) -> bool {
+    let t = ct.trim()
+    let semi = std.bytes.find_byte(t, 0, t.len(), ';')
+    let head = t[0..semi].trim()
+    head.eq_ignore_ascii_case("application/json") || head.ends_with("+json")
+}
+
+priv fn hooks_ingest_raw(mut db: sqlite.Db, cfg: HookConfig, raw: [u8], fallback_id: str,
+                         env_from: str, env_to: str, mailbox: str, now_ms: u64) -> Result<bool, u16>
+    needs { sqlite.SqliteSys } {
+    let .Some(m) = letter.decode(raw) else { return .Err(400) }
+    let id = if m.id != "" && m.id.len() <= 512 {
+        m.id.clone()
+    } else if fallback_id != "" && fallback_id.len() <= 512 {
+        fallback_id.clone()
+    } else {
+        post.sha256_hex(raw)
+    }
+    let thread = if m.thread != "" && m.thread.len() <= 512 { m.thread.clone() } else { id.clone() }
+    let files: Vec<post.in_File> = []
+    for file in m.attachments {
+        files.push(post.in_File { name: file.name.clone(), mime: file.mime.clone(), data: file.data.clone() })
+    }
+    let text = if m.text == "" && m.html != "" { paper.render(m.html).text.clone() } else { m.text.clone() }
+    let (fb_sender, fb_addr) = hooks_split_mailbox(env_from)
+    let sender = if m.sender != "" { m.sender.clone() } else { fb_sender }
+    let address = if m.address != "" { m.address.clone() } else { fb_addr }
+    let recipients = if m.to != "" { m.to.clone() } else { env_to.clone() }
+    let mail = post.in_Mail {
+        account: cfg.account.clone(),
+        id,
+        thread,
+        sender,
+        address,
+        recipients,
+        cc: m.cc.clone(),
+        subject: m.subject.clone(),
+        date: if m.date_ms > 0 { m.date_ms.to_i64() } else { now_ms.to_i64() },
+        text,
+        html: m.html.clone(),
+        unread: true,
+        starred: false,
+        mailbox: mailbox.clone(),
+        files,
+    }
+    let acct_name = if cfg.name != "" { cfg.name.clone() } else { hooks_default_name(cfg.provider) }
+    try {
+        .Ok(post.import_account_original(mut db, acct_name, cfg.address, mail, raw, m.id, m.references, now_ms)?)
+    } catch {
+        post.Fault { .. } => .Err(400)
+        sqlite.SqliteError { .. } => .Err(500)
+    }
+}
+
+priv fn hooks_ingest_structured(mut db: sqlite.Db, cfg: HookConfig, id_in: str, thread_in: str,
+                                mid_in: str, refs: Vec<str>, sender: str, address: str,
+                                recipients: str, cc: str, subject: str, date_ms: i64,
+                                text_in: str, html: str, mailbox: str, now_ms: u64) -> Result<bool, u16>
+    needs { sqlite.SqliteSys } {
+    let mid = hooks_strip_brackets(mid_in)
+    let id = if mid != "" && mid.len() <= 512 {
+        mid.clone()
+    } else if id_in != "" && id_in.len() <= 512 {
+        id_in.clone()
+    } else {
+        post.sha256_hex("${sender}\n${address}\n${subject}\n${date_ms}\n${text_in}")
+    }
+    let thread = if refs.len() > 0 && refs[0].len() > 0 && refs[0].len() <= 512 {
+        refs[0].clone()
+    } else if thread_in != "" && thread_in.len() <= 512 {
+        hooks_strip_brackets(thread_in)
+    } else {
+        id.clone()
+    }
+    let text = if text_in == "" && html != "" { paper.render(html).text.clone() } else { text_in.clone() }
+    let empty_raw: [u8; 0] = []
+    let mail = post.in_Mail {
+        account: cfg.account.clone(),
+        id,
+        thread,
+        sender: if sender != "" { sender.clone() } else { address.clone() },
+        address: address.clone(),
+        recipients: recipients.clone(),
+        cc: cc.clone(),
+        subject: subject.clone(),
+        date: if date_ms > 0 { date_ms } else { now_ms.to_i64() },
+        text,
+        html: html.clone(),
+        unread: true,
+        starred: false,
+        mailbox: mailbox.clone(),
+        files: [],
+    }
+    let acct_name = if cfg.name != "" { cfg.name.clone() } else { hooks_default_name(cfg.provider) }
+    try {
+        .Ok(post.import_account_original(mut db, acct_name, cfg.address, mail, empty_raw, mid, refs, now_ms)?)
+    } catch {
+        post.Fault { .. } => .Err(400)
+        sqlite.SqliteError { .. } => .Err(500)
+    }
+}
+
+priv fn hooks_url_host_matches(url: str, allowed_host: str, allow_api_subdomain: bool) -> bool {
+    let u = try { http.parse_url(url.trim())? } catch { http.BadUrl { .. } => return false }
+    if !(u.scheme is .Https) || u.port != 443 { return false }
+    if u.host.eq_ignore_ascii_case(allowed_host) { return true }
+    allow_api_subdomain && u.host.eq_ignore_ascii_case("api.${allowed_host}")
+}
+
+priv fn hooks_resend_email_id_ok(id: str) -> bool {
+    if id.len() == 0 || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn hooks_handle_resend(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
+                            body_bytes: [u8], delivery_id: str, now_ms: u64) -> (u16, str, bool)
+    needs { provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
+    let root = std.json.decode_value_bytes(body_bytes, 64) ?? std.json.Value.Null
+    if !(root is .Object { .. }) { return (400, "{\"error\":\"invalid_json\"}", false) }
+    let kind = word(root, "type")
+    if kind != "email.received" {
+        return (200, "{\"ok\":true,\"ignored\":true}", false)
+    }
+    let data = field(root, "data")
+    if !(data is .Object { .. }) { return (400, "{\"error\":\"invalid_payload\"}", false) }
+    let email_id = word(data, "email_id")
+    if !hooks_resend_email_id_ok(email_id) { return (400, "{\"error\":\"invalid_email_id\"}", false) }
+
+    if api_key.len() > 0 {
+        let meta_url = "https://${HOOKS_RESEND_HOST}/emails/receiving/${email_id}"
+        let fetched: Result<Vec<u8>, u16> = try {
+            .Ok(provider.fetch_public_bytes(meta_url, api_key, "application/json", HOOKS_FETCH_JSON_MAX, 0)?)
+        } catch {
+            provider.ProviderError.Authorization => .Err(502u16)
+            _ => .Err(502u16)
+        }
+        match move fetched {
+            .Err(code) => return (code, "{\"error\":\"upstream_fetch_failed\"}", false)
+            .Ok(meta_bytes) => {
+                let mv: [u8] = meta_bytes.view_of()
+                let detail = std.json.decode_value_bytes(mv, 64) ?? std.json.Value.Null
+                if !(detail is .Object { .. }) { return (502, "{\"error\":\"upstream_invalid\"}", false) }
+                let raw_obj = field(detail, "raw")
+                let dl_url = word(raw_obj, "download_url")
+                if dl_url.starts_with("https://") {
+                    let raw_res: Result<Vec<u8>, u16> = try {
+                        .Ok(provider.fetch_public_bytes(dl_url, "", "message/rfc822, */*", HOOKS_FETCH_RAW_MAX, 1)?)
+                    } catch { _ => .Err(502u16) }
+                    if raw_res is .Ok(raw_bytes) {
+                        let rv: [u8] = raw_bytes.view_of()
+                        match hooks_ingest_raw(mut db, cfg, rv, "resend:${email_id}", word(detail, "from"), hooks_join_str_list(field(detail, "to")), "", now_ms) {
+                            .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+                            .Err(_) => ()
+                        }
+                    }
+                }
+                let (sender, addr) = hooks_split_mailbox(word(detail, "from"))
+                let dt = hooks_parse_date_ms(word(detail, "created_at"), now_ms.to_i64())
+                match hooks_ingest_structured(
+                    mut db, cfg, "resend:${email_id}", "", word(detail, "message_id"), [],
+                    sender, addr, hooks_join_str_list(field(detail, "to")), hooks_join_str_list(field(detail, "cc")),
+                    word(detail, "subject"), dt, word(detail, "text"), word(detail, "html"), "", now_ms
+                ) {
+                    .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+                    .Err(code) => return (code, "{\"error\":\"store_failed\"}", false)
+                }
+            }
+        }
+    }
+
+    // Without an API key, store the webhook metadata so the delivery is still visible.
+    let (sender, addr) = hooks_split_mailbox(word(data, "from"))
+    let dt = hooks_parse_date_ms(word(data, "created_at"), now_ms.to_i64())
+    let note = "(Message body not fetched: configure a Resend API key via `inboxctl hooks set-secret ${cfg.id} --api-key -`.)"
+    match hooks_ingest_structured(
+        mut db, cfg, "resend:${email_id}", "", word(data, "message_id"), [],
+        sender, addr, hooks_join_str_list(field(data, "to")), hooks_join_str_list(field(data, "cc")),
+        word(data, "subject"), dt, note, "", "", now_ms
+    ) {
+        .Ok(stored) => (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+        .Err(code) => (code, "{\"error\":\"store_failed\"}", false)
+    }
+}
+
+priv fn hooks_nightmail_refs(v: std.json.Value, in_reply: str) -> Vec<str> {
+    let refs: Vec<str> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } {
+                let r = hooks_strip_brackets(value)
+                if r != "" { refs.push(r) }
+            }
+        }
+    }
+    let ir = hooks_strip_brackets(in_reply)
+    if ir != "" && !refs.contains(ir) { refs.push(ir) }
+    refs
+}
+
+priv fn hooks_nightmail_addr_group(g: std.json.Value) -> (str, str) {
+    if g is .Str { value } { return hooks_split_mailbox(value) }
+    if !(g is .Object { .. }) { return ("", "") }
+    let direct_addr = word(g, "address")
+    if direct_addr != "" {
+        let nm = word(g, "name")
+        return (if nm != "" { nm } else { direct_addr.clone() }, direct_addr)
+    }
+    let addrs = field(g, "addresses")
+    if length(addrs) > 0 {
+        let first = wire_at(addrs, 0)
+        let addr = word(first, "address")
+        let nm = word(first, "name")
+        return (if nm != "" { nm } else { addr.clone() }, addr)
+    }
+    hooks_split_mailbox(word(g, "text"))
+}
+
+priv fn hooks_nightmail_list_group(g: std.json.Value) -> str {
+    if g is .Object { .. } {
+        let t = word(g, "text")
+        if t != "" { return t }
+        return hooks_join_str_list(field(g, "addresses"))
+    }
+    hooks_join_str_list(g)
+}
+
+priv fn hooks_fetch_nightmail_raw(cfg: HookConfig, api_key: str, raw_url: str) -> Option<Vec<u8>>
+    needs { provider.NativeMail, provider.MailWire, std.sys.Clock } {
+    if api_key.len() == 0 || !raw_url.starts_with("https://") { return .None }
+    let allowed = if cfg.api_host != "" { cfg.api_host.clone() } else { HOOKS_NIGHTMAIL_DEFAULT_HOST }
+    if !hooks_url_host_matches(raw_url, allowed, cfg.api_host == "") { return .None }
+    // Nightmail's /v1/inbound/messages/:id/raw replies 307 to a signed download URL;
+    // fetch_public_bytes strips Authorization before following the single redirect hop.
+    try {
+        .Some(provider.fetch_public_bytes(raw_url, api_key, "message/rfc822, */*", HOOKS_FETCH_RAW_MAX, 1)?)
+    } catch { _ => .None }
+}
+
+priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
+                               is_test_hdr: bool, body_bytes: [u8], delivery_id: str, now_ms: u64) -> (u16, str, bool)
+    needs { provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
+    if is_test_hdr { return (200, "{\"ok\":true,\"test\":true}", false) }
+    let root = std.json.decode_value_bytes(body_bytes, 64) ?? std.json.Value.Null
+    if !(root is .Object { .. }) { return (400, "{\"error\":\"invalid_json\"}", false) }
+
+    // 1. Nightmail `format: "inbound"` (`inbound.new` shape): `{ event: "email.received", email: { ... } }`
+    let ev_name = word(root, "event")
+    if ev_name != "" {
+        if ev_name != "email.received" { return (200, "{\"ok\":true,\"ignored\":true}", false) }
+        let email = field(root, "email")
+        if !(email is .Object { .. }) { return (400, "{\"error\":\"invalid_payload\"}", false) }
+        let parsed = field(email, "parsedData")
+        let spam_obj = field(email, "spam")
+        let mailbox = if hk_bool(spam_obj, "isJunk", false) { "junk" } else { "" }
+        let eid = word(email, "id")
+        let fb_id = if eid != "" { "nightmail:${eid}" } else { delivery_id.clone() }
+        let raw_str = word(parsed, "raw")
+        if raw_str.len() > 0 {
+            let rb: [u8] = raw_str
+            match hooks_ingest_raw(mut db, cfg, rb, fb_id, word(field(email, "from"), "text"), word(email, "recipient"), mailbox, now_ms) {
+                .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+                .Err(_) => ()
+            }
+        }
+        let raw_url = word(parsed, "rawUrl")
+        if hooks_fetch_nightmail_raw(cfg, api_key, raw_url) is .Some(raw_bytes) {
+            let rv: [u8] = raw_bytes.view_of()
+            match hooks_ingest_raw(mut db, cfg, rv, fb_id, word(field(email, "from"), "text"), word(email, "recipient"), mailbox, now_ms) {
+                .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+                .Err(_) => ()
+            }
+        }
+        let (sender, addr) = hooks_nightmail_addr_group(field(email, "from"))
+        let to_str = hooks_nightmail_list_group(field(email, "to"))
+        if to_str == "" { to_str = word(email, "recipient") }
+        let cc_str = hooks_nightmail_list_group(field(parsed, "cc"))
+        let date_str = word(parsed, "date")
+        if date_str == "" { date_str = word(email, "receivedAt") }
+        let dt = hooks_parse_date_ms(date_str, now_ms.to_i64())
+        let refs = hooks_nightmail_refs(field(parsed, "references"), word(parsed, "inReplyTo"))
+        let mid = word(email, "messageId")
+        match hooks_ingest_structured(
+            mut db, cfg, fb_id, word(email, "threadId"), mid, refs,
+            sender, addr, to_str, cc_str, word(email, "subject"), dt,
+            word(parsed, "textBody"), word(parsed, "htmlBody"), mailbox, now_ms
+        ) {
+            .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+            .Err(code) => return (code, "{\"error\":\"store_failed\"}", false)
+        }
+    }
+
+    // 2. Native Nightmail format: `{ id, type: "message.received", messageId, data: { raw?, rawUrl?, message?, junk? } }`
+    let kind = word(root, "type")
+    if kind != "message.received" { return (200, "{\"ok\":true,\"ignored\":true}", false) }
+    let data = field(root, "data")
+    if !(data is .Object { .. }) { return (200, "{\"ok\":true,\"ignored\":true}", false) }
+    let mailbox = if hk_bool(data, "junk", false) { "junk" } else { "" }
+    let mid_row = word(root, "messageId")
+    let fb_id = if mid_row != "" { "nightmail:${mid_row}" } else { delivery_id.clone() }
+    let raw_str = word(data, "raw")
+    if raw_str.len() > 0 {
+        let rb: [u8] = raw_str
+        match hooks_ingest_raw(mut db, cfg, rb, fb_id, "", hooks_join_str_list(field(data, "recipients")), mailbox, now_ms) {
+            .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+            .Err(_) => ()
+        }
+    }
+    let raw_url = word(data, "rawUrl")
+    if raw_url == "" && mid_row != "" && api_key.len() > 0 {
+        let host = if cfg.api_host != "" { cfg.api_host.clone() } else { HOOKS_NIGHTMAIL_DEFAULT_HOST }
+        if hooks_resend_email_id_ok(mid_row) {
+            raw_url = "https://${host}/v1/inbound/messages/${mid_row}/raw"
+        }
+    }
+    if hooks_fetch_nightmail_raw(cfg, api_key, raw_url) is .Some(raw_bytes) {
+        let rv: [u8] = raw_bytes.view_of()
+        match hooks_ingest_raw(mut db, cfg, rv, fb_id, "", hooks_join_str_list(field(data, "recipients")), mailbox, now_ms) {
+            .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+            .Err(_) => ()
+        }
+    }
+    let msg = field(data, "message")
+    if msg is .Object { .. } {
+        let (sender, addr) = hooks_nightmail_addr_group(field(msg, "from"))
+        let to_str = hooks_join_str_list(field(msg, "to"))
+        let cc_str = hooks_join_str_list(field(msg, "cc"))
+        let dt_val = field(msg, "receivedAt")
+        let dt: i64 = match dt_val {
+            .Number { value } => (std.num.parse_u64(value.text) ?? now_ms).to_i64()
+            .Str { value } => hooks_parse_date_ms(value, now_ms.to_i64())
+            _ => now_ms.to_i64()
+        }
+        let msg_id = word(msg, "id")
+        match hooks_ingest_structured(
+            mut db, cfg, if msg_id != "" { "nightmail:${msg_id}" } else { fb_id },
+            word(msg, "threadId"), "", [], sender, addr, to_str, cc_str,
+            word(msg, "subject"), dt, word(msg, "text"), word(msg, "html"), mailbox, now_ms
+        ) {
+            .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+            .Err(code) => return (code, "{\"error\":\"store_failed\"}", false)
+        }
+    }
+    (202, "{\"ok\":true,\"ignored\":true,\"reason\":\"no_body\"}", false)
+}
+
+priv fn hooks_handle_cloudflare(mut db: sqlite.Db, cfg: HookConfig, req: depot.HookRequest,
+                                body_bytes: [u8], delivery_id: str, now_ms: u64) -> (u16, str, bool)
+    needs { sqlite.SqliteSys } {
+    if body_bytes.len() == 0 { return (400, "{\"error\":\"empty_body\"}", false) }
+    if hooks_content_is_json(req.content_type) {
+        let root = std.json.decode_value_bytes(body_bytes, 64) ?? std.json.Value.Null
+        if !(root is .Object { .. }) { return (400, "{\"error\":\"invalid_json\"}", false) }
+        let env_from = word(root, "from")
+        if env_from == "" { env_from = req.crypt_from.clone() }
+        let env_to = hooks_join_str_list(field(root, "to"))
+        if env_to == "" { env_to = req.crypt_to.clone() }
+        let fb_id = word(root, "id")
+        if fb_id == "" { fb_id = delivery_id.clone() }
+        let raw_str = word(root, "raw")
+        if raw_str.len() > 0 {
+            let rb: [u8] = raw_str
+            return match hooks_ingest_raw(mut db, cfg, rb, fb_id, env_from, env_to, "", now_ms) {
+                .Ok(stored) => (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+                .Err(code) => (code, "{\"error\":\"invalid_mime\"}", false)
+            }
+        }
+        let raw_b64 = word(root, "raw_base64")
+        if raw_b64.len() > 0 {
+            let dec: buf<u8> = std.buf.new<u8>()
+            let dn: u64 = try {
+                let b: [u8] = raw_b64
+                std.enc.base64_decode(b, std.enc.Base64.Standard, mut dec)?
+            } catch { std.Malformed { .. } => return (400, "{\"error\":\"invalid_base64\"}", false) }
+            let ds: [u8] = std.buf.slice<u8>(dec, 0, dn)
+            return match hooks_ingest_raw(mut db, cfg, ds, fb_id, env_from, env_to, "", now_ms) {
+                .Ok(stored) => (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+                .Err(code) => (code, "{\"error\":\"invalid_mime\"}", false)
+            }
+        }
+        let (sender, addr) = hooks_split_mailbox(env_from)
+        let dt = hooks_parse_date_ms(word(root, "date"), now_ms.to_i64())
+        return match hooks_ingest_structured(
+            mut db, cfg, fb_id, word(root, "thread_id"), word(root, "message_id"), [],
+            sender, addr, env_to, hooks_join_str_list(field(root, "cc")),
+            word(root, "subject"), dt, word(root, "text"), word(root, "html"), "", now_ms
+        ) {
+            .Ok(stored) => (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+            .Err(code) => (code, "{\"error\":\"store_failed\"}", false)
+        }
+    }
+    match hooks_ingest_raw(mut db, cfg, body_bytes, delivery_id, req.crypt_from, req.crypt_to, "", now_ms) {
+        .Ok(stored) => (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+        .Err(code) => (code, "{\"error\":\"invalid_mime\"}", false)
+    }
+}
+
+/// Verify and ingest one incoming `POST /hooks/<provider>/<id>` request on the SQLite owner.
+/// Returns `(http_status, json_body, changed)`.
+pub fn hooks_handle(mut db: sqlite.Db, profile_dir: str, req: depot.HookRequest) -> (u16, str, bool)
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time, std.sys.Fs }
+    fails { sqlite.SqliteError } {
+    if profile_dir.len() == 0 { return (404, "{\"error\":\"not_found\"}", false) }
+    let file = hooks_load(profile_dir)
+    let found: Option<HookConfig> = .None
+    for h in file.hooks {
+        if h.id == req.id && h.provider == req.provider {
+            found = .Some(h.clone())
+            break
+        }
+    }
+    let .Some(cfg) = found else { return (404, "{\"error\":\"not_found\"}", false) }
+    if !cfg.enabled || !cfg.has_secret { return (401, "{\"error\":\"unauthorized\"}", false) }
+    let .Some((secret, api_key)) = hooks_secret_load(profile_dir, cfg.id) else {
+        return (401, "{\"error\":\"unauthorized\"}", false)
+    }
+    if secret.len() == 0 { return (401, "{\"error\":\"unauthorized\"}", false) }
+
+    let now_ms = wall_ms()
+    let now_s = now_ms / 1000
+    let body_view: [u8] = req.body.view_of()
+    let verified = false
+    let delivery_id = ""
+
+    if cfg.provider == "resend" {
+        if req.svix_signature.len() > 0 {
+            verified = hooks_verify_standard_webhooks(secret, req.svix_id, req.svix_timestamp, req.svix_signature, body_view, now_s)
+            delivery_id = req.svix_id.clone()
+        } else if req.webhook_signature.len() > 0 {
+            verified = hooks_verify_standard_webhooks(secret, req.webhook_id, req.webhook_timestamp, req.webhook_signature, body_view, now_s)
+            delivery_id = req.webhook_id.clone()
+        }
+    } else if cfg.provider == "nightmail" {
+        verified = hooks_verify_standard_webhooks(secret, req.webhook_id, req.webhook_timestamp, req.webhook_signature, body_view, now_s)
+        delivery_id = req.webhook_id.clone()
+    } else if cfg.provider == "cloudflare" {
+        if req.webhook_signature.len() > 0 && secret.starts_with("whsec_") {
+            verified = hooks_verify_standard_webhooks(secret, req.webhook_id, req.webhook_timestamp, req.webhook_signature, body_view, now_s)
+            delivery_id = req.webhook_id.clone()
+        } else if req.authorization.len() > 0 {
+            verified = hooks_verify_bearer(req.authorization, secret)
+            delivery_id = req.crypt_id.clone()
+        }
+    }
+    if !verified { return (401, "{\"error\":\"unauthorized\"}", false) }
+
+    if delivery_id != "" && !hooks_claim_delivery(mut db, cfg.id, delivery_id, now_ms)? {
+        return (200, "{\"ok\":true,\"duplicate\":true}", false)
+    }
+    let (status, resp, changed) = if cfg.provider == "resend" {
+        hooks_handle_resend(mut db, cfg, api_key, body_view, delivery_id, now_ms)
+    } else if cfg.provider == "nightmail" {
+        let is_test = req.nightmail_test.eq_ignore_ascii_case("true")
+        hooks_handle_nightmail(mut db, cfg, api_key, is_test, body_view, delivery_id, now_ms)
+    } else {
+        hooks_handle_cloudflare(mut db, cfg, req, body_view, delivery_id, now_ms)
+    }
+    // Release the dedupe claim on transient 5xx so the provider's retry is not swallowed.
+    if status >= 500 && delivery_id != "" {
+        hooks_unclaim_delivery(mut db, cfg.id, delivery_id)?
+    }
+    (status, resp, changed)
+}
+
+/// Minimal Cloudflare Email Worker script that streams `message.raw` into a Crypt hook.
+pub fn hooks_worker_snippet(url: str) -> str {
+    "// Cloudflare Email Worker — set secrets:
+//   wrangler secret put CRYPT_HOOK_URL    # ${url}
+//   wrangler secret put CRYPT_HOOK_SECRET # token printed when creating the hook
+export default {
+  async email(message, env) {
+    const res = await fetch(env.CRYPT_HOOK_URL, {
+      method: \"POST\",
+      headers: {
+        \"Authorization\": `Bearer $${env.CRYPT_HOOK_SECRET}`,
+        \"Content-Type\": \"message/rfc822\",
+        \"X-Crypt-From\": message.from,
+        \"X-Crypt-To\": message.to,
+      },
+      body: message.raw,
+    });
+    if (!res.ok) throw new Error(`Crypt webhook failed: $${res.status}`);
+  },
+};"
+}

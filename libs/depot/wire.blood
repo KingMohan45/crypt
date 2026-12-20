@@ -12,7 +12,7 @@ namespace depot
 pub const PROTOCOL: u64 = 1
 
 /// What `hello` and `/api/info` call this build.
-pub const VERSION: str = "0.2.1"
+pub const VERSION: str = "0.2.2"
 
 /// The largest message either side takes: a WebSocket message or a `/api/command` body.
 pub const FRAME_LIMIT: u64 = 33_554_432
@@ -97,12 +97,33 @@ fn part_request(command: str) -> PartRequest fails { std.json.Bad } {
     part
 }
 
+/// One incoming HTTP webhook request (`POST /hooks/<provider>/<id>`) with exact raw body bytes
+/// and extracted authentication/signature headers.
+pub struct HookRequest {
+    provider: str = ""
+    id: str = ""
+    content_type: str = ""
+    authorization: str = ""
+    webhook_id: str = ""
+    webhook_timestamp: str = ""
+    webhook_signature: str = ""
+    svix_id: str = ""
+    svix_timestamp: str = ""
+    svix_signature: str = ""
+    crypt_from: str = ""
+    crypt_to: str = ""
+    crypt_id: str = ""
+    nightmail_test: str = ""
+    body: Vec<u8> = []
+}
+
 /// One request waiting for the engine: the client's own id and the command's raw JSON.
 pub struct Ask {
-    /// Set only by the service loop. Neither field is decoded from requests.
+    /// Set only by the service loop. None of these internal fields is decoded from requests.
     resume: i64 = 0
     part: PartRequest = .Other
     abandon: bool = false
+    hook: Option<HookRequest> = .None
     id: u64 = 0
     command: str
     key: str = ""

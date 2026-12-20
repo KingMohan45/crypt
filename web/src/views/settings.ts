@@ -209,7 +209,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
     el(
       "div",
       { class: "settings-footer" },
-      el("span", { class: "settings-version" }, `Crypt ${state.info?.version ?? "0.2.1"}`),
+      el("span", { class: "settings-version" }, `Crypt ${state.info?.version ?? "0.2.2"}`),
       el(
         "button",
         {

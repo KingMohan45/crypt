@@ -1,0 +1,445 @@
+/// Background RFC 2177 IMAP IDLE watcher supervisor for instant mail arrival on IMAP accounts
+/// (including Outlook XOAUTH2, iCloud, Fastmail, Nightmail, and standard IMAPS servers).
+///
+/// Design:
+/// - Runs a fixed 8-slot pool of OS-blocked watcher tasks under one supervisor task so startup
+///   never spawns unbounded threads and unassigned slots sleep with zero CPU/network usage.
+/// - Each assigned slot keeps one read-only `EXAMINE` + `IDLE` session on the account's inbox,
+///   re-issuing `DONE` + `IDLE` every 14 minutes (well under RFC 2177's 29-minute limit and
+///   typical NAT/Exchange idle drops) and polling the TLS socket in 500 ms slices so shutdown,
+///   sign-out, and OAuth token updates take effect within half a second.
+/// - Never touches SQLite or prints credentials. When untagged mailbox activity arrives, it
+///   coalesces bursts for 250 ms, posts `IdleEvent.Changed`, and nudges either the desktop UI
+///   (`MailEvent.IdleNudge` + `MailWake.post`) or the `--serve` loop (`u8` nudge channel).
+/// - Servers that do not advertise `IDLE` (or reject it) or fail auth stay quiet until the
+///   account's spec changes (e.g. token refresh or re-sign-in), falling back to normal polling.
+namespace crypt
+
+pub const IDLE_MAX_ACCOUNTS: u64 = 8
+/// Re-issue DONE + IDLE every 14 minutes to stay beneath NAT and Exchange/Dovecot drops.
+const IDLE_REFRESH_NS: u64 = 840_000_000_000
+/// Read-wait slice so control messages (stop, sign-out, token update) wake promptly.
+const IDLE_SLICE_MS: u64 = 500
+/// Coalesce burst arrivals before re-entering IDLE.
+const IDLE_COALESCE_NS: u64 = 250_000_000
+/// Staying cleanly in IDLE at least this long resets reconnect backoff.
+const IDLE_STEADY_NS: u64 = 60_000_000_000
+/// Extra backoff when a server reports throttling or a connection limit.
+const IDLE_THROTTLE_MS: u64 = 300_000
+
+@derive(Clone, Eq)
+pub struct IdleSpec {
+    account: str
+    host: str
+    port: u16
+    username: str
+    secret: str
+    oauth: bool
+    folder: str
+}
+
+pub enum IdleCtl {
+    Sync { enabled: bool, specs: Vec<IdleSpec> }
+}
+
+pub enum IdleEvent {
+    Changed { account: str }
+    Active { account: str, active: bool }
+}
+
+@derive(Clone)
+priv enum IdleCmd {
+    Watch { spec: IdleSpec }
+    Stop
+}
+
+/// Mailbox-owner-side cache for avoiding redundant `IdleCtl.Sync` pushes.
+pub struct IdleState {
+    enabled: bool = false
+    specs: Vec<IdleSpec> = []
+}
+
+priv fn idle_specs_same(a: Vec<IdleSpec>, b: Vec<IdleSpec>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn idle_collect_specs(logins: Vec<SignIn>) -> Vec<IdleSpec> {
+    let out: Vec<IdleSpec> = []
+    for login in logins {
+        if out.len() >= IDLE_MAX_ACCOUNTS { break }
+        if login.kind != "imap" || login.account == "" || login.host == "" || login.port == 0 ||
+            login.username == "" || login.secret == "" {
+            continue
+        }
+        let folder = if login.folder != "" { login.folder.clone() } else { "INBOX" }
+        out.push(IdleSpec {
+            account: login.account.clone(),
+            host: login.host.clone(),
+            port: login.port,
+            username: login.username.clone(),
+            secret: login.secret.clone(),
+            oauth: login.oauth,
+            folder,
+        })
+    }
+    out
+}
+
+/// Push the current active IMAP session set to `idle_supervisor` whenever it changes.
+pub fn idle_reconcile(mut state: IdleState, ctl: std.sync.Sink<IdleCtl>, logins: Vec<SignIn>, enabled: bool) {
+    let specs: Vec<IdleSpec> = if enabled { idle_collect_specs(logins) } else { [] }
+    if state.enabled == enabled && idle_specs_same(state.specs, specs) { return }
+    state.enabled = enabled
+    state.specs = specs.clone()
+    let _ = ctl.try_send(.Sync { enabled, specs })
+}
+
+/// Drain pending IDLE watcher events into `sched`. Returns `true` if any account was nudged.
+pub fn idle_drain(ev: std.sync.Channel<IdleEvent>, mut sched: AutoSync, now_ms: u64) -> bool {
+    let nudged = false
+    loop {
+        match ev.try_recv() {
+            .Ok(item) => match move item {
+                .Changed { account } => {
+                    autosync_nudge(mut sched, account)
+                    nudged = true
+                }
+                .Active { account, active } => {
+                    autosync_set_idle_active(mut sched, account, active, now_ms)
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    nudged
+}
+
+priv fn idle_backoff_ms(attempt: u32) -> u64 {
+    match attempt {
+        0 | 1 => 5_000
+        2 => 15_000
+        3 => 30_000
+        4 => 60_000
+        5 => 120_000
+        _ => 300_000
+    }
+}
+
+priv fn idle_sleep_check(cmd_rx: std.sync.Channel<IdleCmd>, total_ms: u64, mut pending: Option<IdleCmd>) -> bool
+    needs { std.sys.Sleep } {
+    let slept: u64 = 0
+    while slept < total_ms {
+        match cmd_rx.try_recv() {
+            .Ok(c) => { pending = .Some(c.clone()); return false }
+            .Err(.Closed) => { pending = .Some(.Stop); return false }
+            .Err(.Empty) => ()
+        }
+        let step: u64 = if total_ms - slept > IDLE_SLICE_MS { IDLE_SLICE_MS } else { total_ms - slept }
+        std.sys.Sleep.sleep(step * 1_000_000)
+        slept += step
+    }
+    true
+}
+
+priv fn idle_poll_cmd(cmd_rx: std.sync.Channel<IdleCmd>, mut pending: Option<IdleCmd>) -> bool {
+    let interrupted = false
+    loop {
+        match cmd_rx.try_recv() {
+            .Ok(c) => { pending = .Some(c.clone()); interrupted = true }
+            .Err(.Closed) => { pending = .Some(.Stop); return true }
+            .Err(.Empty) => return interrupted
+        }
+    }
+}
+
+priv fn idle_notify_changed(account: str, ev_tx: std.sync.Sink<IdleEvent>,
+                            mail_tx: std.sync.Sink<MailEvent>, nudge_tx: std.sync.Sink<u8>, host: u64)
+    needs { MailWake } {
+    let _ = ev_tx.try_send(.Changed { account: account.clone() })
+    let _ = nudge_tx.try_send(1u8)
+    if host != 0 {
+        let _ = mail_tx.try_send(.IdleNudge)
+        let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0)
+    }
+}
+
+priv fn idle_pick_folder(link: provider.ImapLink, want: str) -> str {
+    for folder in link.folders() {
+        if !provider.imap_folder_selectable(folder) { continue }
+        let role = provider.imap_folder_role(folder)
+        if folder.name == want || (role is .Inbox && want.eq_ignore_ascii_case("INBOX")) {
+            return folder.name.clone()
+        }
+    }
+    want.clone()
+}
+
+/// Outcome of one connected IDLE attempt.
+@derive(Copy, Eq)
+priv enum IdleStop {
+    Interrupted
+    Retry
+    Throttled
+    Park
+}
+
+priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pending: Option<IdleCmd>,
+                      ev_tx: std.sync.Sink<IdleEvent>, mail_tx: std.sync.Sink<MailEvent>,
+                      nudge_tx: std.sync.Sink<u8>, host: u64, mut steady: bool) -> IdleStop
+    needs { provider.MailWire, MailWake, std.sys.Clock, std.sys.Sleep } {
+    let server = provider.MailServer { host: spec.host.clone(), port: spec.port }
+    let auth = login_auth(spec.username, spec.secret, spec.oauth)
+    let wire = provider.WireLimits { connect_ms: 10_000, write_ms: 15_000, idle_ms: 20_000, total_ms: 40_000 }
+    let link = try {
+        provider.imap_open(server, auth, wire, provider.ImapLimits {})?
+    } catch {
+        provider.ProviderError.Authorization => return .Park
+        provider.ProviderError.Refused | provider.ProviderError.Limit => return .Throttled
+        provider.ProviderError.Tls => return .Park
+        _ => return .Retry
+    }
+    defer provider.ImapLink.close(move link)
+
+    if idle_poll_cmd(cmd_rx, mut pending) { return .Interrupted }
+    if !link.advertises("IDLE") { return .Park }
+
+    let mailbox = idle_pick_folder(link, spec.folder)
+    let selected = try {
+        let _ = link.select_readonly(mailbox)?
+        true
+    } catch {
+        provider.ProviderError.Authorization => return .Park
+        provider.ProviderError.Refused | provider.ProviderError.Limit => return .Throttled
+        _ => false
+    }
+    if !selected { return .Retry }
+
+    let connected_ns = std.sys.Clock.now()
+    let announced = false
+    let outcome: IdleStop = loop {
+        if idle_poll_cmd(cmd_rx, mut pending) { break .Interrupted }
+        let entered = try {
+            link.idle_begin()?
+            true
+        } catch {
+            provider.ProviderError.Unsupported => break .Park
+            provider.ProviderError.Authorization => break .Park
+            provider.ProviderError.Refused | provider.ProviderError.Limit => break .Throttled
+            _ => false
+        }
+        if !entered { break .Retry }
+        if !announced {
+            announced = true
+            let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: true })
+        }
+        let refresh_at = std.sys.Clock.now() + IDLE_REFRESH_NS
+        let inner: IdleStop = loop {
+            if idle_poll_cmd(cmd_rx, mut pending) { break .Interrupted }
+            let now = std.sys.Clock.now()
+            if now >= connected_ns + IDLE_STEADY_NS { steady = true }
+            if now >= refresh_at {
+                // Cleanly cycle DONE + IDLE before NAT or server timeout.
+                let ok = try { link.idle_end()?; true } catch { _ => false }
+                if ok { break .Retry } else {
+                    if announced { let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false }) }
+                    return .Retry
+                }
+            }
+            let event = try {
+                link.idle_poll(IDLE_SLICE_MS)?
+            } catch {
+                provider.ProviderError.Authorization => break .Park
+                provider.ProviderError.Refused | provider.ProviderError.Limit => break .Throttled
+                _ => {
+                    if announced { let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false }) }
+                    return .Retry
+                }
+            }
+            match event {
+                .Timeout => ()
+                .Ended => {
+                    break .Retry
+                }
+                .Changed => {
+                    let ended_ok = try { link.idle_end()?; true } catch { _ => false }
+                    idle_notify_changed(spec.account, ev_tx, mail_tx, nudge_tx, host)
+                    if !ended_ok {
+                        if announced { let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false }) }
+                        return .Retry
+                    }
+                    std.sys.Sleep.sleep(IDLE_COALESCE_NS)
+                    break .Retry
+                }
+            }
+        }
+        if inner == .Interrupted {
+            let _ = try link.idle_end()
+            break .Interrupted
+        }
+        if inner == .Park || inner == .Throttled {
+            break inner
+        }
+        if !link.alive() { break .Retry }
+    }
+    if announced {
+        let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false })
+    }
+    outcome
+}
+
+priv fn idle_slot_worker(cmd_rx: std.sync.Channel<IdleCmd>, ev_tx: std.sync.Sink<IdleEvent>,
+                         mail_tx: std.sync.Sink<MailEvent>, nudge_tx: std.sync.Sink<u8>, host: u64)
+    needs { provider.NativeMail, MailWake, std.sys.Clock, std.sys.Sleep } {
+    provide { provider.NativeMailWire } {
+        let current: Option<IdleSpec> = .None
+        let parked = false
+        let attempt: u32 = 0
+        let pending: Option<IdleCmd> = .None
+        loop {
+            if pending is .None && (current is .None || parked) {
+                if cmd_rx.is_closed() { break }
+                let got = try { cmd_rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+                pending = .Some(move got)
+            }
+            let _ = idle_poll_cmd(cmd_rx, mut pending)
+            if std.mem.replace(mut pending, .None) is .Some(cmd) {
+                match move cmd {
+                    .Stop => {
+                        current = .None
+                        parked = false
+                        attempt = 0
+                    }
+                    .Watch { spec } => {
+                        let same = if current is .Some(old) { old == spec } else { false }
+                        if !same {
+                            current = .Some(move spec)
+                            parked = false
+                            attempt = 0
+                        }
+                    }
+                }
+            }
+            if cmd_rx.is_closed() { break }
+            let .Some(spec) = current.clone() else { continue }
+            if parked { continue }
+            let steady = false
+            let stop = idle_run_once(spec, cmd_rx, mut pending, ev_tx, mail_tx, nudge_tx, host, mut steady)
+            if steady { attempt = 0 }
+            match stop {
+                .Interrupted => ()
+                .Park => { parked = true }
+                .Throttled => {
+                    attempt += 1
+                    let _ = idle_sleep_check(cmd_rx, IDLE_THROTTLE_MS, mut pending)
+                }
+                .Retry => {
+                    attempt += 1
+                    let delay = idle_backoff_ms(attempt)
+                    let _ = idle_sleep_check(cmd_rx, delay, mut pending)
+                }
+            }
+        }
+    }
+    cmd_rx.close()
+}
+
+priv fn idle_send_slot(s0: std.sync.Sink<IdleCmd>, s1: std.sync.Sink<IdleCmd>, s2: std.sync.Sink<IdleCmd>, s3: std.sync.Sink<IdleCmd>,
+                       s4: std.sync.Sink<IdleCmd>, s5: std.sync.Sink<IdleCmd>, s6: std.sync.Sink<IdleCmd>, s7: std.sync.Sink<IdleCmd>,
+                       idx: u64, move cmd: IdleCmd) {
+    match idx {
+        0 => { let _ = s0.try_send(move cmd) }
+        1 => { let _ = s1.try_send(move cmd) }
+        2 => { let _ = s2.try_send(move cmd) }
+        3 => { let _ = s3.try_send(move cmd) }
+        4 => { let _ = s4.try_send(move cmd) }
+        5 => { let _ = s5.try_send(move cmd) }
+        6 => { let _ = s6.try_send(move cmd) }
+        _ => { let _ = s7.try_send(move cmd) }
+    }
+}
+
+/// Long-lived supervisor task managing up to `IDLE_MAX_ACCOUNTS` IMAP IDLE worker slots.
+/// Exits cleanly once `ctl` is closed.
+pub fn idle_supervisor(ctl: std.sync.Channel<IdleCtl>, ev_tx: std.sync.Sink<IdleEvent>,
+                       mail_tx: std.sync.Sink<MailEvent>, nudge_tx: std.sync.Sink<u8>, host: u64)
+    needs { provider.NativeMail, MailWake, std.tasks.Tasks, std.sys.Clock, std.sys.Sleep } {
+    let c0 = std.sync.Channel.new<IdleCmd>(16); let s0 = c0.sink()
+    let c1 = std.sync.Channel.new<IdleCmd>(16); let s1 = c1.sink()
+    let c2 = std.sync.Channel.new<IdleCmd>(16); let s2 = c2.sink()
+    let c3 = std.sync.Channel.new<IdleCmd>(16); let s3 = c3.sink()
+    let c4 = std.sync.Channel.new<IdleCmd>(16); let s4 = c4.sink()
+    let c5 = std.sync.Channel.new<IdleCmd>(16); let s5 = c5.sink()
+    let c6 = std.sync.Channel.new<IdleCmd>(16); let s6 = c6.sink()
+    let c7 = std.sync.Channel.new<IdleCmd>(16); let s7 = c7.sink()
+    let e0 = ev_tx.share(); let m0 = mail_tx.share(); let n0 = nudge_tx.share()
+    let e1 = ev_tx.share(); let m1 = mail_tx.share(); let n1 = nudge_tx.share()
+    let e2 = ev_tx.share(); let m2 = mail_tx.share(); let n2 = nudge_tx.share()
+    let e3 = ev_tx.share(); let m3 = mail_tx.share(); let n3 = nudge_tx.share()
+    let e4 = ev_tx.share(); let m4 = mail_tx.share(); let n4 = nudge_tx.share()
+    let e5 = ev_tx.share(); let m5 = mail_tx.share(); let n5 = nudge_tx.share()
+    let e6 = ev_tx.share(); let m6 = mail_tx.share(); let n6 = nudge_tx.share()
+    let e7 = ev_tx.share(); let m7 = mail_tx.share(); let n7 = nudge_tx.share()
+
+    scope(max_concurrency = 9) {
+        let w0 = fork { idle_slot_worker(c0, e0, m0, n0, host) }
+        let w1 = fork { idle_slot_worker(c1, e1, m1, n1, host) }
+        let w2 = fork { idle_slot_worker(c2, e2, m2, n2, host) }
+        let w3 = fork { idle_slot_worker(c3, e3, m3, n3, host) }
+        let w4 = fork { idle_slot_worker(c4, e4, m4, n4, host) }
+        let w5 = fork { idle_slot_worker(c5, e5, m5, n5, host) }
+        let w6 = fork { idle_slot_worker(c6, e6, m6, n6, host) }
+        let w7 = fork { idle_slot_worker(c7, e7, m7, n7, host) }
+
+        let assigned: Vec<str> = ["", "", "", "", "", "", "", ""]
+        loop {
+            let msg = try { ctl.recv()? } catch { std.sync.ChannelClosed {} => break }
+            let .Sync { enabled, specs } = move msg
+            let want: Vec<IdleSpec> = if enabled { specs } else { [] }
+            // Stop slots whose account is no longer wanted.
+            for slot in 0..IDLE_MAX_ACCOUNTS {
+                let acct = assigned[slot]
+                if acct == "" { continue }
+                let keep = false
+                for sp in want {
+                    if sp.account == acct { keep = true; break }
+                }
+                if !keep {
+                    assigned[slot] = ""
+                    idle_send_slot(s0, s1, s2, s3, s4, s5, s6, s7, slot, .Stop)
+                }
+            }
+            // Assign or update wanted accounts, keeping existing slots stable.
+            for sp in want {
+                let slot: u64 = IDLE_MAX_ACCOUNTS
+                for k in 0..IDLE_MAX_ACCOUNTS {
+                    if assigned[k] == sp.account { slot = k; break }
+                }
+                if slot == IDLE_MAX_ACCOUNTS {
+                    for k in 0..IDLE_MAX_ACCOUNTS {
+                        if assigned[k] == "" { slot = k; break }
+                    }
+                }
+                if slot < IDLE_MAX_ACCOUNTS {
+                    assigned[slot] = sp.account.clone()
+                    idle_send_slot(s0, s1, s2, s3, s4, s5, s6, s7, slot, .Watch { spec: sp.clone() })
+                }
+            }
+        }
+
+        s0.close(); s1.close(); s2.close(); s3.close(); s4.close(); s5.close(); s6.close(); s7.close()
+        let _ = w0.join(); let _ = w1.join(); let _ = w2.join(); let _ = w3.join()
+        let _ = w4.join(); let _ = w5.join(); let _ = w6.join(); let _ = w7.join()
+    }
+    s0.release(); s1.release(); s2.release(); s3.release(); s4.release(); s5.release(); s6.release(); s7.release()
+    let _ = std.sync.Channel.into_vec(move c0); let _ = std.sync.Channel.into_vec(move c1)
+    let _ = std.sync.Channel.into_vec(move c2); let _ = std.sync.Channel.into_vec(move c3)
+    let _ = std.sync.Channel.into_vec(move c4); let _ = std.sync.Channel.into_vec(move c5)
+    let _ = std.sync.Channel.into_vec(move c6); let _ = std.sync.Channel.into_vec(move c7)
+    e0.release(); e1.release(); e2.release(); e3.release(); e4.release(); e5.release(); e6.release(); e7.release()
+    m0.release(); m1.release(); m2.release(); m3.release(); m4.release(); m5.release(); m6.release(); m7.release()
+    n0.release(); n1.release(); n2.release(); n3.release(); n4.release(); n5.release(); n6.release(); n7.release()
+}

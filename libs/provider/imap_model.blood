@@ -195,7 +195,20 @@ pub enum ImapCommandKind {
     Append
     /// UID EXPUNGE of one UID (`ImapSession.uid_expunge`).
     Expunge
+    /// RFC 2177 IDLE.
+    Idle
     Logout
+}
+
+/// Outcome of one RFC 2177 IDLE wait slice (`ImapLink.idle_poll`).
+@derive(Copy, Eq, Show)
+pub enum ImapIdleEvent {
+    /// No mailbox change arrived before the slice timeout; the session remains in IDLE.
+    Timeout
+    /// Untagged mailbox activity arrived (EXISTS, EXPUNGE, VANISHED, FETCH, or nonzero RECENT).
+    Changed
+    /// The server finished IDLE with a tagged reply on its own.
+    Ended
 }
 
 /// What one finished command produced. The session fills only the fields its kind has.

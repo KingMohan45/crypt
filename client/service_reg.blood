@@ -21,6 +21,10 @@ pub struct ServiceReg {
     pid: u32 = 0
     /// 43 base64url characters of 32 random bytes.
     secret: str = ""
+    /// Optional loopback URL of the dedicated hooks-only listener.
+    hooks_url: str = ""
+    /// Optional public OpenTunnel base URL for incoming webhooks.
+    tunnel_url: str = ""
 }
 
 /// Result of probing `GET /api/info` on a registered service.
@@ -74,7 +78,7 @@ pub fn svc_ws_endpoint(url: str) -> Option<str> {
 }
 
 /// Writes `<profile_dir>/service.json` atomically with mode 0600 and returns the registration.
-pub fn svc_register(profile_dir: str, version: str, url: str, secret: str) -> Option<ServiceReg>
+pub fn svc_register(profile_dir: str, version: str, url: str, secret: str, hooks_url: str, tunnel_url: str) -> Option<ServiceReg>
     needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
     if profile_dir.len() == 0 || svc_url_port(url) is .None || !depot.grant_shaped(secret) { return .None }
     let id = svc_new_id()?
@@ -85,6 +89,8 @@ pub fn svc_register(profile_dir: str, version: str, url: str, secret: str) -> Op
         url: url.clone(),
         pid: std.sys.Process.pid(),
         secret: secret.clone(),
+        hooks_url: hooks_url.clone(),
+        tunnel_url: tunnel_url.clone(),
     }
     let out = post.Out.new()
     out.obj()
@@ -94,6 +100,8 @@ pub fn svc_register(profile_dir: str, version: str, url: str, secret: str) -> Op
     out.field_text("url", reg.url)
     out.field_uint("pid", reg.pid.to_u64())
     out.field_text("secret", reg.secret)
+    if reg.hooks_url.len() > 0 { out.field_text("hooks_url", reg.hooks_url) }
+    if reg.tunnel_url.len() > 0 { out.field_text("tunnel_url", reg.tunnel_url) }
     out.end_obj()
     if !fs_write_atomic_0600(svc_path(profile_dir), out.finish()) { return .None }
     .Some(reg)
@@ -122,7 +130,9 @@ pub fn svc_read_file(profile_dir: str) -> Option<ServiceReg> needs { std.sys.Fs 
     let secret = wire_string(field(root, "secret"))
     if id.len() == 0 || url.len() == 0 || pid64 == 0 || pid64 > 2_147_483_647 { return .None }
     if svc_url_port(url) is .None || !depot.grant_shaped(secret) { return .None }
-    .Some(ServiceReg { id, version, protocol, url, pid: pid64.to_u32(), secret })
+    let hooks_url = wire_string(field(root, "hooks_url"))
+    let tunnel_url = wire_string(field(root, "tunnel_url"))
+    .Some(ServiceReg { id, version, protocol, url, pid: pid64.to_u32(), secret, hooks_url, tunnel_url })
 }
 
 /// Checks whether `pid` currently names a live process via `kill(pid, 0)`.

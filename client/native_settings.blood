@@ -15,6 +15,8 @@ pub shareable extern service NativeBg {
     fn login_status() -> u64 = "blood_crypt_login_status"
     fn login_set(enabled: u64) -> u64 = "blood_crypt_login_set"
     fn contacts_lookup(email: [u8], mut name: [u8], mut img: [u8]) -> u64 = "blood_crypt_contacts_lookup"
+    fn contacts_dump(mut out: [u8]) -> u64 = "blood_crypt_contacts_dump"
+    fn contacts_save(name: [u8], email: [u8], phone: [u8], org: [u8]) -> u64 = "blood_crypt_contacts_save"
 }
 
 @derive(Clone)
@@ -49,6 +51,8 @@ pub enum NativeJob {
         use_contacts: bool
         use_gravatar: bool
     }
+    ContactSave { name: str, email: str, phone: str, org: str }
+    ContactDumpMac
 }
 
 pub enum NativeReply {
@@ -56,6 +60,8 @@ pub enum NativeReply {
     LoginSet { code: u64, status: u64 }
     Update { result: UpdateResult }
     Face { email: str, name: str, bytes: Vec<u8>, source: u8 }
+    ContactSavedMac { code: u64 }
+    ContactDumpedMac { vcard: str }
 }
 
 pub struct NativeState {
@@ -476,6 +482,18 @@ pub fn native_turn(mut s: Shell, mut sh: ui.WindowShell, ntx: std.sync.Sink<Nati
                     .Face { email, name, bytes, source } => {
                         let _ = face_apply(mut s.native.faces, email, name, bytes, source, mut sh)
                     }
+                    .ContactSavedMac { code } => {
+                        if code == 1 { s.say("Saved to Crypt and Apple Contacts", .Quiet, "", .Nothing, 3000) }
+                        else if code == 2 { s.say("Updated in Crypt and Apple Contacts", .Quiet, "", .Nothing, 3000) }
+                        else { s.say("Saved in Crypt (Apple Contacts unavailable)", .Quiet, "", .Nothing, 3500) }
+                    }
+                    .ContactDumpedMac { vcard } => {
+                        if vcard.len() == 0 {
+                            s.say("No contacts found in Apple Contacts.", .Quiet, "", .Nothing, 3500)
+                        } else {
+                            request(mut s, .ImportVcard { vcard, source: "macos" })
+                        }
+                    }
                 }
                 changed = true
             }
@@ -531,6 +549,12 @@ pub fn native_worker(rx: std.sync.Channel<NativeJob>, tx: std.sync.Sink<NativeRe
                     }
                 }
                 NativeReply.Face { email, name: found_name, bytes: move found_bytes, source }
+            }
+            .ContactSave { name, email, phone, org } => {
+                NativeReply.ContactSavedMac { code: contacts_save_macos(name, email, phone, org) }
+            }
+            .ContactDumpMac => {
+                NativeReply.ContactDumpedMac { vcard: contacts_dump_macos_vcard() ?? "" }
             }
         }
         if tx.send(move reply) is .Err(_) { break }

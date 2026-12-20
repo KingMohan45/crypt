@@ -588,12 +588,26 @@ pub fn in_people(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: 
             FROM people WHERE instr(lower(name), ?1) > 0 OR instr(address, ?1) > 0
             ORDER BY written DESC, activity DESC, address LIMIT ?2")?
         defer { let _ = try st.close() }
-        bind(mut st, [.Text(query), .UInt(limit)])?
+        bind(mut st, [.Text(query.clone()), .UInt(limit)])?
         while st.step()? {
             let address: str = st.text(1)?
             let written: bool = st.int(2)? > 0
             if written { wanted.push(address.clone()) }
             hits.push(in_Hit { name: st.text(0)?, address, written, seen: st.int(3)? })
+        }
+    }
+    for pair in ct_search_emails(mut db, query, limit)? {
+        let (cname, caddr) = pair
+        let exists = false
+        for i in 0..hits.len() {
+            if hits[i].address == caddr {
+                if cname.len() > 0 { hits[i].name = cname.clone() }
+                exists = true
+                break
+            }
+        }
+        if !exists && hits.len() < limit {
+            hits.push(in_Hit { name: cname.clone(), address: caddr.clone(), written: false, seen: 0 })
         }
     }
     let counts: Map<str, i64> = in_recent(mut db, wanted, now_ms)?

@@ -149,6 +149,80 @@ fn rich_scan_mail(text: str, start: u64, limit: u64) -> u64 {
     z
 }
 
+fn rich_is_phone_bound(b: u8) -> bool {
+    !(paper.is_alpha(b) || paper.is_digit(b) || b == '/' || b == '_' || b == '@' || b == '.' || b == '-')
+}
+
+/// Conservative plain-text phone scanner: matches `+` international numbers (7..15 digits with
+/// at least one separator or 10+ digits) or punctuated domestic numbers like `(415) 555-0199`
+/// and `415-555-0199` / `415.555.0199`, ignoring ISO dates (`YYYY-MM-DD`), versions, and IDs.
+fn rich_scan_phone(text: str, start: u64, to: u64) -> u64 {
+    if start >= to { return start }
+    let first = text.byte(start)
+    if first != '+' && first != '(' && !paper.is_digit(first) { return start }
+    let i = start
+    let digits: u64 = 0
+    let seps: u64 = 0
+    let groups: u64 = 0
+    let cur_group: u64 = 0
+    let first_group: u64 = 0
+    let open_paren = false
+    let closed_paren = false
+    let has_plus = first == '+'
+    if has_plus { i += 1 }
+    while i < to && i - start < 28 {
+        let b = text.byte(i)
+        if paper.is_digit(b) {
+            if cur_group == 0 { groups += 1 }
+            cur_group += 1
+            if groups == 1 { first_group = cur_group }
+            digits += 1
+            i += 1
+        } else if b == '(' && !open_paren && !closed_paren && cur_group == 0 && digits <= 3 {
+            open_paren = true
+            seps += 1
+            i += 1
+        } else if b == ')' && open_paren && cur_group >= 2 && cur_group <= 4 {
+            open_paren = false
+            closed_paren = true
+            cur_group = 0
+            seps += 1
+            i += 1
+        } else if (b == ' ' || b == '-' || b == '.') && digits > 0 && cur_group > 0 {
+            if i + 1 >= to { break }
+            let nxt = text.byte(i + 1)
+            if !paper.is_digit(nxt) && !(b == ' ' && nxt == '(' && !open_paren && !closed_paren) { break }
+            cur_group = 0
+            seps += 1
+            i += 1
+        } else if b == ' ' && closed_paren && cur_group == 0 && i + 1 < to && paper.is_digit(text.byte(i + 1)) {
+            seps += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if open_paren { return start }
+    if i < to && !rich_is_phone_bound(text.byte(i)) { return start }
+    if has_plus {
+        if digits < 7 || digits > 15 { return start }
+        if seps == 0 && digits < 10 { return start }
+        return i
+    }
+    if closed_paren && digits == 10 { return i }
+    // Domestic 10-digit `NNN-NNN-NNNN` or `NNN.NNN.NNNN` or 11-digit `1-NNN-NNN-NNNN`.
+    if groups == 3 && first_group == 3 && digits == 10 && seps >= 2 { return i }
+    if groups == 4 && first_group == 1 && text.byte(start) == '1' && digits == 11 && seps >= 3 { return i }
+    start
+}
+
+fn rich_push_tel_href(mut out: std.bytes.Bytes, text: str, start: u64, end: u64) {
+    for k in start..end {
+        let b = text.byte(k)
+        if b == '+' || paper.is_digit(b) { out.push_byte(b) }
+    }
+}
+
 fn rich_plain_line(mut out: std.bytes.Bytes, text: str, from: u64, to: u64) {
     let i = from
     let at_start = true
@@ -195,6 +269,20 @@ fn rich_plain_line(mut out: std.bytes.Bytes, text: str, from: u64, to: u64) {
                 rich_push_escaped(mut out, text, i, mail_end)
                 out.push_str("</a>")
                 i = mail_end
+                continue
+            }
+        }
+
+        if (b == '+' || b == '(' || paper.is_digit(b))
+            && (i == from || rich_is_phone_bound(text.byte(i - 1))) {
+            let ph_end = rich_scan_phone(text, i, to)
+            if ph_end > i {
+                out.push_str("<a href=\"tel:")
+                rich_push_tel_href(mut out, text, i, ph_end)
+                out.push_str("\">")
+                rich_push_escaped(mut out, text, i, ph_end)
+                out.push_str("</a>")
+                i = ph_end
                 continue
             }
         }

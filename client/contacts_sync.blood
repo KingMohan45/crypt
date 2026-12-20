@@ -1,0 +1,343 @@
+/// OS-agnostic contacts sync: CardDAV (RFC 6352) over verified HTTPS, `.vcf` file helpers,
+/// and optional macOS `CNContactStore` import/save (never prompting silently).
+///
+/// CardDAV metadata lives in `<profile>/contacts.json` (mode 0600, no secrets); passwords/app
+/// passwords live in `NativeKeychain` under `carddav:<id>`.
+namespace crypt
+
+pub const CONTACTS_FILE: str = "contacts.json"
+const CT_CFG_MAX: u64 = 131_072
+const CT_DAV_MAX_ACCOUNTS: u64 = 16
+const CT_DAV_RESP_MAX: u64 = 16_777_216
+const CT_DAV_KC_PREFIX: str = "carddav:"
+const CT_MAC_DUMP_CAP: u64 = 8_388_608
+
+@derive(Clone)
+pub struct CardDavConfig {
+    id: str = ""
+    name: str = ""
+    url: str = ""
+    username: str = ""
+    enabled: bool = true
+    has_password: bool = false
+    last_sync_ms: u64 = 0
+}
+
+@derive(Clone)
+pub struct ContactsFile {
+    version: u64 = 1
+    carddav: Vec<CardDavConfig> = []
+}
+
+pub fn contacts_cfg_path(profile_dir: str) -> str {
+    if profile_dir.len() == 0 { "" } else { "${profile_dir}/${CONTACTS_FILE}" }
+}
+
+pub fn carddav_kc_key(id: str) -> str {
+    "${CT_DAV_KC_PREFIX}${id}"
+}
+
+pub fn contacts_cfg_load(profile_dir: str) -> ContactsFile needs { std.sys.Fs } {
+    let path = contacts_cfg_path(profile_dir)
+    if path.len() == 0 { return ContactsFile {} }
+    let text = try {
+        if !std.sys.Fs.exists(path)? { return ContactsFile {} }
+        let st = std.sys.Fs.lstat(path)?
+        if !(st.kind is .File) || st.len > CT_CFG_MAX { return ContactsFile {} }
+        if !std.os.windows() && (st.mode & 63u16) != 0u16 { return ContactsFile {} }
+        std.sys.Fs.read_text(path)?
+    } catch { _ => return ContactsFile {} }
+    let root = json_value(text)
+    if !(root is .Object { .. }) { return ContactsFile {} }
+    let cfg = ContactsFile {}
+    let arr = field(root, "carddav")
+    let n = std.num.min<u64>(length(arr), CT_DAV_MAX_ACCOUNTS)
+    for i in 0..n {
+        let item = wire_at(arr, i)
+        let id = word(item, "id")
+        let url = word(item, "url")
+        let username = word(item, "username")
+        if !hooks_valid_id(id) || !url.starts_with("https://") || username.len() == 0 { continue }
+        cfg.carddav.push(CardDavConfig {
+            id,
+            name: word(item, "name"),
+            url,
+            username,
+            enabled: match field(item, "enabled") { .Bool { value } => value, _ => true },
+            has_password: match field(item, "has_password") { .Bool { value } => value, _ => false },
+            last_sync_ms: wire_num(item, "last_sync_ms"),
+        })
+    }
+    cfg
+}
+
+pub fn contacts_cfg_save(profile_dir: str, cfg: ContactsFile) -> bool needs { std.sys.Fs } {
+    let path = contacts_cfg_path(profile_dir)
+    if path.len() == 0 { return false }
+    let out = post.Out.new()
+    out.obj()
+    out.field_uint("version", 1)
+    out.key("carddav")
+    out.list()
+    for a in cfg.carddav {
+        out.obj()
+        out.field_text("id", a.id)
+        if a.name != "" { out.field_text("name", a.name) }
+        out.field_text("url", a.url)
+        out.field_text("username", a.username)
+        out.field_bool("enabled", a.enabled)
+        out.field_bool("has_password", a.has_password)
+        out.field_uint("last_sync_ms", a.last_sync_ms)
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+    fs_write_atomic_0600(path, out.finish())
+}
+
+pub fn carddav_secret_save(profile_dir: str, id: str, password: str) -> bool needs { NativeKeychain } {
+    kc_save(profile_dir, StoredSecret { kind: "carddav", account: carddav_kc_key(id), secret: password.clone() })
+}
+
+pub fn carddav_secret_load(profile_dir: str, id: str) -> str needs { NativeKeychain } {
+    match kc_load_silent(profile_dir, carddav_kc_key(id)) {
+        .Ok { value } => value.secret.clone()
+        _ => ""
+    }
+}
+
+pub fn carddav_secret_delete(profile_dir: str, id: str) -> bool needs { NativeKeychain } {
+    kc_delete(profile_dir, carddav_kc_key(id))
+}
+
+// ---- Minimal namespace-agnostic XML helpers for CardDAV ----
+
+priv fn xml_local_eq(tag: str, want: str) -> bool {
+    let colon = std.bytes.find_byte(tag, 0, tag.len(), ':')
+    let local = if colon < tag.len() { tag[colon + 1..tag.len()] } else { tag }
+    local.eq_ignore_ascii_case(want)
+}
+
+priv fn xml_find_cdata_end(xml: str, from: u64) -> u64 {
+    let n = xml.len()
+    let i = from
+    while i + 2 < n {
+        if xml.byte(i) == ']' && xml.byte(i + 1) == ']' && xml.byte(i + 2) == '>' {
+            return i + 3
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn xml_unescape(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        if raw.byte(i) == '&' {
+            let semi = std.bytes.find_byte(raw, i + 1, std.num.min<u64>(n, i + 12), ';')
+            if semi < n && raw.byte(semi) == ';' {
+                let ent = raw[i + 1..semi]
+                if ent == "amp" { out.push_byte('&'); i = semi + 1; continue }
+                if ent == "lt" { out.push_byte('<'); i = semi + 1; continue }
+                if ent == "gt" { out.push_byte('>'); i = semi + 1; continue }
+                if ent == "quot" { out.push_byte('"'); i = semi + 1; continue }
+                if ent == "apos" { out.push_byte('\''); i = semi + 1; continue }
+                if ent == "#13" || ent == "#xD" || ent == "#xd" { out.push_byte('\r'); i = semi + 1; continue }
+                if ent == "#10" || ent == "#xA" || ent == "#xa" { out.push_byte('\n'); i = semi + 1; continue }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn xml_strip_cdata(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("<![CDATA[") && t.ends_with("]]>") && t.len() >= 12 {
+        return t[9..t.len() - 3].clone()
+    }
+    xml_unescape(t)
+}
+
+/// Extract inner text of all XML elements whose local name equals `want` (case-insensitive).
+priv fn xml_extract_all(xml: str, want: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = xml.len()
+    while i < n {
+        let lt = std.bytes.find_byte(xml, i, n, '<')
+        if lt >= n { break }
+        if lt + 1 >= n || xml.byte(lt + 1) == '/' || xml.byte(lt + 1) == '?' || xml.byte(lt + 1) == '!' {
+            if lt + 9 < n && std.bytes.eq(xml[lt..lt + 9], "<![CDATA[") {
+                i = xml_find_cdata_end(xml, lt + 9)
+            } else {
+                i = lt + 1
+            }
+            continue
+        }
+        let gt = std.bytes.find_byte(xml, lt + 1, n, '>')
+        if gt >= n { break }
+        let self_close = gt > lt + 1 && xml.byte(gt - 1) == '/'
+        let name_end = lt + 1
+        while name_end < gt {
+            let b = xml.byte(name_end)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '/' { break }
+            name_end += 1
+        }
+        let tag = xml[lt + 1..name_end]
+        if !self_close && xml_local_eq(tag, want) {
+            let body_start = gt + 1
+            let scan = body_start
+            let close_at = n
+            while scan < n {
+                let clt = std.bytes.find_byte(xml, scan, n, '<')
+                if clt >= n { break }
+                if clt + 9 < n && std.bytes.eq(xml[clt..clt + 9], "<![CDATA[") {
+                    scan = xml_find_cdata_end(xml, clt + 9)
+                    continue
+                }
+                if clt + 2 < n && xml.byte(clt + 1) == '/' {
+                    let cgt = std.bytes.find_byte(xml, clt + 2, n, '>')
+                    if cgt < n && xml_local_eq(xml[clt + 2..cgt].trim(), want) {
+                        close_at = clt
+                        i = cgt + 1
+                        break
+                    }
+                }
+                scan = clt + 1
+            }
+            if close_at < n {
+                out.push(xml[body_start..close_at].clone())
+                continue
+            }
+        }
+        i = gt + 1
+    }
+    out
+}
+
+priv fn dav_resolve_href(base_url: str, href: str) -> str {
+    let h = href.trim()
+    if h.starts_with("https://") { return h.clone() }
+    let u = try { http.parse_url(base_url)? } catch { http.BadUrl { .. } => return "" }
+    let origin = if u.port == 443 { "https://${u.host}" } else { "https://${u.host}:${u.port}" }
+    if h.starts_with("/") { return "${origin}${h}" }
+    "${origin}/${h}"
+}
+
+priv fn dav_first_href(xml: str, wrapper: str) -> str {
+    for block in xml_extract_all(xml, wrapper) {
+        let hrefs = xml_extract_all(block, "href")
+        if hrefs.len() > 0 {
+            let h = xml_unescape(hrefs[0]).trim().clone()
+            if h.len() > 0 { return h }
+        }
+    }
+    ""
+}
+
+priv fn dav_has_addressbook_type(response_xml: str) -> bool {
+    let lower_xml = std.text.ascii_lower_str(response_xml)
+    lower_xml.contains(":addressbook") || lower_xml.contains("<addressbook")
+}
+
+priv fn dav_discover_books(base_url: str, user: str, pass: str) -> Vec<str>
+    needs { provider.MailWire, std.sys.Clock } {
+    let books: Vec<str> = []
+    let prop_principal = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:current-user-principal/></d:prop></d:propfind>"
+    let home_url = base_url.clone()
+    let p_res: Result<(u16, str, Vec<u8>), provider.ProviderError> = try {
+        let pb: [u8] = prop_principal
+        .Ok(provider.https_dav_request(base_url, "PROPFIND", user, pass, "0", "application/xml; charset=utf-8", pb, 524_288)?)
+    } catch { e => .Err(e) }
+    if p_res is .Ok((code, _, bytes)) && code >= 200 && code < 300 {
+        let p_href = dav_first_href(std.text.from_utf8_lossy(bytes), "current-user-principal")
+        if p_href.len() > 0 {
+            let p_url = dav_resolve_href(base_url, p_href)
+            let prop_home = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:prop><c:addressbook-home-set/></d:prop></d:propfind>"
+            let h_res: Result<(u16, str, Vec<u8>), provider.ProviderError> = try {
+                let hb: [u8] = prop_home
+                .Ok(provider.https_dav_request(p_url, "PROPFIND", user, pass, "0", "application/xml; charset=utf-8", hb, 524_288)?)
+            } catch { e => .Err(e) }
+            if h_res is .Ok((hcode, _, hbytes)) && hcode >= 200 && hcode < 300 {
+                let h_href = dav_first_href(std.text.from_utf8_lossy(hbytes), "addressbook-home-set")
+                if h_href.len() > 0 { home_url = dav_resolve_href(p_url, h_href) }
+            }
+        }
+    }
+    let prop_books = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>"
+    let b_res: Result<(u16, str, Vec<u8>), provider.ProviderError> = try {
+        let bb: [u8] = prop_books
+        .Ok(provider.https_dav_request(home_url, "PROPFIND", user, pass, "1", "application/xml; charset=utf-8", bb, 1_048_576)?)
+    } catch { e => .Err(e) }
+    if b_res is .Ok((bcode, _, bbytes)) && bcode >= 200 && bcode < 300 {
+        for resp in xml_extract_all(std.text.from_utf8_lossy(bbytes), "response") {
+            if !dav_has_addressbook_type(resp) { continue }
+            let hrefs = xml_extract_all(resp, "href")
+            if hrefs.len() > 0 {
+                let resolved = dav_resolve_href(home_url, xml_unescape(hrefs[0]))
+                if resolved.len() > 0 && !books.contains(resolved) { books.push(resolved) }
+            }
+        }
+    }
+    if books.len() == 0 { books.push(base_url.clone()) }
+    books
+}
+
+/// Sync one CardDAV account and return concatenated vCard text to pass to `ImportVcard`.
+pub fn carddav_fetch_vcards(acct: CardDavConfig, password: str) -> Result<str, str>
+    needs { provider.MailWire, std.sys.Clock } {
+    if !acct.url.starts_with("https://") { return .Err("CardDAV URL must use https://") }
+    if password.len() == 0 { return .Err("missing password for CardDAV account ${acct.id}") }
+    let books = dav_discover_books(acct.url, acct.username, password)
+    let report = "<?xml version=\"1.0\" encoding=\"utf-8\"?><c:addressbook-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:prop><d:getetag/><c:address-data/></d:prop></c:addressbook-query>"
+    let combined = ""
+    let got_any_ok = false
+    for book_url in books {
+        let res: Result<(u16, str, Vec<u8>), provider.ProviderError> = try {
+            let rb: [u8] = report
+            .Ok(provider.https_dav_request(book_url, "REPORT", acct.username, password, "1", "application/xml; charset=utf-8", rb, CT_DAV_RESP_MAX)?)
+        } catch {
+            provider.ProviderError.Authorization => return .Err("CardDAV authentication failed for ${acct.id}")
+            provider.ProviderError.Tls => return .Err("CardDAV TLS verification failed for ${acct.id}")
+            _ => return .Err("could not reach CardDAV server ${acct.id}")
+        }
+        let .Ok((code, _, bytes)) = move res else { continue }
+        if code >= 200 && code < 300 {
+            got_any_ok = true
+            let xml = std.text.from_utf8_lossy(bytes)
+            for card_raw in xml_extract_all(xml, "address-data") {
+                let card = xml_strip_cdata(card_raw)
+                if card.len() > 0 {
+                    combined.push(card)
+                    if !card.ends_with("\n") { combined.push("\r\n") }
+                }
+            }
+        }
+    }
+    if !got_any_ok { return .Err("CardDAV REPORT failed for ${acct.id}") }
+    .Ok(combined)
+}
+
+/// Dump authorized macOS Contacts into a vCard 4.0 string. Returns `.None` when unauthorized,
+/// empty, or running on Linux/Windows. Never prompts the user.
+pub fn contacts_dump_macos_vcard() -> Option<str> needs { NativeBg } {
+    if !std.os.macos() { return .None }
+    let storage = std.buf.filled<u8>(CT_MAC_DUMP_CAP, 0)
+    let n: u64 = {
+        let out = std.buf.slice_mut<u8>(mut storage, 0, CT_MAC_DUMP_CAP)
+        NativeBg.contacts_dump(mut out)
+    }
+    if n == 0 || n > CT_MAC_DUMP_CAP { return .None }
+    let bytes = storage.view_of()
+    try { .Some(std.text.from_utf8_slice(bytes[0..n])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Save a contact into macOS Contacts when already authorized (`1` = added, `2` = updated, `0` = skipped/failed).
+pub fn contacts_save_macos(name: str, email: str, phone: str, org: str) -> u64 needs { NativeBg } {
+    if !std.os.macos() { return 0 }
+    NativeBg.contacts_save(name, email, phone, org)
+}

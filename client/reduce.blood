@@ -230,7 +230,12 @@ fn red_link(mut s: Shell, slot: u64, link: u64) {
         return
     }
     let label = red_link_label(s.reader.messages[i].doc.text, l.start.to_u64(), l.end.to_u64())
-    s.link = LinkCard { open: true, href: l.href.clone(), host: l.host.clone(), kind: l.kind, flags: l.flags, label }
+    let msg_from = s.reader.messages[i].from_name.clone()
+    let msg_addr = s.reader.messages[i].from_address.clone()
+    s.link = LinkCard {
+        open: true, href: l.href.clone(), host: l.host.clone(), kind: l.kind, flags: l.flags, label,
+        sender_name: msg_from, sender_email: msg_addr,
+    }
 }
 
 fn red_link_copy(mut s: Shell) {
@@ -1121,7 +1126,9 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
         .ReviewLeave { item } => list_review(mut s, item)
         .LinkOpen => red_link_open(mut s)
         .LinkCopy => red_link_copy(mut s)
+        .LinkSaveContact => contact_open_from_link(mut s)
         .LinkClose => { s.link = LinkCard {} }
+        .Contact { act } => contact_reduce(mut s, act)
         .LinkDo { step } => link_pick_reduce(mut s, step)
         .Print => red_print(mut s)
         .FindHereOpen => rf_open(mut s)

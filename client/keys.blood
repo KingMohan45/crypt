@@ -87,9 +87,14 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
     }
     // A link's card has the keys: Return is the person's own press to open it. Where Tab has
     // put the keys on one of the card's other keys, Return presses that one, as the toolkit has it.
+    if s.contact_card.open {
+        v.key(.Escape, bare(), .Contact { act: .Close })
+        if s.focus != fid_contact_cancel() { v.key(.Enter, bare(), .Contact { act: .Submit }) }
+        return
+    }
     if s.link.open {
         v.key(.Escape, bare(), .LinkClose)
-        if !(s.focus == fid_link_cancel() || s.focus == fid_link_copy()) { v.key(.Enter, bare(), .LinkOpen) }
+        if !(s.focus == fid_link_cancel() || s.focus == fid_link_copy() || s.focus == fid_link_save()) { v.key(.Enter, bare(), .LinkOpen) }
         v.key(.Char { ch: 'c' }, chord(), .LinkCopy)
         return
     }

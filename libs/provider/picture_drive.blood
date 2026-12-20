@@ -233,3 +233,256 @@ fn pictured_read(conn: u64, cap: u64, wire: WireLimits, by: u64) -> PicturedAnsw
     if body.len() == 0 || !picture_raster(body) { fail .Provider(ProviderFailure.reply("picture", "type")) }
     .Picture(body)
 }
+
+fn public_https_once(at: PictureTarget, bearer: str, accept: str, cap: u64, by: u64) -> PicturedAnswer
+    needs { NativeMail, MailWire, std.sys.Clock } fails { ProviderError } {
+    if !pictured_target(at.target) { fail .Provider(ProviderFailure.local(.Refused, "fetchRefused")) }
+    let .Some(host) = wire_host(at.host) else {
+        fail .Provider(ProviderFailure.local(.Refused, "fetchRefused"))
+    }
+    if bearer.len() > 0 && !wire_token_ok(bearer) { fail .Authorization }
+    let wire: WireLimits = WireLimits { connect_ms: PICTURED_CONNECT_MS, write_ms: PICTURED_TOTAL_MS, idle_ms: PICTURED_TOTAL_MS, total_ms: PICTURED_TOTAL_MS }
+    let wait: u64 = wire_wait_ms(std.sys.Clock.now(), by, wire.connect_ms)
+    if wait == 0 { fail wire_error(WireFault.Timeout) }
+    let status: u32 = WIRE_OK
+    let conn: u64 = NativeMail.open_picture(host, wait, mut status)
+    if conn == 0 { fail wire_error(wire_fault(status)) }
+    defer { MailWire.close(conn) }
+
+    let acc: str = if accept.len() > 0 { accept.clone() } else { "*/*" }
+    let need: u64 = 128 + at.target.len() + host.len() + acc.len() + bearer.len()
+    let out: Vec<u8> = Vec.with_capacity(need)
+    out.push_bytes(b"GET ")
+    out.push_bytes(at.target)
+    out.push_bytes(b" HTTP/1.1\r\nHost: ")
+    out.push_bytes(host)
+    out.push_bytes(b"\r\nUser-Agent: Crypt/0.2\r\nAccept: ")
+    out.push_bytes(acc)
+    out.push_bytes(b"\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+    if bearer.len() > 0 {
+        out.push_bytes(b"Authorization: Bearer ")
+        out.push_bytes(bearer)
+        out.push_bytes(b"\r\n")
+    }
+    out.push_bytes(b"\r\n")
+    try { wire_send_wiped(conn, mut out, wire, by)? } catch { f => fail wire_error(f) }
+
+    let most: u64 = cap + PICTURED_HEAD_MAX + http.MAX_REPLY_HEAD + WIRE_READ_MAX
+    let taken: u64 = 0
+    let opening: http.Reader = http.Reader.new(0, true)
+    while pictured_status(opening) == 0 {
+        if !pictured_more(conn, mut opening, wire, by, most, mut taken)? { fail .Offline }
+    }
+    let code: u16 = pictured_status(opening)
+    let headers: str = pictured_headers(opening)
+    if http.is_redirect(code) {
+        let .Some(location) = pictured_location(headers) else {
+            fail .Provider(ProviderFailure.reply("fetch", "redirect"))
+        }
+        return .Moved(location)
+    }
+    if code == 401 || code == 403 { fail .Authorization }
+    if code != 200 { fail .Provider(ProviderFailure.reply("fetch", "status")) }
+    if !pictured_identity(headers) { fail .Provider(ProviderFailure.reply("fetch", "encoding")) }
+
+    let reader: http.Reader = http.Reader.new(cap, false)
+    reader.plain.push_bytes(opening.plain.view_of())
+    try { reader.process()? } catch { err => fail pictured_framing(err) }
+    while !reader.whole() {
+        if !pictured_more(conn, mut reader, wire, by, most, mut taken)? {
+            if reader.open_ended() { break }
+            fail .Offline
+        }
+    }
+    let reply: http.Reply = try { reader.reply()? } catch { err => fail pictured_framing(err) }
+    let http.Reply { body, .. } = move reply
+    if body.len() > cap { fail .Limit }
+    .Picture(body)
+}
+
+fn public_https_parse(url: str) -> Option<PictureTarget> {
+    let text: str = url.trim()
+    if text.len() == 0 || text.len() > 8192 { return .None }
+    if std.bytes.find_byte(text, 0, text.len(), '#') < text.len() { return .None }
+    if std.bytes.find_byte(text, 0, text.len(), '@') < std.bytes.find_byte(text, 0, text.len(), '?') {
+        // Reject userinfo in authority (anything before first '/' after scheme).
+        let after_scheme: u64 = if text.len() >= 8 { 8 } else { 0 }
+        let slash: u64 = std.bytes.find_byte(text, after_scheme, text.len(), '/')
+        if std.bytes.find_byte(text, after_scheme, slash, '@') < slash { return .None }
+    }
+    let u: http.Url = try { http.parse_url(text)? } catch { http.BadUrl { .. } => return .None }
+    if !(u.scheme is .Https) || u.port != 443 { return .None }
+    let .Some(host) = wire_host(u.host) else { return .None }
+    if !pictured_target(u.target) { return .None }
+    .Some(PictureTarget { host, target: u.target.clone() })
+}
+
+/// Perform an HTTPS GET to a public-IP-only host on port 443 with an optional bearer token.
+/// Preserves exact query strings (e.g. presigned download URLs) and strips `bearer` on any
+/// redirect (at most `max_redirects`).
+pub fn fetch_public_bytes(url: str, bearer: str, accept: str, max_bytes: u64, max_redirects: u64) -> Vec<u8>
+    needs { NativeMail, MailWire, std.sys.Clock } fails { ProviderError } {
+    if max_bytes == 0 { fail .Limit }
+    let .Some(first) = public_https_parse(url) else {
+        fail .Provider(ProviderFailure.local(.Refused, "fetchRefused"))
+    }
+    let at: PictureTarget = first
+    let tok: str = bearer.clone()
+    let hops: u64 = if max_redirects > 3 { 3 } else { max_redirects }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), PICTURED_TOTAL_MS)
+    for hop in 0..hops + 1 {
+        let ans: PicturedAnswer = public_https_once(at, tok, accept, max_bytes, by)?
+        match move ans {
+            .Picture(bytes) => return bytes,
+            .Moved(location) => {
+                if hop == hops { fail .Limit }
+                let loc: str = location.trim()
+                let cand: Option<PictureTarget> = if loc.starts_with("/") && !loc.starts_with("//") && pictured_target(loc) {
+                    .Some(PictureTarget { host: at.host.clone(), target: loc.clone() })
+                } else {
+                    public_https_parse(loc)
+                }
+                let .Some(next) = move cand else {
+                    fail .Provider(ProviderFailure.local(.Refused, "fetchRefused"))
+                }
+                at = next
+                tok = ""
+            },
+        }
+    }
+    fail .Limit
+}
+
+fn dav_parse_url(url: str) -> Option<(str, u16, str)> {
+    let text: str = url.trim()
+    if text.len() == 0 || text.len() > 8192 { return .None }
+    if std.bytes.find_byte(text, 0, text.len(), '#') < text.len() { return .None }
+    let u: http.Url = try { http.parse_url(text)? } catch { http.BadUrl { .. } => return .None }
+    if !(u.scheme is .Https) || u.port == 0 { return .None }
+    let .Some(host) = wire_host(u.host) else { return .None }
+    if !pictured_target(u.target) { return .None }
+    .Some((host, u.port, u.target.clone()))
+}
+
+fn dav_method_ok(m: str) -> bool {
+    m == "GET" || m == "PUT" || m == "DELETE" || m == "PROPFIND" || m == "REPORT" || m == "OPTIONS"
+}
+
+fn dav_header_clean(s: str, max_len: u64) -> bool {
+    if s.len() > max_len { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+/// Issue a verified HTTPS CardDAV request (`PROPFIND`, `REPORT`, `GET`, `PUT`, `DELETE`, `OPTIONS`)
+/// with optional HTTP Basic authentication (wiped after writing). Strips `Authorization` when
+/// following a redirect to a different host (at most 2 redirects). Returns `(status, headers, body)`.
+pub fn https_dav_request(url: str, method: str, basic_user: str, basic_pass: str,
+                         depth: str, content_type: str, body: [u8], max_bytes: u64) -> (u16, str, Vec<u8>)
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !dav_method_ok(method) || !dav_header_clean(depth, 16) || !dav_header_clean(content_type, 256) {
+        fail .Provider(ProviderFailure.local(.InvalidRequest, "davInvalid"))
+    }
+    if max_bytes == 0 { fail .Limit }
+    let .Some(first) = dav_parse_url(url) else {
+        fail .Provider(ProviderFailure.local(.InvalidRequest, "davUrl"))
+    }
+    let (host, port, target) = first
+    let auth_b64 = ""
+    if basic_user.len() > 0 {
+        let raw_cred: Vec<u8> = Vec.with_capacity(basic_user.len() + 1 + basic_pass.len())
+        raw_cred.push_bytes(basic_user)
+        raw_cred.push(':')
+        raw_cred.push_bytes(basic_pass)
+        auth_b64 = b64_encode(raw_cred)
+        wire_wipe(mut raw_cred)
+    }
+    let wire: WireLimits = WireLimits { connect_ms: 15_000, write_ms: 20_000, idle_ms: 30_000, total_ms: 45_000 }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let send_auth = auth_b64.len() > 0
+
+    for hop in 0..3u64 {
+        let wait: u64 = wire_wait_ms(std.sys.Clock.now(), by, wire.connect_ms)
+        if wait == 0 { fail wire_error(WireFault.Timeout) }
+        let conn: u64 = try { MailWire.open(host, port, wait)? } catch { f => fail wire_error(f) }
+        defer { MailWire.close(conn) }
+
+        let host_hdr = if port == 443 { host.clone() } else { "${host}:${port}" }
+        let need: u64 = 256 + target.len() + host_hdr.len() + auth_b64.len() + content_type.len() + body.len()
+        let out: Vec<u8> = Vec.with_capacity(need)
+        out.push_bytes(method)
+        out.push(' ')
+        out.push_bytes(target)
+        out.push_bytes(b" HTTP/1.1\r\nHost: ")
+        out.push_bytes(host_hdr)
+        out.push_bytes(b"\r\nUser-Agent: Crypt/0.2.2\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
+        if depth.len() > 0 {
+            out.push_bytes(b"Depth: ")
+            out.push_bytes(depth)
+            out.push_bytes(b"\r\n")
+        }
+        if content_type.len() > 0 {
+            out.push_bytes(b"Content-Type: ")
+            out.push_bytes(content_type)
+            out.push_bytes(b"\r\n")
+        }
+        if send_auth && auth_b64.len() > 0 {
+            out.push_bytes(b"Authorization: Basic ")
+            out.push_bytes(auth_b64)
+            out.push_bytes(b"\r\n")
+        }
+        if body.len() > 0 || method == "PUT" {
+            let cl = "Content-Length: ${body.len()}\r\n"
+            out.push_bytes(cl)
+        }
+        out.push_bytes(b"\r\n")
+        if body.len() > 0 { out.push_bytes(body) }
+        try { wire_send_wiped(conn, mut out, wire, by)? } catch { f => fail wire_error(f) }
+
+        let most: u64 = max_bytes + PICTURED_HEAD_MAX + http.MAX_REPLY_HEAD + WIRE_READ_MAX
+        let taken: u64 = 0
+        let opening: http.Reader = http.Reader.new(0, true)
+        while pictured_status(opening) == 0 {
+            if !pictured_more(conn, mut opening, wire, by, most, mut taken)? { fail .Offline }
+        }
+        let code: u16 = pictured_status(opening)
+        let headers: str = pictured_headers(opening)
+        if http.is_redirect(code) {
+            if hop == 2 { fail .Limit }
+            let .Some(location) = pictured_location(headers) else {
+                fail .Provider(ProviderFailure.reply("dav", "redirect"))
+            }
+            let loc = location.trim()
+            if loc.starts_with("/") && !loc.starts_with("//") && pictured_target(loc) {
+                target = loc.clone()
+            } else {
+                let .Some((nh, np, nt)) = dav_parse_url(loc) else {
+                    fail .Provider(ProviderFailure.reply("dav", "redirect"))
+                }
+                if !nh.eq_ignore_ascii_case(host) || np != port { send_auth = false }
+                host = nh
+                port = np
+                target = nt
+            }
+            continue
+        }
+        if code == 401 || code == 403 { fail .Authorization }
+        if !pictured_identity(headers) { fail .Provider(ProviderFailure.reply("dav", "encoding")) }
+        let reader: http.Reader = http.Reader.new(max_bytes, false)
+        reader.plain.push_bytes(opening.plain.view_of())
+        try { reader.process()? } catch { err => fail pictured_framing(err) }
+        while !reader.whole() {
+            if !pictured_more(conn, mut reader, wire, by, most, mut taken)? {
+                if reader.open_ended() { break }
+                fail .Offline
+            }
+        }
+        let reply: http.Reply = try { reader.reply()? } catch { err => fail pictured_framing(err) }
+        let http.Reply { body: resp_body, .. } = move reply
+        return (code, headers, resp_body)
+    }
+    fail .Limit
+}
