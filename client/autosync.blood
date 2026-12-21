@@ -204,6 +204,31 @@ pub fn autosync_note_command(mut sched: AutoSync, command: str) {
     autosync_reset_backoff(mut sched, account)
 }
 
+/// After an explicit `CheckNow` runs one page, pace the next automatic Gmail backfill page
+/// instead of letting `autosync_pull_one` immediately double-fire inside the same 60s window.
+pub fn autosync_after_check(mut db: sqlite.Db, mut sched: AutoSync, logins: Vec<SignIn>, command: str, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let scan = std.json.Cursor.new(command)
+    let .Some(f) = (scan.next_field() ?? .None) else { return }
+    if !f.key_eq("CheckNow") { return }
+    let target = field(json_value(command), "CheckNow")
+    let want = match target {
+        .Str { value } => value.clone()
+        _ => ""
+    }
+    for login in logins {
+        if login.kind != "gmail" { continue }
+        if want != "" && want != login.account { continue }
+        let place = login_place(login)
+        let backfilling = post.has_row(mut db, "SELECT 1 FROM streams WHERE account=?1 AND place=?2 AND resetting=1",
+            [.Text(login.account.clone()), .Text(place)])?
+        let idx = pace_index(mut sched, login.account)
+        let step = if backfilling { AUTOSYNC_GMAIL_BACKFILL_INTERVAL_MS } else { AUTOSYNC_GMAIL_INTERVAL_MS }
+        sched.paces[idx].last_sync_ms = now_ms
+        sched.paces[idx].next_sync_ms = now_ms + step
+    }
+}
+
 /// Construct a `SignIn` from a `StoredSecret` and its registered `post.Remote`.
 /// Returns `.None` if the secret or endpoint is incomplete/invalid.
 pub fn autosync_sign_in_from_secret(stored: StoredSecret, remote: post.Remote) -> Option<SignIn> {

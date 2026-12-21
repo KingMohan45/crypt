@@ -114,6 +114,11 @@ priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.
         login.page_limit = 1
         login.head_only = !login.retry
     }
+    if login.kind == "gmail" && (name == "CheckNow" || name == "CheckNew" || name == "Sync") {
+        // Bound interactive/startup Gmail checks to one page (15 msgs) so large backfills
+        // return to the UI in real time and stay inside Google's 6,000 units/min cap.
+        login.page_limit = 1
+    }
     let report = transfer_mail(mut db, login, true)?
     if name == "CheckNow" { return "{\"ok\":\"Configured\"}" }
     if name == "RetryUnreadable" {

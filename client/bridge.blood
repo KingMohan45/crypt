@@ -308,6 +308,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                         } else { first }
                     }
                 kc_on_command_done(mut db, profile_dir, json, answer)
+                if booked is .None && prepared is .None && compat is .None {
+                    autosync_after_check(mut db, mut sched, logins, json, wall_ms())?
+                }
                 answer
             }
             .LocalAnswer { json } => local_answer(mut db, json)
