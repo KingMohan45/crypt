@@ -98,7 +98,7 @@ fn google_senders(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn
 }
 
 priv fn transfer_account(path: str, login: SignIn, pull: bool) -> Transfer
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let db = sqlite.Db.open(path, .ReadWrite { create: pull })?
     defer { sqlite.Db.close(move db) ?? () }
@@ -119,15 +119,44 @@ fn prepare_pull(mut db: sqlite.Db, login: SignIn)
 }
 
 fn transfer_mail(mut db: sqlite.Db, login: SignIn, pull: bool) -> Transfer
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let dummy_ch = std.sync.Channel.new<MailEvent>(1)
+    let dummy = dummy_ch.sink()
+    dummy_ch.close()
+    let outcome: Result<Transfer, str> = .Err("")
+    let saved_sq: Option<sqlite.SqliteError> = .None
+    let saved_pf: Option<post.Fault> = .None
+    let saved_pe: Option<provider.ProviderError> = .None
+    try {
+        outcome = .Ok(transfer_mail_tap(mut db, login, pull, dummy, 0)?)
+    } catch {
+        sqlite.SqliteError { kind, extended, offset, message } => {
+            saved_sq = .Some(sqlite.SqliteError { kind, extended, offset, message: message.clone() })
+        }
+        post.Fault { kind, provider: prov, reason, seconds } => {
+            saved_pf = .Some(post.Fault { kind, provider: prov.clone(), reason: reason.clone(), seconds })
+        }
+        e => { saved_pe = .Some(e) }
+    }
+    dummy.release()
+    let _ = std.sync.Channel.into_vec(move dummy_ch)
+    if saved_sq is .Some(e) { fail e }
+    if saved_pf is .Some(e) { fail e }
+    if saved_pe is .Some(e) { fail e }
+    match move outcome { .Ok(v) => v, .Err(_) => fail provider.ProviderError.Offline }
+}
+
+fn transfer_mail_tap(mut db: sqlite.Db, login: SignIn, pull: bool, tx: std.sync.Sink<MailEvent>, host: u64) -> Transfer
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     // A pull can span multiple page transactions. Report its outcome once,
     // using a stable local reason rather than a server response.
-    if !pull { return exchange_mail(mut db, login, false, .None)? }
+    if !pull { return exchange_mail_tap(mut db, login, false, .None, tx, host)? }
     let reason = "Other"
     errdefer { let _ = post.sync_outcome(mut db, login.account, reason, wall_ms()) ?? () }
     let received = try {
-        exchange_mail(mut db, login, true, .None)?
+        exchange_mail_tap(mut db, login, true, .None, tx, host)?
     } catch {
         provider.ProviderError.Authorization => { reason = "SignIn"; fail provider.ProviderError.Authorization }
         provider.ProviderError.Tls => { reason = "Certificate"; fail provider.ProviderError.Tls }
@@ -153,7 +182,37 @@ fn transfer_mail(mut db: sqlite.Db, login: SignIn, pull: bool) -> Transfer
 }
 
 priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option<post.DeliveryPick>) -> Transfer
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let dummy_ch = std.sync.Channel.new<MailEvent>(1)
+    let dummy = dummy_ch.sink()
+    dummy_ch.close()
+    let outcome: Result<Transfer, str> = .Err("")
+    let saved_sq: Option<sqlite.SqliteError> = .None
+    let saved_pf: Option<post.Fault> = .None
+    let saved_pe: Option<provider.ProviderError> = .None
+    try {
+        outcome = .Ok(exchange_mail_tap(mut db, login, pull, pick, dummy, 0)?)
+    } catch {
+        sqlite.SqliteError { kind, extended, offset, message } => {
+            saved_sq = .Some(sqlite.SqliteError { kind, extended, offset, message: message.clone() })
+        }
+        post.Fault { kind, provider: prov, reason, seconds } => {
+            saved_pf = .Some(post.Fault { kind, provider: prov.clone(), reason: reason.clone(), seconds })
+        }
+        e => { saved_pe = .Some(e) }
+    }
+    dummy.release()
+    let _ = std.sync.Channel.into_vec(move dummy_ch)
+    if saved_sq is .Some(e) { fail e }
+    if saved_pf is .Some(e) { fail e }
+    if saved_pe is .Some(e) { fail e }
+    match move outcome { .Ok(v) => v, .Err(_) => fail provider.ProviderError.Offline }
+}
+
+priv fn exchange_mail_tap(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option<post.DeliveryPick>,
+                         tx: std.sync.Sink<MailEvent>, host: u64) -> Transfer
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let result = Transfer { pick: pick.clone() }
     if !pull {
@@ -175,7 +234,7 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
             }
         }
         if login.send && !login.skip_meta { google_senders(mut db, mut link, login)? }
-        if pull { pull_google(mut db, mut link, login, profile.history_id, mut result)? }
+        if pull { pull_google(mut db, mut link, login, profile.history_id, mut result, tx, host)? }
         else {
             if login.write { apply_google(mut db, mut link, login, mut result)? }
             if login.send { deliver_google(mut db, mut link, login, mut result)? }
@@ -205,7 +264,7 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
 /// Only an explicit action in the local online window reaches this path.
 /// The account login and all provider I/O stay on the worker.
 fn send_picked(mut db: sqlite.Db, sessions: Vec<SignIn>, pick: post.DeliveryPick) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake } {
     for session in sessions {
         if session.account != pick.account || !session.send { continue }
         let login = session.clone()
@@ -229,7 +288,7 @@ fn send_picked(mut db: sqlite.Db, sessions: Vec<SignIn>, pick: post.DeliveryPick
 /// Only status and counts reach the terminal. Even an untrusted server's
 /// refusal text can contain account data or echo part of the sign-in.
 pub fn provider_run(path: str, pull: bool, retry: bool) -> u8
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Stdio } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Stdio, MailWake } {
     let .Some(login) = read_sign_in() else {
         std.sys.Stdio.eprintln("Invalid provider settings.")
         return 2

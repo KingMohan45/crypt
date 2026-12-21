@@ -191,8 +191,9 @@ fn google_item(mut link: provider.GmailLink, token: str, key: str, known: bool, 
     received(key, 0, m.thread, move m.raw, (m.internal_ms ?? 0).to_i64(), unread, starred, m.labels)
 }
 
-fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, profile_history: str, mut result: Transfer)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, profile_history: str, mut result: Transfer,
+               tx: std.sync.Sink<MailEvent>, host: u64)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     if !login.skip_meta {
         let places: Vec<post.Place> = []
@@ -202,6 +203,10 @@ fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, p
         }
         result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
     }
+    let live_raw = post.get_int(mut db, "SELECT count(*) FROM messages WHERE account=?1", [.Text(login.account.clone())])?
+    let live_synced: u64 = if live_raw > 0 { live_raw.to_u64() } else { 0 }
+    let tot_raw = post.sync_total_get(mut db, login.account)?
+    let live_total: u64 = if tot_raw > 0 { tot_raw.to_u64() } else { 0 }
     let progress = post.sync_progress(mut db, login.account, "")?
     let cursor = if progress.cursor != "" { progress.cursor.clone() } else { progress.checkpoint.clone() }
     let revisit: Vec<str> = if login.head_only { [] } else { post.unreadable_due(mut db, login.account, "", wall_ms(), login.retry)? }
@@ -248,7 +253,12 @@ fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, p
                 }
                 _ => fail provider.ProviderError.Protocol
             }
+            let is_new = item is .Mail { .. }
             batch.items.push(move item)
+            if is_new {
+                live_synced += 1
+                sync_tap_emit(tx, host, login.account, live_synced, live_total)
+            }
             pull_chunk(mut db, mut batch, mut result, mut size)?
         }
         if page.end is .Complete(_) {

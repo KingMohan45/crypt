@@ -569,8 +569,8 @@ priv fn sync_due_at(sched: AutoSync, account: str) -> u64 {
 }
 
 priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
-                          profile_dir: str, now_ms: u64) -> (bool, bool)
-    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+                          profile_dir: str, now_ms: u64, tx: std.sync.Sink<MailEvent>, host: u64) -> (bool, bool)
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake }
     fails { sqlite.SqliteError } {
     if logins.len() == 0 { return (false, false) }
     // Pass 0 prioritizes accounts nudged by IMAP IDLE; pass 1 runs round-robin polling.
@@ -614,7 +614,7 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
                 now_ms < last_meta + AUTOSYNC_META_INTERVAL_MS
             let rev = post.revision(mut db)?
             let ok = try {
-                let _ = transfer_mail(mut db, login, true)?
+                let _ = transfer_mail_tap(mut db, login, true, tx, host)?
                 true
             } catch {
                 sqlite.SqliteError { kind, extended, offset, message } =>
@@ -701,7 +701,22 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
 /// 3. Pull one page for at most one eligible account when the network is not limited.
 pub fn autosync_tick(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                      profile_dir: str, now_ms: u64) -> AutoTurn
-    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake }
+    fails { sqlite.SqliteError } {
+    let dummy_ch = std.sync.Channel.new<MailEvent>(1)
+    let dummy = dummy_ch.sink()
+    dummy_ch.close()
+    let outcome = try {
+        Result<AutoTurn, sqlite.SqliteError>.Ok(autosync_tick_tap(mut db, mut logins, mut sched, profile_dir, now_ms, dummy, 0)?)
+    } catch { e => Result<AutoTurn, sqlite.SqliteError>.Err(e) }
+    dummy.release()
+    let _ = std.sync.Channel.into_vec(move dummy_ch)
+    match move outcome { .Ok(v) => v, .Err(e) => fail e }
+}
+
+pub fn autosync_tick_tap(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
+                         profile_dir: str, now_ms: u64, tx: std.sync.Sink<MailEvent>, host: u64) -> AutoTurn
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake }
     fails { sqlite.SqliteError } {
     if !sched.enabled || logins.len() == 0 {
         return AutoTurn { next_ms: now_ms + sched.interval_ms }
@@ -720,7 +735,7 @@ pub fn autosync_tick(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: Auto
     if f_try { attempted = true }
     if f_chg { changed = true }
     if !limited {
-        let (p_try, p_chg) = autosync_pull_one(mut db, mut logins, mut sched, profile_dir, now_ms)?
+        let (p_try, p_chg) = autosync_pull_one(mut db, mut logins, mut sched, profile_dir, now_ms, tx, host)?
         if p_try { attempted = true }
         if p_chg { changed = true }
     }

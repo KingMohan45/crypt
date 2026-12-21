@@ -63,7 +63,7 @@ fn check_start(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, 
 /// uniquely mapped folder. Never infer it from a local placeholder or from
 /// a folder whose provider mapping has changed.
 fn check_stream(mut db: sqlite.Db, session: SignIn, sent: bool) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let login = session.clone()
     login.page_limit = 1
@@ -86,7 +86,7 @@ fn check_not_proven() -> depot.Reply {
 }
 
 fn check_step_run(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck) -> depot.Reply
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let op = run.pick.id
     let .Some(item) = post.sc_load(mut db, op)? else { fail post.stale() }
@@ -139,7 +139,7 @@ fn check_step_run(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceChec
 }
 
 fn check_resume(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, MailWake } fails { sqlite.SqliteError } {
     let quota = run.quota.account != ""
     if (quota && ask.resume != QUOTA_TIMER) || (!quota && (ask.resume != run.pick.id || ask.resume <= 0)) {
         return depot.Reply { result: post.err_text(post.stale()) }

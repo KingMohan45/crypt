@@ -2,7 +2,7 @@ namespace crypt
 
 priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
                         profile_dir: str, demo: bool, mut run: ServiceCheck, ask: depot.Ask, intent: str) -> depot.Reply
-    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, MailWake } fails { sqlite.SqliteError } {
     // A repeated cancellation may replay its receipt, but cannot stop a
     // newer read which happens to have the same socket-local request id.
     if ask.part is .Stop { key } {
@@ -44,7 +44,7 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
 /// but before recording its reply must return Stale rather than run it again.
 fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
                        profile_dir: str, demo: bool, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
-    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, MailWake } fails { sqlite.SqliteError } {
     if ask.resume != 0 { return check_resume(mut db, logins, mut run, mut probe, ask)? }
     if ask.command == "" { return depot.Reply { result: "" } }
     if ask.key == "" { return service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, "")? }
@@ -90,7 +90,7 @@ priv fn draft_change(command: str, result: str) -> bool {
 priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, initial: Vec<SignIn>,
                      hooks_dir: str, commands: std.sync.Channel<depot.Ask>, replies: std.sync.Sink<depot.Reply>,
                      idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs, MailWake } fails { sqlite.SqliteError } {
     defer commands.close()
     defer replies.close()
     let db = sqlite.Db.open(path, .ReadWrite { create: true })?

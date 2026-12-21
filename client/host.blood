@@ -64,6 +64,15 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
             }
         }
         .WarmImages { plans } => photo_warm(mut s, plans)
+        .SyncProgress { account, synced, total } => {
+            for i in 0..s.dir.accounts.len() {
+                if s.dir.accounts[i].id != account { continue }
+                s.dir.accounts[i].syncing = true
+                if synced > s.dir.accounts[i].synced_msgs { s.dir.accounts[i].synced_msgs = synced }
+                if total > s.dir.accounts[i].total_msgs { s.dir.accounts[i].total_msgs = total }
+                break
+            }
+        }
         .Sessions { online, authorized, incoming, writable, signed, blocked } => {
             autosync_apply_sessions(mut s, online, authorized, incoming, writable, signed, blocked)
         }
