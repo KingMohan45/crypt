@@ -158,11 +158,6 @@ a {
   outline-offset: 1px;
 }
 
-input:focus-visible,
-textarea:focus-visible {
-  outline: none;
-}
-
 /* Quiet flat scrollbars */
 * {
   scrollbar-width: thin;

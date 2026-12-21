@@ -623,6 +623,7 @@ pub fn input(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool ne
         e.focused = true
         let raw = ui.field_ime_text(sh.host_handle(), ev)
         in_preedit(mut e, raw, ev.a, ev.b)
+        e.ended_preedit = false
         relayout(mut e, mut sh)
         return true
     }

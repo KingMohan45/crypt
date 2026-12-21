@@ -458,7 +458,6 @@ priv fn prs_keep(mut t: prs_Tree, value: str, address: bool) -> Span {
         if data && b == ',' { break }
         let size = char_len(b)
         if t.out.len() - start + size > limit || i + size > v.len() {
-            t.dom.truncated = true
             break
         }
         t.out.push_str_range(v, i, size)
@@ -543,7 +542,6 @@ priv fn prs_open(mut t: prs_Tree, s: str, name: str, tok: prs_Token, attrs: Vec<
     }
     if !leaf && t.stack.len() > MAX_DEPTH {
         t.excess += 1
-        t.dom.truncated = true
         return
     }
     let f = t.stack[t.stack.len() - 1]
@@ -632,7 +630,6 @@ priv fn prs_scan(mut t: prs_Tree, s: str) {
             if keep { prs_open(mut t, s, name, tok, attrs) }
             let (content_end, next) = prs_raw(s, i, name, mut attrs)
             if depth == 0 && name == "style" {
-                if content_end - i > MAX_STYLE - t.rules.used { t.dom.truncated = true }
                 css_collect(mut t.rules, s[i..content_end])
             }
             if keep {

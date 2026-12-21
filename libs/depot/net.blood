@@ -176,7 +176,8 @@ fn net_accept_from(mut s: Sockets, which: i32, hooks: bool, now_ms: u64) -> Acce
                 fail std.sys.io_of(code, "listener")
             }
         }
-        if s.open >= s.max {
+        let cap: u64 = if hooks { s.max / 2 } else { s.max }
+        if s.open >= cap {
             std.sys.Net.close(move std.os.from_raw(raw)) ?? ()
             continue
         }

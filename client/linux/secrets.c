@@ -412,8 +412,7 @@ static uint64_t kc_file_get(const uint8_t *profile, uint64_t profile_len,
     char hex[65];
     kc_key_hex(svc, slen, acct, alen, hex);
     uint64_t n = kc_file_read_one(dfd, hex, out, cap, status);
-    if (*status == BLOOD_CRYPT_KC_MISSING && strcmp(svc, "ly.anoma.inbox.imap") == 0 &&
-        kc_is_uuid(acct, alen)) {
+    if (*status == BLOOD_CRYPT_KC_MISSING && kc_is_uuid(acct, alen)) {
         // Read-only compatibility with Rust linux_files.rs naming (<profile>/credential-files/<uuid>).
         n = kc_file_read_one(dfd, acct, out, cap, status);
     }
@@ -573,7 +572,7 @@ uint64_t blood_crypt_kc_get(const uint8_t *profile, uint64_t profile_len,
     }
     int allow_ui = interactive != 0 ? 1 : 0;
     uint64_t n = kc_ls_search(ls_svc, g_ls.schema_crypt, "account", svc, acct, allow_ui, out, cap, status);
-    if (*status == BLOOD_CRYPT_KC_MISSING && strcmp(svc, "ly.anoma.inbox.imap") == 0) {
+    if (*status == BLOOD_CRYPT_KC_MISSING) {
         // Rust zbus-secret-service-keyring-store uses "username" for the account attribute.
         n = kc_ls_search(ls_svc, g_ls.schema_legacy, "username", svc, acct, allow_ui, out, cap, status);
     }

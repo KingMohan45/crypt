@@ -84,6 +84,6 @@ fn list_held(mut s: Shell, data: std.json.Value) -> bool {
     s.next_ticket += 1
     let due = wire_num(data, "due_ms")
     let hold = if due > s.clock.now_ms { due - s.clock.now_ms } else { 0u64 }
-    s.say("Unsubscribe request queued", .Quiet, "Undo", .UndoSend, std.num.min<u64>(10000, hold))
+    s.say("Unsubscribe request queued", .Quiet, "Undo", .UndoSend, std.num.min<u64>(10000, std.num.max<u64>(3000, hold)))
     true
 }

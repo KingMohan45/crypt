@@ -4,7 +4,7 @@ namespace crypt
 /// It never shares the service's port, parser, credentials or routing.
 priv struct ConsentPeer {
     since: u64 = 0
-    head: std.bytes.Bytes = std.bytes.Bytes.new()
+    head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(provider.CONSENT_HEAD_MAX)
 }
 
 priv fn callback_complete(head: [u8], start: u64) -> bool {
@@ -38,7 +38,8 @@ priv fn callback_end(mut sockets: depot.Sockets, mut peer: ConsentPeer, slot: u6
 /// Ignore unrelated browser requests (including preconnect and favicon), and
 /// unrelated states. Give an incomplete head three seconds, independent of
 /// the five-minute authorization deadline. No callback bytes leave the owner.
-fn google_wait(listener: std.os.Fd, mut attempt: provider.ConsentAttempt, rx: std.sync.Channel<Work>) -> str
+fn google_wait(listener: std.os.Fd, mut attempt: provider.ConsentAttempt, rx: std.sync.Channel<Work>,
+                svc_replies: std.sync.Sink<depot.Reply>) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let sockets = depot.Sockets.open(listener, 4)?
     defer sockets.close()
@@ -47,6 +48,9 @@ fn google_wait(listener: std.os.Fd, mut attempt: provider.ConsentAttempt, rx: st
     loop {
         match rx.try_recv() {
             .Err(.Empty) => ()
+            .Ok(.ServiceAsk { .. }) => {
+                let _ = svc_replies.send(depot.Reply { result: "{\"err\":\"Busy\"}", wake_at: 0 })
+            }
             _ => return "Cancelled"
         }
         let span = attempt.wait_ms(80)

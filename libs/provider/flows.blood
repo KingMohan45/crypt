@@ -578,6 +578,7 @@ fn imapf_read_take(mut f: ImapRead, done: ImapDone) -> bool fails { ProviderErro
     let found: bool = false
     let listed: bool = false
     let ranged: bool = false
+    let data_seen: bool = false
     let got: u64 = 0
     for row in done.fetched {
         if found || row.uid != .Some(f.uid) { continue }
@@ -585,13 +586,14 @@ fn imapf_read_take(mut f: ImapRead, done: ImapDone) -> bool fails { ProviderErro
         for body in row.bodies {
             if found || body.section != "" { continue }
             if body.origin is .Some(at) {
-                if at != offset { continue }
+                if at != offset { fail .Protocol }
                 ranged = true
             } else if offset != 0 {
-                continue
+                fail .Protocol
             }
             found = true
             if body.data is .Some(data) {
+                data_seen = true
                 got = data.len()
                 if got > f.max_bytes || offset > f.max_bytes - got { fail .Limit }
                 f.raw.bytes.push_bytes(data)
@@ -614,13 +616,27 @@ fn imapf_read_take(mut f: ImapRead, done: ImapDone) -> bool fails { ProviderErro
         // The message is there but no bytes came: past its end that is the end, at its start
         // the answer cannot be used.
         if offset == 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
+        if f.raw.size is .Some(size) && f.raw.bytes.len() != size {
+            fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
+        }
         return true
     }
     if f.raw.size is .Some(size) && size > f.max_bytes { fail .Limit }
-    if ranged { return got < f.chunk }
+    let known_end: bool = match f.raw.size {
+        .Some(size) => f.raw.bytes.len() == size,
+        .None => false,
+    }
+    if !data_seen && !known_end { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
     // No origin: the server sent the message whole. Exactly one chunk's worth cannot be told
     // from an unlabelled part.
-    if got == f.chunk { fail .Protocol }
+    if ranged {
+        if got == f.chunk { return false }
+    } else if got == f.chunk {
+        fail .Protocol
+    }
+    if f.raw.size is .Some(size) && f.raw.bytes.len() != size {
+        fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
+    }
     true
 }
 
@@ -745,7 +761,11 @@ fn imapf_apply_write(mut f: ImapApply, mut s: ImapSession, done: ImapDone) -> bo
     }
     if f.todo.len() == 0 { return true }
     let .Some(mailbox) = s.mailbox() else { fail .Offline }
-    let allowed: bool = if f.moving { f.writable } else { f.writable && imap_can_store(mailbox, f.flag) }
+    let allowed: bool = if f.moving {
+        f.writable && s.has_capability("MOVE") && s.has_capability("UIDPLUS") && (imap_astring(f.destination) is .Some(_))
+    } else {
+        f.writable && imap_can_store(mailbox, f.flag)
+    }
     if !allowed {
         f.outcome = .Denied
         return true
@@ -765,9 +785,12 @@ fn imapf_apply_written(mut f: ImapApply, done: ImapDone) fails { ProviderError }
             f.outcome = .Uncertain
             return
         }
-        fail e.clone()
+        if e == ProviderError.NotSent { fail .NotSent }
     }
+    // A completion was read. Its status is the server's word on the write, whatever an
+    // untagged NO said while the command ran.
     if !(done.status is .Ok) {
+        if done.fault is .Some(e) { fail e.clone() }
         let refusal: ProviderError = imap_refusal(done.code, done.text)
         if refusal == ProviderError.Refused {
             f.outcome = .Denied

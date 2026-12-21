@@ -474,22 +474,26 @@ priv fn css_font(mut n: Node, v: str, base: u16) {
     }
 }
 
-priv fn css_background(mut n: Node, mut hints: css_Hints, v: str) {
+priv fn css_background(mut n: Node, mut hints: css_Hints, v: str, shorthand: bool) {
     let i: u64 = 0
+    let found = false
+    let color: u32 = 0
     while i < v.len() {
         let end = css_stop(v, i, ' ')
         let c = css_color(v[i..end], false)
-        if c != css_miss {
-            n.fill = c
-            hints.unknown = false
-            return
+        if !found && c != css_miss {
+            found = true
+            color = c
         }
         i = css_spaces(v, end)
     }
     if v.contains("url(") || v.contains("gradient(") {
         hints.unknown = true
         n.fill = 0
+        return
     }
+    if found { n.fill = color }
+    if shorthand { hints.unknown = false }
 }
 
 priv fn css_border(mut hints: css_Hints, key: str, v: str) {
@@ -556,7 +560,8 @@ priv fn css_declare(mut n: Node, mut h: css_Hints, tag: str, key: str, v: str, b
                 n.ink.color = c
             }
         }
-        "background-color" | "background" => css_background(mut n, mut h, v)
+        "background-color" => css_background(mut n, mut h, v, false)
+        "background" => css_background(mut n, mut h, v, true)
         "background-image" => if v.contains("url(") || v.contains("gradient(") { h.unknown = true }
         "font-weight" => css_weight(mut n, v)
         "font-style" => css_italic(mut n, v)

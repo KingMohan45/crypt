@@ -146,7 +146,7 @@ export function buildPaletteItems(state: AppState, actions: Actions): {
           score: sc + 20,
           item: {
             title: "Use provider default",
-            detail: acct.info.name || acct.info.address,
+            detail: acct.info.name || acct.info.address || undefined,
             run: () => void actions.setDefaultFrom(mode.account, null),
           },
         })
@@ -196,14 +196,15 @@ export function buildPaletteItems(state: AppState, actions: Actions): {
     const accounts = (state.dir?.accounts ?? []).filter((a) => !isAccountGoogle(a.info.kind))
     const raw: Array<{ score: number; item: PaletteItem }> = []
     for (const a of accounts) {
-      const sc = fuzzyScore(q, `${a.info.name} ${a.info.address}`)
+      const address = a.info.address || ""
+      const sc = fuzzyScore(q, `${a.info.name} ${address}`)
       if (sc === null) continue
       const n = a.sender_aliases.length
       raw.push({
         score: sc,
         item: {
-          title: a.info.name || a.info.address,
-          detail: n === 0 ? a.info.address : `${a.info.address} · ${n} ${n === 1 ? "alias" : "aliases"}`,
+          title: a.info.name || address,
+          detail: n === 0 ? address : `${address} · ${n} ${n === 1 ? "alias" : "aliases"}`,
           keepOpen: true,
           run: () => actions.openPalette({ kind: "aliases", account: a.info.id }),
         },
@@ -242,8 +243,9 @@ export function buildPaletteItems(state: AppState, actions: Actions): {
         })
       }
     }
+    const acctAddress = acct?.info.address || ""
     return {
-      placeholder: `Sender aliases${acct ? ` — ${acct.info.address}` : ""}`,
+      placeholder: `Sender aliases${acct && acctAddress ? ` — ${acctAddress}` : ""}`,
       empty: q
         ? "Use name@domain.com, *@domain.com, or *@*.domain.com"
         : "Type an alias or wildcard, like *@*.domain.com",
@@ -461,12 +463,15 @@ export function renderPalette(state: AppState, actions: Actions): HTMLElement {
       const { items } = buildPaletteItems(state, actions)
       if (ev.key === "ArrowDown") {
         ev.preventDefault()
+        ev.stopPropagation()
         if (items.length > 0) actions.setPaletteIndex((state.paletteIndex + 1) % items.length)
       } else if (ev.key === "ArrowUp") {
         ev.preventDefault()
+        ev.stopPropagation()
         if (items.length > 0) actions.setPaletteIndex((state.paletteIndex - 1 + items.length) % items.length)
       } else if (ev.key === "Enter") {
         ev.preventDefault()
+        ev.stopPropagation()
         if (items.length > 0) {
           const picked = items[Math.max(0, Math.min(state.paletteIndex, items.length - 1))]
           if (!picked.keepOpen) actions.closePalette()
@@ -474,6 +479,7 @@ export function renderPalette(state: AppState, actions: Actions): HTMLElement {
         }
       } else if (ev.key === "Escape") {
         ev.preventDefault()
+        ev.stopPropagation()
         actions.closePalette()
       }
     },

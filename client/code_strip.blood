@@ -271,6 +271,8 @@ fn cs_html_link(html: str, from_address: str) -> str {
     let low = std.text.ascii_lower_str(slice.clone())
     let n = low.len()
     let from_at: u64 = 0
+    let end_at: u64 = 0
+    let end_known = false
     while from_at < n {
         let at = low.find_from("<a", from_at) ?? n
         if at >= n { break }
@@ -278,9 +280,11 @@ fn cs_html_link(html: str, from_address: str) -> str {
         if from_at < n && !cs_ws(low.byte(from_at)) && low.byte(from_at) != '>' { continue }
         let close = low.find_from(">", at) ?? n
         if close >= n { break }
-        let h = low.find_from("href=", at + 2) ?? n
-        while h < close && h > 0 && !cs_ws(low.byte(h - 1)) {
-            h = low.find_from("href=", h + 5) ?? n
+        let h = at + 2
+        while h < close && !(h + 5 <= close && low.byte(h) == 'h' && low.byte(h + 1) == 'r'
+            && low.byte(h + 2) == 'e' && low.byte(h + 3) == 'f' && low.byte(h + 4) == '='
+            && cs_ws(low.byte(h - 1))) {
+            h += 1
         }
         if h >= close { continue }
         let val_start = h + 5
@@ -298,8 +302,12 @@ fn cs_html_link(html: str, from_address: str) -> str {
             while v1 < close && !cs_ws(slice.byte(v1)) { v1 += 1 }
             href_raw = slice[val_start..v1].clone()
         }
-        let end = low.find_from("</a", close + 1) ?? n
-        if end >= n { continue }
+        if !end_known || end_at < close + 1 {
+            end_at = low.find_from("</a", close + 1) ?? n
+            end_known = true
+        }
+        if end_at >= n { break }
+        let end = end_at
         let href = std.text.trim(cs_decode_entities(std.text.trim(href_raw).clone())).clone()
         if href.len() == 0 || href.len() > CS_LINK_MAX || !cs_own_domain(href, from_address) { continue }
         let inner = slice[close + 1..end].clone()
@@ -558,7 +566,7 @@ pub fn code_after_copy(mut s: Shell) {
     if unread { red_count(mut s, false) }
     feed_groups_refold(mut s, move fold, FgHow.Stay)
     if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, key: key.clone(), verb: .Archive, removed })
+    s.undo.push(UndoItem { ticket, key: key.clone(), verb: .Archive, removed, epoch: s.list.epoch })
     request(mut s, .Mail { key, verb: .Archive, ticket })
     s.say("Copied and marked done", .Quiet, "Undo", .Undo, 5000)
     if read_on {

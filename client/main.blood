@@ -2,7 +2,7 @@ namespace crypt
 
 priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.WindowShell) -> u8
     needs { provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Sleep } {
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep } {
     let authorized: Vec<str> = []
     let incoming: Vec<str> = []
     let writable: Vec<str> = []
@@ -17,14 +17,17 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let loaded = std.sync.Channel.new<PhotoReply>(1)
     let fetch = photos.sink()
     let delivered = loaded.sink()
-    let commands = std.sync.Channel.new<Work>(2)
+    let commands = std.sync.Channel.new<Work>(4)
     let events = std.sync.Channel.new<MailEvent>(32)
     let njobs = std.sync.Channel.new<NativeJob>(16)
     let nreplies = std.sync.Channel.new<NativeReply>(32)
     let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(8)
     let idle_ev_ch = std.sync.Channel.new<IdleEvent>(32)
     let idle_nudge_ch = std.sync.Channel.new<u8>(1)
+    let svc_req_ch = std.sync.Channel.new<depot.Ask>(1)
+    let svc_ans_ch = std.sync.Channel.new<depot.Reply>(1)
     let tx = commands.sink()
+    let svc_cmd_tx = commands.sink()
     let replies = events.sink()
     let idle_mail_tx = events.sink()
     let ntx = njobs.sink()
@@ -32,19 +35,47 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let idle_ctl_tx = idle_ctl_ch.sink()
     let idle_ev_tx = idle_ev_ch.sink()
     let idle_nudge_tx = idle_nudge_ch.sink()
+    let svc_req_tx = svc_req_ch.sink()
+    let svc_ans_tx = svc_ans_ch.sink()
+    let svc_ans_close = svc_ans_ch.sink()
     let host = if l.mode is .Window { sh.host_handle() } else { 0u64 }
     let mode = l.mode
     let auto_online = !l.demo && !l.service && !l.offline && !l.online && (l.mode is .Window)
     let run_idle = (l.mode is .Window) && !l.demo && !l.service && !l.offline
     let ro = l.read_only
+    let svc_dir = match b {
+        .Local { path, demo } => if !demo && path != ":memory:" { std.path.parent(path) ?? "" } else { "" }
+        _ => ""
+    }
+    let embed_svc = (l.mode is .Window) && !l.demo && !l.service && !l.read_only && svc_dir.len() > 0
+    let svc_port = l.port
+    let svc_web_dir = l.web_dir.clone()
+    let svc_no_web = l.no_web
+    let svc_allow = l.allow_hosts.clone()
     let cache = if l.mode is .Window | .Capture { photo_file(b) } else { "" }
-    let code: u8 = scope(max_concurrency = 5) {
+    let code: u8 = scope(max_concurrency = 7) {
         let pictures = fork {
             provide { provider.NativeMailWire } { photo_worker(photos, delivered, host, cache) }
         }
         let worker = fork {
             provide { provider.NativeMailWire } {
-                serve_mail_with_idle(b, logins, auto_online, commands, replies, host, mode, ro, idle_ctl_tx, idle_ev_ch)
+                serve_mail_with_idle(b, logins, auto_online, commands, replies, host, mode, ro, idle_ctl_tx, idle_ev_ch, embed_svc, svc_ans_tx)
+            }
+        }
+        let svc_fwd = fork {
+            if embed_svc {
+                loop {
+                    let ask = try { svc_req_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+                    if svc_cmd_tx.send(Work.ServiceAsk { ask }) is .Err(_) {
+                        svc_ans_close.close()
+                        break
+                    }
+                }
+            }
+        }
+        let svc_task = fork {
+            if embed_svc {
+                bind_embedded_service(svc_dir, svc_port, svc_web_dir, svc_no_web, svc_allow, svc_req_tx, svc_ans_ch)
             }
         }
         let bg = fork {
@@ -56,7 +87,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
             }
         }
         let result = if l.mode is .Window | .Capture {
-            desktop(l, preferences(b), authorized, incoming, writable, mut sh, tx, events, fetch, loaded, ntx, nreplies)
+            desktop(l, preferences_for(l.profile.clone(), b), authorized, incoming, writable, mut sh, tx, events, fetch, loaded, ntx, nreplies)
         } else {
             let initial = try { events.recv()? } catch { std.sync.ChannelClosed {} => MailEvent.Stopped { fault: "Closed" } }
             if initial is .Ready { control(l, tx, events) } else {
@@ -65,6 +96,8 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
             }
         }
         // Wake both a waiting reader and a writer blocked on a full notification queue.
+        svc_req_ch.close()
+        svc_ans_ch.close()
         idle_ctl_tx.close()
         idle_ev_ch.close()
         idle_nudge_ch.close()
@@ -75,6 +108,8 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         let _ = pictures.join()
         ntx.close()
         nreplies.close()
+        let _ = svc_fwd.join()
+        let _ = svc_task.join()
         let _ = worker.join()
         let _ = bg.join()
         let _ = idler.join()
@@ -85,6 +120,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let _ = std.sync.Channel.into_vec(move photos)
     let _ = std.sync.Channel.into_vec(move loaded)
     tx.release()
+    svc_cmd_tx.release()
     replies.release()
     ntx.release()
     ntx_reply.release()
@@ -92,6 +128,11 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     idle_ev_tx.release()
     idle_mail_tx.release()
     idle_nudge_tx.release()
+    svc_req_tx.release()
+    svc_ans_tx.release()
+    svc_ans_close.release()
+    let _ = std.sync.Channel.into_vec(move svc_req_ch)
+    let _ = std.sync.Channel.into_vec(move svc_ans_ch)
     let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
     let _ = std.sync.Channel.into_vec(move idle_ev_ch)
     let _ = std.sync.Channel.into_vec(move idle_nudge_ch)
@@ -165,6 +206,7 @@ pub fn main() -> u8 {
             else { std.sys.Stdio.eprintln("Use a private mailbox folder with read and write access.") }
             return 2
         }
+        let attach: Option<(str, str)> = .None
         if b is .Local { path, demo } && path != ":memory:" {
             let lock = try { std.sys.Fs.open("${path}.lock", .ReadWriteCreateNoFollow)? }
                 catch { std.sys.IoError { .. } => return if l.mode is .Migrate { migrate_cli_error("could not lock destination mailbox") } else { 1 } }
@@ -175,35 +217,52 @@ pub fn main() -> u8 {
                 .Handed => return 0
                 .Busy => {
                     if l.mode is .Migrate { return migrate_cli_error("destination mailbox is already open") }
-                    std.sys.Stdio.eprintln("This mailbox is already open.")
-                    return 76
+                    let dir = std.path.parent(path) ?? ""
+                    if !demo && !(l.mode is .Serve | .Pull | .Flush) && dir.len() > 0 {
+                        if svc_discover(dir) is .Some(reg) {
+                            if svc_ws_endpoint(reg.url) is .Some(ep) {
+                                attach = .Some((ep, reg.secret))
+                            }
+                        }
+                    }
+                    if attach is .None {
+                        std.sys.Stdio.eprintln("This mailbox is already open.")
+                        return 76
+                    }
                 }
                 .Held => ()
             }
-            defer awaken_release(l)
-            if l.mode is .Migrate { return migrate_cli(l.migrate_from, path) }
-            if !demo && !(l.mode is .Mcp) {
-                let dir = std.path.parent(path) ?? ""
-                if dir.len() > 0 && migrate_needed(dir) {
-                    let rep = migrate_rust_profile(dir, path)
-                    if !rep.ok {
-                        std.sys.Stdio.eprintln("Migration failed: ${rep.error}")
-                        return 1
+            if attach is .None {
+                defer awaken_release(l)
+                if l.mode is .Migrate { return migrate_cli(l.migrate_from, path) }
+                if !demo && !(l.mode is .Mcp) {
+                    let dir = std.path.parent(path) ?? ""
+                    if dir.len() > 0 && migrate_needed(dir) {
+                        let rep = migrate_rust_profile(dir, path)
+                        if !rep.ok {
+                            std.sys.Stdio.eprintln("Migration failed: ${rep.error}")
+                            return 1
+                        }
+                        std.sys.Stdio.eprintln(migrate_summary_line(rep))
                     }
-                    std.sys.Stdio.eprintln(migrate_summary_line(rep))
                 }
+                // A read/write SQLite open selects WAL. Check existing stores read-only first.
+                if std.sys.Fs.exists(path) ?? true {
+                    let valid = try {
+                        let db = sqlite.Db.open_readonly(path)?
+                        defer { sqlite.Db.close(move db) ?? () }
+                        post.require_store(mut db)?
+                        true
+                    } catch { sqlite.SqliteError { .. } => false }
+                    if !valid { std.sys.Stdio.eprintln("Cannot open this mailbox with this version of Crypt."); return 1 }
+                }
+                return start_client(l, b)
             }
-            // A read/write SQLite open selects WAL. Check existing stores read-only first.
-            if std.sys.Fs.exists(path) ?? true {
-                let valid = try {
-                    let db = sqlite.Db.open_readonly(path)?
-                    defer { sqlite.Db.close(move db) ?? () }
-                    post.require_store(mut db)?
-                    true
-                } catch { sqlite.SqliteError { .. } => false }
-                if !valid { std.sys.Stdio.eprintln("Cannot open this mailbox with this version of Crypt."); return 1 }
-            }
-            return start_client(l, b)
+        }
+        if attach is .Some((ep, grant)) {
+            let attached = move l
+            if attached.mode is .Window { attached.service = true }
+            return start_client(attached, .Service { endpoint: ep, grant })
         }
         start_client(l, b)
     }

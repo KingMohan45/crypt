@@ -71,18 +71,33 @@ priv fn microsoft_fault(e: provider.ProviderError) -> str {
 /// Only the corresponding live form can proceed after a browser callback.
 /// Closing the form before that handoff prevents the code exchange.
 priv fn microsoft_browser(listener: std.os.Fd, mut attempt: provider.MsAttempt, ticket: u64,
-                          rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64) -> str
+                          rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
+                          svc_replies: std.sync.Sink<depot.Reply>) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, MailWake } {
     let .Some(url) = attempt.url() else { return "Invalid" }
     if !emit_mail(tx, host, .MicrosoftVisit { ticket, url }) { return "Cancelled" }
-    let error = microsoft_wait(listener, mut attempt, rx) catch { _ => return "Loopback" }
+    let error = microsoft_wait(listener, mut attempt, rx, svc_replies) catch { _ => return "Loopback" }
     if error != "" { return error }
     if !emit_mail(tx, host, .MicrosoftConfirm { ticket }) { return "Cancelled" }
-    let answer = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return "Cancelled" }
-    match move answer {
-        .MicrosoftDecision { ticket: t, accept } => if t == ticket && accept { "" } else { "Cancelled" }
-        _ => "Cancelled"
+    let decision = ""
+    let waiting = true
+    while waiting {
+        let answer = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return "Cancelled" }
+        match move answer {
+            .MicrosoftDecision { ticket: t, accept } => {
+                decision = if t == ticket && accept { "" } else { "Cancelled" }
+                waiting = false
+            }
+            .ServiceAsk { .. } => {
+                let _ = svc_replies.send(depot.Reply { result: "{\"err\":\"Busy\"}", wake_at: 0 })
+            }
+            _ => {
+                decision = "Cancelled"
+                waiting = false
+            }
+        }
     }
+    decision
 }
 
 /// The grant is for reading this one mailbox over IMAP, online, for this run: no refresh
@@ -90,7 +105,8 @@ priv fn microsoft_browser(listener: std.os.Fd, mut attempt: provider.MsAttempt, 
 /// address is never read from a token. Microsoft's own IMAP server must accept the grant
 /// for the requested address before an account is registered or a session replaced.
 fn microsoft_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: MicrosoftSignIn, profile_dir: str, demo: bool,
-                     rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64) -> str
+                     rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
+                     svc_replies: std.sync.Sink<depot.Reply>) -> str
     needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Net, std.sys.Poll, std.sys.Time, std.sys.Random, std.sys.Clock, MailWake } {
     let address = entry.address.clone()
     if demo || host == 0 || entry.ticket == 0 || !letter.mailbox_valid(address) || !login_part(address, 320) {
@@ -135,7 +151,7 @@ fn microsoft_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Mic
     let attempt = provider.ms_begin_scoped(entry.app, tenant, port, address, true, profile_dir != "") catch {
         _ => { std.sys.Net.close(move listener) ?? (); return microsoft_error("MsRedeem") }
     }
-    let error = microsoft_browser(listener, mut attempt, entry.ticket, rx, tx, host)
+    let error = microsoft_browser(listener, mut attempt, entry.ticket, rx, tx, host, svc_replies)
     std.sys.Net.close(move listener) ?? ()
     if error != "" {
         attempt.cancel()

@@ -169,4 +169,5 @@ fn uam_banner(s: Shell, k: Look, mut v: ui.slab.View<Act>) -> u64 {
 pub fn unattached_keys(s: Shell, mut v: ui.slab.View<Act>) {
     if !unattached_up(s) { return }
     v.key(.Char { ch: 'a' }, ui.slab.Mods { cmd: true, shift: true }, .Unattached { go: UnattachedGo.Attach })
+    v.key(.Char { ch: 'A' }, ui.slab.Mods { cmd: true, shift: true }, .Unattached { go: UnattachedGo.Attach })
 }

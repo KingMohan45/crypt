@@ -104,7 +104,10 @@ fn ui_classic_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     let title = date_jump_place(s, raw_title, true, 180.0)
     let title_w = std.num.min<f32>(180.0, pane_guess_w(title, PT_TAB) + 6.0)
     let unread = ui_unread_summary(s, tabs, usable < 920.0)
-    let unread_w = std.num.min<f32>(140.0, pane_guess_w(unread, PT_META) + 6.0)
+    let (_, cl_issue) = ui_band_issue(s)
+    let unread_cap: f32 = if cl_issue != "" { 240.0 } else { 140.0 }
+    let unread_full = std.num.min<f32>(unread_cap, pane_guess_w(unread, PT_META) + 14.0)
+    let unread_need = if cl_issue != "" { pane_guess_w(cl_issue, PT_META) + 6.0 } else { unread_full }
 
     let want_acts = m.split && s.reader.open && !s.picking()
     let acts_need: f32 = 196.0
@@ -112,7 +115,9 @@ fn ui_classic_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     let show_acts = want_acts && usable >= folders_w + title_w + 16.0 + min_center + acts_need + base_right
     let right_w = base_right + (if show_acts { acts_need } else { 0.0 })
 
-    let show_unread = usable >= folders_w + title_w + 8.0 + unread_w + 16.0 + min_center + right_w
+    let unread_room = ui.nonneg_f32(usable - folders_w - title_w - 8.0 - 16.0 - min_center - right_w)
+    let show_unread = unread_room >= unread_need
+    let unread_w = if show_unread { std.num.min<f32>(unread_full, unread_room) } else { 0.0 }
     let lead_w = title_w + (if show_unread { 8.0 + unread_w } else { 0.0 })
     let center_room = ui.nonneg_f32(usable - folders_w - lead_w - right_w - 24.0)
 
@@ -130,8 +135,7 @@ fn ui_classic_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     line(mut v, "title", fitted_title, .Fixed(title_w), PANE_TAB_LH, font(PT_TAB, ui.FACE_SEMIBOLD), k.text)
     if show_unread {
         v.spacer("u_gap", .Fixed(8.0), .Fill)
-        let fitted_unread = middle_fit(unread, pane_guess_w(unread, PT_META), unread_w)
-        line(mut v, "unread", fitted_unread, .Fixed(unread_w), PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+        ui_draw_unread_status(mut v, s, k, tabs, usable < 920.0, unread_w)
     }
 
     v.spacer("left_gap", .Fill, .Fixed(1.0))

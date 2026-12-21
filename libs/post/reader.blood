@@ -77,7 +77,7 @@ priv fn rd_rows(mut db: sqlite.Db, key: Key, cursor: Option<str>, backward: bool
         if rows.len() == limit { return true }
         rows.push(rd_Message {
             rid: st.int(0)?, id: st.text(1)?, sender: st.text(2)?, address: st.text(3)?,
-            recipients: st.text(4)?, cc: st.text(5)?, date: st.int(6)?, preview: st.text(7)?,
+            recipients: st.text(4)?, cc: st.text(5)?, date: st.int(6)?, preview: clean_preview(st.text(7)?, 400),
             text: st.text(8)?, html_bytes: st.u64(9)?, unread: st.int(10)? != 0,
             starred: st.int(11)? != 0, from_me: st.int(12)? != 0, files: st.int(13)?,
             mid: st.text(14)?, size: st.int(15)?,

@@ -289,9 +289,10 @@ fn km_among(code: u32, set: str) -> bool {
 pub fn keymap_reserved(c: KeyChord) -> bool {
     if c.code == KEYMAP_DELETE || c.code == KEYMAP_BACKSPACE { return c.cmd || c.shift }
     if c.code < 33 || c.code > 126 { return true }
+    if c.code == '!' { return true }
     if c.cmd && c.shift { return km_among(c.code, "abcfghilmoswz") }
     if c.cmd { return km_among(c.code, "acvxnqwpkjhmfgoz,;=+-0") || c.code == 92 }
-    if c.shift { return km_among(c.code, "jkln") }
+    if c.shift { return km_among(c.code, "jklne") }
     km_among(c.code, "g123") || c.code == 92
 }
 

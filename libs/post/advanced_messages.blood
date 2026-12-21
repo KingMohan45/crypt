@@ -135,7 +135,7 @@ priv fn advm_write(mut db: sqlite.Db, page: detail_Page, m: advm_Message, mut ou
     adv_people(mut out, m.cc)
     out.field_int("date_ms", m.date)
     out.field_text("subject", m.subject)
-    out.field_text("snippet", m.preview)
+    out.field_text("snippet", clean_preview(m.preview, 400))
     out.field_bool("unread", m.unread)
     let stored = detail_message_facts(mut db, page, m.rid)?
     detail_header_fields(mut out, m.mid, !(stored is .None), stored ?? detail_Facts {})

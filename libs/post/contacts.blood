@@ -143,6 +143,16 @@ pub fn ct_upsert_row(mut db: sqlite.Db, explicit_id: str, name: str, email: str,
         }
     }
 
+    let new_id = ""
+    if match_id.len() == 0 {
+        let seed = "${clean_source}\n${clean_uid}\n${clean_email}\n${phone_norm}\n${clean_name}\n${clean_org}\n${clean_note}"
+        let digest = sha256_hex(seed)
+        new_id = "c-${digest[0..16]}"
+        if has_row(mut db, "SELECT 1 FROM contacts WHERE id=?1", [.Text(new_id.clone())])? {
+            match_id = new_id.clone()
+        }
+    }
+
     let updated = false
     if match_id.len() > 0 {
         updated = true
@@ -173,9 +183,7 @@ pub fn ct_upsert_row(mut db: sqlite.Db, explicit_id: str, name: str, email: str,
                  .Text(clean_uid), .Text(clean_etag), .Text(clean_href), .UInt(now_ms)])?
         }
     } else {
-        let seed = "${clean_source}\n${clean_uid}\n${clean_email}\n${phone_norm}\n${clean_name}\n${now_ms}"
-        let digest = sha256_hex(seed)
-        match_id = "c-${digest[0..16]}"
+        match_id = new_id.clone()
         let final_uid = if clean_uid.len() > 0 { clean_uid } else { match_id.clone() }
         exec(mut db, "INSERT INTO contacts(id, name, email, phone, phone_norm, org, note, source, uid, etag, href, updated_ms)
             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",

@@ -178,11 +178,31 @@ fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, addre
         }
     }
     if slot >= LOGIN_LIMIT { return "{\"err\":\"Full\"}" }
-    let login = SignIn {
-        kind: "imap", account, address: address.clone(), host: host.clone(), port,
-        username: user.clone(), secret: secret.clone(), oauth: false, folder: "INBOX",
-        smtp_host: "", smtp_port: 465, smtp_username: "", smtp_secret: "", smtp_oauth: false,
-        send: false, write: true, window_ticket: ticket,
+    let login = if slot < logins.len() {
+        let kept = logins[slot].clone()
+        kept.kind = "imap"
+        kept.account = account.clone()
+        kept.address = address.clone()
+        kept.host = host.clone()
+        kept.port = port
+        kept.username = user.clone()
+        kept.secret = secret.clone()
+        kept.oauth = false
+        kept.window_ticket = ticket
+        kept.expires_ms = 0
+        kept.expires_ns = 0
+        kept.head_only = false
+        kept.skip_meta = false
+        kept.retry = false
+        kept.page_limit = 0
+        kept
+    } else {
+        SignIn {
+            kind: "imap", account: account.clone(), address: address.clone(), host: host.clone(), port,
+            username: user.clone(), secret: secret.clone(), oauth: false, folder: "INBOX",
+            smtp_host: "", smtp_port: 465, smtp_username: "", smtp_secret: "", smtp_oauth: false,
+            send: false, write: true, window_ticket: ticket,
+        }
     }
     // Authenticate before registering an account. A failed reconnect must
     // never replace another login already serving the window.
@@ -242,8 +262,9 @@ fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, d
     let answer = window_sign_in(mut db, mut logins, entry.ticket, entry.address, entry.host, entry.port, entry.username, secret)
     if answer == "{\"ok\":\"Configured\"}" {
         if profile_dir != "" {
+            let had_prev = false
             let stored = match kc_load_silent(profile_dir, account) {
-                .Ok { value: prev } => prev
+                .Ok { value: prev } => { had_prev = true; prev }
                 _ => StoredSecret {}
             }
             stored.kind = "imap"
@@ -253,7 +274,7 @@ fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, d
             stored.port = entry.port
             stored.tls = "tls"
             stored.user = entry.username.clone()
-            stored.write = true
+            if !had_prev { stored.write = true }
             if kc_save(profile_dir, stored.clone()) {
                 let _ = kc_meta_put(mut db, stored, entry.address, "", wall_ms()) catch { _ => () }
             }
@@ -284,6 +305,7 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
     if live.path == "Offline" { return "{\"err\":\"Offline\"}" }
     for i in 0..logins.len() {
         if logins[i].account != entry.rejoin || logins[i].kind != "imap" { continue }
+        if logins[i].oauth { return "{\"err\":\"Invalid\"}" }
         if logins[i].window_ticket == 0 || logins[i].send { return "{\"err\":\"Active\"}" }
         let login = logins[i].clone()
         login.window_ticket = entry.ticket

@@ -736,15 +736,20 @@ priv fn sy_resolve_thread(mut db: sqlite.Db, account: str, m: SyncMail) -> str n
 priv fn sy_apply_mail(mut db: sqlite.Db, kind: RemoteKind, account: str, place: str, epoch: i64, arrival: bool, place_ranks: Map<str, i64>, m: SyncMail, now_ms: u64, mut report: SyncReport, mut touched: sy_Touched) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let existing_copy: Option<sy_CopyHead> = sy_find_copy(mut db, account, m.key)?
     if existing_copy is .Some(cp) {
-        if kind == RemoteKind.Gmail {
-            exec(mut db, "UPDATE copies SET epoch = ?2, unread = ?3, starred = ?4, labels = ?5 WHERE cid = ?1",
-                [.Int(cp.cid), .Int(epoch), .Bool(m.unread), .Bool(m.starred), .Text(texts_json(m.places))])?
+        if cp.epoch < epoch {
+            // The stream reset raised the epoch: this key now names a different message.
+            sy_drop_copy(mut db, cp.cid, now_ms, mut report, mut touched)?
         } else {
-            exec(mut db, "UPDATE copies SET epoch = ?2, unread = ?3, starred = ?4 WHERE cid = ?1",
-                [.Int(cp.cid), .Int(epoch), .Bool(m.unread), .Bool(m.starred)])?
+            if kind == RemoteKind.Gmail {
+                exec(mut db, "UPDATE copies SET epoch = ?2, unread = ?3, starred = ?4, labels = ?5 WHERE cid = ?1",
+                    [.Int(cp.cid), .Int(epoch), .Bool(m.unread), .Bool(m.starred), .Text(texts_json(m.places))])?
+            } else {
+                exec(mut db, "UPDATE copies SET epoch = ?2, unread = ?3, starred = ?4 WHERE cid = ?1",
+                    [.Int(cp.cid), .Int(epoch), .Bool(m.unread), .Bool(m.starred)])?
+            }
+            sy_restate_msg(mut db, cp.rid, mut report, mut touched)?
+            return
         }
-        sy_restate_msg(mut db, cp.rid, mut report, mut touched)?
-        return
     }
     // A matching Message-ID in incoming mail is not a delivery receipt.
     let box_word: str = sy_mail_box_word(kind, place, m.places, place_ranks)

@@ -2,7 +2,7 @@
 /// ingestion for Resend, Cloudflare Email, and Nightmail integrations.
 ///
 /// Storage contract (matches `keychain_store.blood` and `mcp_policy.blood`):
-/// - Non-secret metadata and OpenTunnel route preferences live in `<profile_dir>/hooks.json`
+/// - Non-secret metadata and OpenTunnel route preferences live in `<profile_dir>/webhooks.json`
 ///   (written atomically with mode 0600).
 /// - Signing secrets and optional API keys live exclusively in `NativeKeychain` under service
 ///   `ly.anoma.inbox.crypt` with account key `hook:<id>` (never in SQLite or logs). Because
@@ -11,7 +11,7 @@
 ///   `post.import_account_original` refuses any account backed by an IMAP or Gmail remote.
 namespace crypt
 
-pub const HOOKS_FILE: str = "hooks.json"
+pub const HOOKS_FILE: str = "webhooks.json"
 const HOOKS_MAX_FILE: u64 = 262_144
 const HOOKS_MAX_COUNT: u64 = 64
 const HOOKS_TOLERANCE_S: u64 = 300
@@ -218,8 +218,12 @@ pub fn hooks_secret_save(profile_dir: str, id: str, secret: str, api_key: str) -
     })
 }
 
+pub fn hooks_secret_state(profile_dir: str, id: str) -> SecretState needs { NativeKeychain } {
+    kc_load_silent(profile_dir, hooks_kc_key(id))
+}
+
 pub fn hooks_secret_load(profile_dir: str, id: str) -> Option<(str, str)> needs { NativeKeychain } {
-    match kc_load_silent(profile_dir, hooks_kc_key(id)) {
+    match hooks_secret_state(profile_dir, id) {
         .Ok { value } => .Some((value.secret.clone(), value.smtp_secret.clone()))
         _ => .None
     }
@@ -691,16 +695,16 @@ priv fn hooks_nightmail_list_group(g: std.json.Value) -> str {
     hooks_join_str_list(g)
 }
 
-priv fn hooks_fetch_nightmail_raw(cfg: HookConfig, api_key: str, raw_url: str) -> Option<Vec<u8>>
+priv fn hooks_fetch_nightmail_raw(cfg: HookConfig, api_key: str, raw_url: str) -> Result<Vec<u8>, bool>
     needs { provider.NativeMail, provider.MailWire, std.sys.Clock } {
-    if api_key.len() == 0 || !raw_url.starts_with("https://") { return .None }
+    if api_key.len() == 0 || !raw_url.starts_with("https://") { return .Err(false) }
     let allowed = if cfg.api_host != "" { cfg.api_host.clone() } else { HOOKS_NIGHTMAIL_DEFAULT_HOST }
-    if !hooks_url_host_matches(raw_url, allowed, cfg.api_host == "") { return .None }
+    if !hooks_url_host_matches(raw_url, allowed, cfg.api_host == "") { return .Err(false) }
     // Nightmail's /v1/inbound/messages/:id/raw replies 307 to a signed download URL;
     // fetch_public_bytes strips Authorization before following the single redirect hop.
     try {
-        .Some(provider.fetch_public_bytes(raw_url, api_key, "message/rfc822, */*", HOOKS_FETCH_RAW_MAX, 1)?)
-    } catch { _ => .None }
+        .Ok(provider.fetch_public_bytes(raw_url, api_key, "message/rfc822, */*", HOOKS_FETCH_RAW_MAX, 1)?)
+    } catch { _ => .Err(true) }
 }
 
 priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
@@ -730,12 +734,15 @@ priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
             }
         }
         let raw_url = word(parsed, "rawUrl")
-        if hooks_fetch_nightmail_raw(cfg, api_key, raw_url) is .Some(raw_bytes) {
-            let rv: [u8] = raw_bytes.view_of()
-            match hooks_ingest_raw(mut db, cfg, rv, fb_id, word(field(email, "from"), "text"), word(email, "recipient"), mailbox, now_ms) {
-                .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                .Err(_) => ()
+        match hooks_fetch_nightmail_raw(cfg, api_key, raw_url) {
+            .Ok(raw_bytes) => {
+                let rv: [u8] = raw_bytes.view_of()
+                match hooks_ingest_raw(mut db, cfg, rv, fb_id, word(field(email, "from"), "text"), word(email, "recipient"), mailbox, now_ms) {
+                    .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+                    .Err(_) => ()
+                }
             }
+            .Err(_) => ()
         }
         let (sender, addr) = hooks_nightmail_addr_group(field(email, "from"))
         let to_str = hooks_nightmail_list_group(field(email, "to"))
@@ -779,11 +786,16 @@ priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
             raw_url = "https://${host}/v1/inbound/messages/${mid_row}/raw"
         }
     }
-    if hooks_fetch_nightmail_raw(cfg, api_key, raw_url) is .Some(raw_bytes) {
-        let rv: [u8] = raw_bytes.view_of()
-        match hooks_ingest_raw(mut db, cfg, rv, fb_id, "", hooks_join_str_list(field(data, "recipients")), mailbox, now_ms) {
-            .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-            .Err(_) => ()
+    match hooks_fetch_nightmail_raw(cfg, api_key, raw_url) {
+        .Ok(raw_bytes) => {
+            let rv: [u8] = raw_bytes.view_of()
+            match hooks_ingest_raw(mut db, cfg, rv, fb_id, "", hooks_join_str_list(field(data, "recipients")), mailbox, now_ms) {
+                .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
+                .Err(_) => ()
+            }
+        }
+        .Err(transient) => if transient {
+            return (502, "{\"error\":\"upstream_fetch_failed\"}", false)
         }
     }
     let msg = field(data, "message")
@@ -877,8 +889,10 @@ pub fn hooks_handle(mut db: sqlite.Db, profile_dir: str, req: depot.HookRequest)
     }
     let .Some(cfg) = found else { return (404, "{\"error\":\"not_found\"}", false) }
     if !cfg.enabled || !cfg.has_secret { return (401, "{\"error\":\"unauthorized\"}", false) }
-    let .Some((secret, api_key)) = hooks_secret_load(profile_dir, cfg.id) else {
-        return (401, "{\"error\":\"unauthorized\"}", false)
+    let (secret, api_key) = match hooks_secret_state(profile_dir, cfg.id) {
+        .Ok { value } => (value.secret.clone(), value.smtp_secret.clone()),
+        .Missing => return (401, "{\"error\":\"unauthorized\"}", false),
+        .Locked | .Denied | .Error { .. } => return (503, "{\"error\":\"secret_unavailable\"}", false),
     }
     if secret.len() == 0 { return (401, "{\"error\":\"unauthorized\"}", false) }
 

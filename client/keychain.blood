@@ -100,6 +100,58 @@ pub fn kc_load_interactive(profile_dir: str, account: str) -> SecretState needs 
     kc_load_impl(profile_dir, account, true)
 }
 
+/// Explicitly unlocks a single account's credential (resolving migrated legacy Rust handles
+/// and separate SMTP credential keys just like startup `kc_load_all_sessions`), allowing OS
+/// unlock/ACL prompts. When a legacy item is read, copies it into `ly.anoma.inbox.crypt`
+/// without modifying or deleting the legacy item so subsequent launches load silently.
+pub fn kc_unlock_account(mut db: sqlite.Db, profile_dir: str, account: str, remote: post.Remote) -> (SecretState, Option<SignIn>)
+    needs { NativeKeychain, sqlite.SqliteSys } {
+    if !(kc_policy() is .Write) { return (.Denied, .None) }
+    let saved_opt = kc_meta_get(mut db, account) catch { _ => Option<EndpointMeta>.None }
+    let from_saved = if saved_opt is .Some(m) { m.kind != "" && !m.signed_out } else { false }
+    let meta = saved_opt ?? EndpointMeta { account: account.clone() }
+    kc_merge_remote(mut meta, remote)
+    kc_fill_from_migrated(mut db, mut meta, from_saved)
+    kc_fill_from_rust_db(mut db, profile_dir, mut meta, from_saved)
+    let (st, raw) = kc_raw_get(profile_dir, KC_SERVICE_CRYPT, account, true)
+    if st == KC_OK {
+        if kc_decode_secret(raw, account, meta.kind) is .Some(sec) {
+            let login = kc_build_signin(meta, sec.clone(), KC_RESTORED_TICKET_BASE + 1, from_saved)
+            return (.Ok { value: sec }, login)
+        }
+        return (.Error { why: "keychainMalformed" }, .None)
+    }
+    if st != KC_MISSING { return (kc_status_state(st), .None) }
+    let lkey = if meta.legacy_key != "" { meta.legacy_key.clone() } else { account.clone() }
+    let found = kc_read_legacy_mode(profile_dir, lkey, meta.kind, true)
+    let .Ok { value: raw_item } = found else { return (found, .None) }
+    let item = raw_item.clone()
+    item.account = account.clone()
+    if item.kind == "" && meta.kind != "" { item.kind = meta.kind.clone() }
+    if meta.legacy_smtp_key != "" && meta.legacy_smtp_key != lkey && item.smtp_secret == "" {
+        let (sst, sraw) = kc_raw_get(profile_dir, KC_SERVICE_LEGACY_IMAP, meta.legacy_smtp_key, true)
+        if sst == KC_OK { item.smtp_secret = sraw }
+        else if sst == KC_LOCKED || sst == KC_DENIED { return (kc_status_state(sst), .None) }
+    }
+    if item.host == "" { item.host = meta.host.clone() }
+    if item.port == 0 { item.port = meta.port }
+    if item.tls == "" { item.tls = meta.tls.clone() }
+    if item.user == "" { item.user = meta.user.clone() }
+    if item.smtp_host == "" { item.smtp_host = meta.smtp_host.clone() }
+    if item.smtp_port == 0 { item.smtp_port = meta.smtp_port }
+    if item.smtp_tls == "" { item.smtp_tls = meta.smtp_tls.clone() }
+    if item.smtp_user == "" { item.smtp_user = meta.smtp_user.clone() }
+    if item.client_id == "" { item.client_id = meta.client_id.clone() }
+    if !item.send { item.send = meta.send }
+    if !item.write { item.write = meta.write }
+    if kc_save(profile_dir, item.clone()) {
+        let _ = kc_meta_put(mut db, item.clone(), meta.address, meta.tenant, 0) catch { _ => () }
+        let _ = kc_meta_set_legacy(mut db, account.clone(), meta.legacy_key.clone(), meta.legacy_smtp_key.clone(), meta.legacy_client_key.clone()) catch { _ => () }
+    }
+    let login = kc_build_signin(meta, item.clone(), KC_RESTORED_TICKET_BASE + 1, from_saved)
+    (.Ok { value: item }, login)
+}
+
 /// Saves `item` into `ly.anoma.inbox.crypt` (or `CRYPT_SECRET_FILE` when set).
 /// Never writes to legacy Rust Keychain services.
 pub fn kc_save(profile_dir: str, item: StoredSecret) -> bool needs { NativeKeychain } {
@@ -120,9 +172,9 @@ pub fn kc_delete(profile_dir: str, account: str) -> bool needs { NativeKeychain 
 /// Probes `ly.anoma.inbox.imap` (Rust's `SERVICE` for IMAP, SMTP, Google, and Microsoft), and
 /// if missing also probes `ly.anoma.inbox.google` / `ly.anoma.inbox.microsoft` according to
 /// `kind`. NEVER deletes or modifies any legacy item.
-priv fn kc_read_legacy_in(profile_dir: str, account: str, kind: str) -> SecretState needs { NativeKeychain } {
+priv fn kc_read_legacy_mode(profile_dir: str, account: str, kind: str, interactive: bool) -> SecretState needs { NativeKeychain } {
     if kc_policy() is .None { return .Denied }
-    let (st, raw) = kc_raw_get(profile_dir, KC_SERVICE_LEGACY_IMAP, account, false)
+    let (st, raw) = kc_raw_get(profile_dir, KC_SERVICE_LEGACY_IMAP, account, interactive)
     if st == KC_OK { return .Ok { value: kc_decode_legacy(raw, account, kind) } }
     if st != KC_MISSING { return kc_status_state(st) }
     let norm = std.text.ascii_lower_str(kind)
@@ -130,11 +182,15 @@ priv fn kc_read_legacy_in(profile_dir: str, account: str, kind: str) -> SecretSt
         else if norm == "microsoft" { KC_SERVICE_LEGACY_MS }
         else { "" }
     if alt != "" {
-        let (ast, araw) = kc_raw_get(profile_dir, alt, account, false)
+        let (ast, araw) = kc_raw_get(profile_dir, alt, account, interactive)
         if ast == KC_OK { return .Ok { value: kc_decode_legacy(araw, account, kind) } }
         return kc_status_state(ast)
     }
     .Missing
+}
+
+priv fn kc_read_legacy_in(profile_dir: str, account: str, kind: str) -> SecretState needs { NativeKeychain } {
+    kc_read_legacy_mode(profile_dir, account, kind, false)
 }
 
 pub fn kc_read_legacy_rust_silent(account: str, kind: str) -> SecretState needs { NativeKeychain } {
@@ -156,6 +212,7 @@ pub fn kc_adopt_legacy_silent(mut db: sqlite.Db, profile_dir: str, account: str,
     let from_saved = if saved_opt is .Some(m) { m.kind != "" && !m.signed_out } else { false }
     let meta = saved_opt ?? EndpointMeta { account: account.clone(), kind: kind.clone() }
     kc_fill_from_migrated(mut db, mut meta, from_saved)
+    if meta.legacy_key == "" && legacy_key != "" { meta.legacy_key = legacy_key.clone() }
     if item.host == "" { item.host = meta.host.clone() }
     if item.port == 0 { item.port = meta.port }
     if item.tls == "" { item.tls = meta.tls.clone() }
@@ -169,6 +226,7 @@ pub fn kc_adopt_legacy_silent(mut db: sqlite.Db, profile_dir: str, account: str,
     if !item.write { item.write = meta.write }
     if !kc_save(profile_dir, item.clone()) { return .Error { why: "keychainWriteFailed" } }
     let _ = kc_meta_put(mut db, item.clone(), meta.address, meta.tenant, 0) catch { _ => () }
+    let _ = kc_meta_set_legacy(mut db, account.clone(), meta.legacy_key.clone(), meta.legacy_smtp_key.clone(), meta.legacy_client_key.clone()) catch { _ => () }
     .Ok { value: move item }
 }
 
@@ -219,7 +277,7 @@ priv fn kc_merge_remote(mut meta: EndpointMeta, r: post.Remote) {
     }
 }
 
-priv fn kc_build_signin(meta: EndpointMeta, sec: StoredSecret, ticket: u64) -> Option<SignIn> {
+priv fn kc_build_signin(meta: EndpointMeta, sec: StoredSecret, ticket: u64, from_saved: bool) -> Option<SignIn> {
     let is_gmail = sec.kind == "gmail" || sec.kind == "google" || meta.kind == "gmail"
     let is_ms = sec.kind == "microsoft" || meta.kind == "microsoft"
     let kind = if is_gmail { "gmail" } else { "imap" }
@@ -258,8 +316,9 @@ priv fn kc_build_signin(meta: EndpointMeta, sec: StoredSecret, ticket: u64) -> O
     let smtp_secret = if smtp_oauth { sec.secret.clone() }
         else if sec.smtp_secret != "" { sec.smtp_secret.clone() }
         else { "" }
-    let send = (sec.send || meta.send) && (is_gmail || (smtp_host != "" && (smtp_secret != "" || (smtp_oauth && sec.refresh != ""))))
-    let write = if is_gmail { sec.write || meta.write } else { true }
+    let send_flag = if from_saved { meta.send } else { sec.send || meta.send }
+    let send = send_flag && (is_gmail || (smtp_host != "" && (smtp_secret != "" || (smtp_oauth && sec.refresh != ""))))
+    let write = if from_saved { meta.write } else { sec.write || meta.write }
     // Legacy OAuth items carry only a refresh token: mark expires_ms=1 so the first online turn
     // refreshes an access token via `kc_ensure_fresh_*` without performing network I/O here.
     let expires_ms: u64 = if oauth && sec.secret == "" && sec.refresh != "" { 1 } else { sec.expires_ms }
@@ -331,12 +390,13 @@ pub fn kc_load_all_sessions(mut db: sqlite.Db, profile_dir: str, demo: bool) -> 
         if ready.len() >= LOGIN_LIMIT { break }
         let meta = metas[i].clone()
         if meta.account == "" || meta.signed_out { continue }
+        let from_saved = saved_accounts.contains(meta.account)
         // Check `ly.anoma.inbox.crypt` first.
         let (st, raw) = kc_raw_get(profile_dir, KC_SERVICE_CRYPT, meta.account, false)
         if st == KC_OK {
             if kc_decode_secret(raw, meta.account, meta.kind) is .Some(sec) {
                 ticket += 1
-                if kc_build_signin(meta, sec, ticket) is .Some(login) { ready.push(move login) }
+                if kc_build_signin(meta, sec, ticket, from_saved) is .Some(login) { ready.push(move login) }
             }
             continue
         }
@@ -350,7 +410,7 @@ pub fn kc_load_all_sessions(mut db: sqlite.Db, profile_dir: str, demo: bool) -> 
         // (leave `inbox_trouble.kind = 'SignIn'` intact without overwriting it with `Keychain`).
         if meta.needs_auth { continue }
         // Read-only fallback to legacy Rust profile handle + `ly.anoma.inbox.imap`.
-        kc_fill_from_rust_db(profile_dir, mut meta)
+        kc_fill_from_rust_db(mut db, profile_dir, mut meta, from_saved)
         let lkey = if meta.legacy_key != "" { meta.legacy_key.clone() } else { meta.account.clone() }
         match kc_read_legacy_in(profile_dir, lkey, meta.kind) {
             .Ok { value: sec } => {
@@ -363,7 +423,7 @@ pub fn kc_load_all_sessions(mut db: sqlite.Db, profile_dir: str, demo: bool) -> 
                     }
                 }
                 ticket += 1
-                if kc_build_signin(meta, sec, ticket) is .Some(login) { ready.push(move login) }
+                if kc_build_signin(meta, sec, ticket, from_saved) is .Some(login) { ready.push(move login) }
             }
             .Locked | .Denied => locked.push(meta.account.clone())
             .Missing | .Error { .. } => ()
@@ -384,7 +444,7 @@ priv fn kc_load_for_refresh(mut db: sqlite.Db, profile_dir: str, account: str, k
     }
     if st != KC_MISSING { return .None }
     kc_fill_from_migrated(mut db, mut meta, from_saved)
-    kc_fill_from_rust_db(profile_dir, mut meta)
+    kc_fill_from_rust_db(mut db, profile_dir, mut meta, from_saved)
     let lkey = if meta.legacy_key != "" { meta.legacy_key.clone() } else { account.clone() }
     let .Ok { value: sec } = kc_read_legacy_in(profile_dir, lkey, kind) else { return .None }
     .Some((sec, meta, true))
@@ -556,6 +616,7 @@ priv fn kc_on_command_done(mut db: sqlite.Db, profile_dir: str, command: str, an
         let account = word(field(json_value(command), "DisableGoogleWrites"), "account")
         if account != "" {
             let _ = kc_meta_set_write(mut db, account, false, false, wall_ms()) catch { _ => () }
+            kc_secret_set_rights(profile_dir, account, false, false)
         }
     }
 }
@@ -606,5 +667,6 @@ priv fn kc_on_changes_done(mut db: sqlite.Db, profile_dir: str, logins: Vec<Sign
             if l.account == ask.account { send = l.send; break }
         }
         let _ = kc_meta_set_write(mut db, ask.account, send, ask.choice == ChangeChoice.Enable, wall_ms()) catch { _ => () }
+        kc_secret_set_rights(profile_dir, ask.account, send, ask.choice == ChangeChoice.Enable)
     }
 }

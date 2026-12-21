@@ -264,7 +264,8 @@ priv fn route(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, 
     }
     if ev.kind == ui.EV_RESIZE {
         resize(mut s, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
-        w.invalidate()
+        w.staged = false
+        w.pending = w.pending.join(ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Viewport })
     }
     // A wheel comes in the screen's points whatever the text size: it is the page's at the
     // scale in force before anything reads it (text_size.blood).
@@ -381,11 +382,17 @@ priv fn capture(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.
 
 /// Settings follow the selected profile. An in-memory demo has no settings file.
 pub fn preferences(b: Backend) -> str needs { std.sys.Env, std.sys.Fs } {
+    preferences_for("", b)
+}
+
+/// Settings for the selected profile too: a service window keeps them in that profile's folder.
+pub fn preferences_for(profile: str, b: Backend) -> str needs { std.sys.Env, std.sys.Fs } {
     match b {
         .Local { path, .. } => if path == ":memory:" { "" } else { "${path}.json" }
         .Service { .. } => {
-            let .Some(path) = store_path(Launch {}) else { return "" }
-            "${path}.service.json"
+            let dir = if profile.len() > 0 { profile } else { default_home() ?? "" }
+            if dir == "" { return "" }
+            "${dir}/mail.sqlite3.service.json"
         }
     }
 }
@@ -412,6 +419,120 @@ priv fn save_settings(s: Shell, path: str, initial: str) -> bool needs { std.sys
         std.sys.Fs.write_atomic(path, value)?
         true
     } catch { std.sys.IoError { .. } => return false }
+}
+
+priv struct CryptLiveBox {
+    s: Shell
+    w: ui.slab.Window<Act>
+    sh: ui.WindowShell
+    base_wall_ms: u64
+    base_t_ns: u64
+}
+
+@c_fn("blood_crypt_live_cb")
+pub fn crypt_live_cb(target_host: u64, modal_ev: ui.HostEvent, box_id: u64) -> u64 needs { ui.WindowHost } {
+    if box_id == 0u64 || (modal_ev.kind != ui.EV_RESIZE && modal_ev.kind != ui.EV_TICK) {
+        return 0u64
+    }
+    let slot: Option<CryptLiveBox> = std.hot.box_take<Option<CryptLiveBox>>(box_id)
+    match slot {
+        Option.Some { value: st } => {
+            let handled = crypt_live_apply(mut st, target_host, modal_ev)
+            std.hot.box_put<Option<CryptLiveBox>>(box_id, Option<CryptLiveBox>.Some { value: st })
+            handled
+        }
+        Option.None => {
+            std.hot.box_put<Option<CryptLiveBox>>(box_id, Option<CryptLiveBox>.None)
+            0u64
+        }
+    }
+}
+
+priv fn crypt_live_apply(mut st: CryptLiveBox, target_host: u64, modal_ev: ui.HostEvent) -> u64 needs { ui.WindowHost } {
+    if target_host != st.sh.host_handle() || target_host == 0u64 { return 0u64 }
+    if modal_ev.kind == ui.EV_RESIZE {
+        let rw = ui.nonneg_f32(modal_ev.a.to_f32() / 16.0)
+        let rh = ui.nonneg_f32(modal_ev.b.to_f32() / 16.0)
+        if modal_ev.t_ns > st.w.now_ns {
+            if st.w.now_ns == 0u64 { st.w.rebase_clock(modal_ev.t_ns) } else { st.w.now_ns = modal_ev.t_ns }
+        }
+        resize(mut st.s, rw, rh)
+        st.w.slab.v.vw = rw
+        st.w.slab.v.vh = rh
+        prepare(mut st.s, mut st.w, mut st.sh)
+        st.w.staged = false
+        st.w.pending = ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Viewport }
+        let k = st.w.step_host(st.s, mut st.sh)
+        if !(k is .Idle) {
+            let animating = st.w.wants_frame() || pane_notice_animating(st.s)
+            let _ = st.sh.present(mut st.w, k, animating)
+            after_present(mut st.s, mut st.sh)
+        }
+        return 1u64
+    }
+    if st.base_t_ns == 0u64 && modal_ev.t_ns != 0u64 { st.base_t_ns = modal_ev.t_ns }
+    let now_ms = if st.base_t_ns != 0u64 && modal_ev.t_ns > st.base_t_ns {
+        st.base_wall_ms + (modal_ev.t_ns - st.base_t_ns) / 1_000_000u64
+    } else { st.base_wall_ms }
+    let tick_dirty = clock(mut st.s, now_ms)
+    if modal_ev.t_ns > st.w.now_ns { advance(mut st.s, mut st.w, modal_ev.t_ns) }
+    if tick_dirty {
+        st.w.staged = false
+        st.w.pending = st.w.pending.join(ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Viewport })
+    }
+    if !tick_dirty && !st.w.wants_frame() && (st.w.pending is .Idle) {
+        if st.w.later.len() > 0u64 { return 0u64 }
+        let bytes = st.w.slab.v.decl.bytes.view_of()
+        let _ = st.sh.flush(bytes, ui.slab.FrameKind.Idle, false)
+        return 1u64
+    }
+    prepare(mut st.s, mut st.w, mut st.sh)
+    let k = st.w.step_host(st.s, mut st.sh)
+    if !(k is .Idle) {
+        let animating = st.w.wants_frame() || pane_notice_animating(st.s)
+        let _ = st.sh.present(mut st.w, k, animating)
+        after_present(mut st.s, mut st.sh)
+    }
+    1u64
+}
+
+priv fn crypt_poll_live(live_box: u64, wait_ms: u64, mut into: [ui.HostEvent], base_wall_ms: u64,
+                        mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> u64
+    needs { ui.WindowHost, NativeDesktop } {
+    if sh.core.cancel_ime && sh.set_ime_cursor(ui.ImeCursor.inactive()) {
+        sh.core.cancel_ime = false
+        sh.core.ime_dirty = sh.core.ime_cursor.active != 0u32
+    }
+    if sh.core.ime_dirty && sh.set_ime_cursor(sh.core.ime_cursor) {
+        sh.core.ime_dirty = false
+    }
+    if false {
+        let _ = crypt_live_cb(0u64, ui.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, 0u64)
+    }
+    let handle = sh.host_handle()
+    if handle == 0u64 || live_box == 0u64 || w.slab.v.decl.len() == 0u64 {
+        return sh.poll(wait_ms, mut into)
+    }
+    let base_t_ns = w.now_ns
+    let idle: Option<CryptLiveBox> = std.hot.box_take<Option<CryptLiveBox>>(live_box)
+    let _ = idle
+    std.hot.box_put<Option<CryptLiveBox>>(live_box, Option<CryptLiveBox>.Some { value: CryptLiveBox {
+        s: move s, w: move w, sh: move sh, base_wall_ms, base_t_ns,
+    } })
+    let n = ui.poll_live(handle, wait_ms, mut into, NativeDesktop.live_cb_sym(), live_box)
+    let parked: Option<CryptLiveBox> = std.hot.box_take<Option<CryptLiveBox>>(live_box)
+    std.hot.box_put<Option<CryptLiveBox>>(live_box, Option<CryptLiveBox>.None)
+    let .Some { value: done } = parked else {
+        s = start()
+        w = ui.slab.Window.open<Act>(0u64, 0.0, 0.0)
+        sh = ui.WindowShell.headless(ui.Theme.Dark)
+        return n
+    }
+    let CryptLiveBox { s: out_s, w: out_w, sh: out_sh, base_wall_ms: _, base_t_ns: _ } = done
+    s = move out_s
+    w = move out_w
+    sh = move out_sh
+    n
 }
 
 pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, mut sh: ui.WindowShell,
@@ -466,6 +587,8 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         return code
     }
 
+    let live_box = std.hot.box_new<Option<CryptLiveBox>>(Option<CryptLiveBox>.None)
+    defer { if live_box != 0u64 { std.hot.box_drop<Option<CryptLiveBox>>(live_box) } }
     if install_native(sh, !l.service) { w.prefer(.Instant) }
     system_install(mut s, l, sh)
     initial = prefs_json(s)
@@ -552,7 +675,12 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             outgoing_zone(mut s, zone_probe(now))
             w.invalidate()
         }
-        if clock(mut s, now) { w.invalidate() }
+        if clock(mut s, now) {
+            if pane_notice_animating(s) {
+                w.staged = false
+                w.pending = w.pending.join(ui.slab.FrameKind.Rebuild { cause: ui.slab.Cause.Viewport })
+            } else { w.invalidate() }
+        }
         if p.wake_at != 0 && now >= p.wake_at && !closing && !p.waiting {
             p.wake_at = 0
             ui.slab.dispatch(mut w, mut s, Act.Refresh)
@@ -670,6 +798,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             // A save failed. Bring back the same composer, including the last
             // keystroke, even when the native close button already hid it.
             closing = false
+            s.automatic = s.prefs.auto_sync && (s.online || s.setup.signed.len() != 0)
             s.draft.open = true
             s.draft.close_after_save = false
             s.draft.fault = "Couldn’t save this draft. Try again before closing."
@@ -693,8 +822,9 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             }
         }
         let k = w.step_host(s, mut sh)
+        let animating = w.wants_frame() || pane_notice_animating(s)
         if !(k is .Idle) {
-            let _ = sh.present(mut w, k, w.wants_frame())
+            let _ = sh.present(mut w, k, animating)
             after_present(mut s, mut sh)
             system_cursor_after_present(mut s)
         }
@@ -705,11 +835,12 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         // An import's filter file is chosen in the system's panel once the menu has gone.
         if !closing && rule_import_panel(mut s) { w.invalidate(); continue }
         if !closing && contact_panel(mut s, ntx) { w.invalidate(); continue }
-        let wait: u64 = if w.wants_frame() { 16 } else { 200 }
+        let wait: u64 = if animating { 8 } else { 200 }
         let n = {
             let into = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)
-            sh.poll_window(wait, mut into, mut w, ui.slab.OutlineText {})
+            crypt_poll_live(live_box, wait, mut into, wall_ms(), mut s, mut w, mut sh)
         }
+        if n > 0 { s.clock.now_ms = wall_ms() }
         for i in 0..n {
             let e = ev[i]
             if e.kind == MBAR_EVENT {

@@ -400,7 +400,7 @@ pub fn Outgoing.change(mut o: Outgoing, ch: OutChange, now_ms: u64) -> bool {
     o.items[i].state_name = ch.state_name.clone()
     o.items[i].sent_bytes = ch.sent_bytes
     o.items[i].total_bytes = ch.total_bytes
-    if og_phase(o.items[i], now_ms) == OutPhase.Gone {
+    if og_phase(o.items[i], now_ms) == OutPhase.Gone && !out_listed(o.items[i], now_ms) {
         o.forget(ch.id)
         return false
     }

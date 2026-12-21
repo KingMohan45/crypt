@@ -94,10 +94,14 @@ fn imap_draft_target(mut db: sqlite.Db, job: post.DraftJob) -> Option<provider.I
     let remote = t.remote.clone()
     let snapshot = provider.DraftSnapshot { size: 0, sha256: "" }
     if t.server != "" {
-        if t.server != t.entry || (remote != "" && remote != t.saved_remote) { return .None }
-        remote = t.saved_remote.clone()
-        snapshot = provider.DraftSnapshot { size: t.size, sha256: t.hash.clone() }
-    } else {
+        if t.server != t.entry { return .None }
+        if t.saved_remote != "" && t.hash != "" {
+            if remote != "" && remote != t.saved_remote { return .None }
+            remote = t.saved_remote.clone()
+            snapshot = provider.DraftSnapshot { size: t.size, sha256: t.hash.clone() }
+        }
+    }
+    if !provider.draft_snapshot_ok(snapshot.clone()) {
         let rid = post.find_int(mut db, "SELECT m.rid FROM messages m JOIN message_source s ON s.rid = m.rid
             WHERE m.account = ?1 AND m.id = ?2 AND length(s.raw) BETWEEN 1 AND ?3",
             [.Text(job.account.clone()), .Text(t.entry.clone()), .UInt(provider.IMAP_DRAFT_MAX)])?

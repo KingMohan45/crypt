@@ -90,6 +90,7 @@ pub fn Session.receive(mut s: Session, mut rx: std.bytes.Bytes, now_ms: u64, mut
         return .Closing
     }
     let total: u64 = rx.len()
+    if total > 0 { s.heard_ms = now_ms }
     let used: u64 = 0
     while used < total {
         let decoded: http.WsDecoded = http.ws_decode_frame(rx.view_range(used, total), FRAME_LIMIT)
@@ -101,7 +102,6 @@ pub fn Session.receive(mut s: Session, mut rx: std.bytes.Bytes, now_ms: u64, mut
                 if !frame.masked || consumed == 0 {
                     return ws_close(mut s, mut rx, mut tx, CLOSE_PROTOCOL)
                 }
-                s.heard_ms = now_ms
                 used += consumed
                 if frame.opcode == http.WS_OPCODE_TEXT {
                     if s.fragmented {

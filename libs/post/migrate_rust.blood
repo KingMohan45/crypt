@@ -117,7 +117,7 @@ priv fn mig_remove_db_files(base: str) needs { std.sys.Fs } {
 
 priv fn mig_read_file_bounded(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
     try {
-        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
         if !(st.kind is .File) || st.len > limit { return .None }
         let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -538,9 +538,8 @@ priv fn mig_copy_entries(
         let got_h: bool = mig_int0(st, 24, 0)? != 0
         let snip: str = mig_text0(st, 25)?
         let subj: str = if hsubj.len() > 0 { hsubj.clone() } else { ctitle }
-        let preview: str = if prev_raw.trim().len() > 0 { clean_line(prev_raw, 400) }
-            else if snip.trim().len() > 0 { clean_line(snip, 400) }
-            else { "" }
+        let preview: str = if clean_preview(prev_raw, 400).len() > 0 { clean_line(prev_raw, 400) } else { "" }
+        if preview.len() == 0 && snip.trim().len() > 0 { preview = clean_line(snip, 400) }
         let mid: str = mig_bare_mid(raw_mid)
         let refs_json: str = mig_parse_refs(raw_refs)
         let from_me: i64 = if addr.len() > 0 && own_addrs.contains("${a}\x1f${addr}") { 1 } else { 0 }
@@ -759,7 +758,8 @@ priv fn mig_copy_parts(
         let fname_opt: Option<str> = mig_opt_text(st, 3)?
         let declared_size: i64 = mig_int0(st, 4, 0)?
         let downloadable: i64 = mig_int0(st, 5, 1)?
-        let has_orig: bool = !st.is_null(6)?
+        let orig_blob: Vec<u8> = if st.is_null(6)? { Vec.with_capacity<u8>(0) } else { st.blob(6)? }
+        let has_orig: bool = orig_blob.len() > 0
         let readable: str = mig_text0(st, 7)?
         let charset: str = mig_text0(st, 8)?
         let cid_opt: Option<str> = mig_opt_text(st, 9)?
@@ -775,8 +775,7 @@ priv fn mig_copy_parts(
         // 1. Raw RFC 822 message source (no filename, message/rfc822 or @original).
         if (!has_fname && mime_low == "message/rfc822") || pid == "@original" {
             let raw_opt: Option<Vec<u8>> = if has_orig {
-                let b: Vec<u8> = st.blob(6)?
-                if b.len() > 0 { .Some(b) } else { .None }
+                .Some(orig_blob.clone())
             } else {
                 mig_load_cached_part(src_dir, cache_file, pid)
             }
@@ -803,8 +802,7 @@ priv fn mig_copy_parts(
                 if readable.len() > 0 {
                     cur_plain = readable
                 } else if has_orig {
-                    let b: Vec<u8> = st.blob(6)?
-                    cur_plain = mig_decode_body(b, charset, false, is_gpart)
+                    cur_plain = mig_decode_body(orig_blob.clone(), charset, false, is_gpart)
                 }
             }
             continue
@@ -813,8 +811,7 @@ priv fn mig_copy_parts(
         // 3. HTML body.
         if !has_fname && !has_cid && mime_low == "text/html" {
             if cur_html.len() == 0 && has_orig {
-                let b: Vec<u8> = st.blob(6)?
-                cur_html = mig_decode_body(b, charset, true, is_gpart)
+                cur_html = mig_decode_body(orig_blob.clone(), charset, true, is_gpart)
             }
             if cur_fb_plain.len() == 0 && readable.len() > 0 {
                 cur_fb_plain = readable
@@ -829,7 +826,7 @@ priv fn mig_copy_parts(
             continue
         }
         let data_opt: Option<Vec<u8>> = if has_orig {
-            .Some(st.blob(6)?)
+            .Some(orig_blob.clone())
         } else {
             mig_load_cached_part(src_dir, cache_file, pid)
         }

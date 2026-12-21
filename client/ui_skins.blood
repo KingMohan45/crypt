@@ -130,18 +130,66 @@ pub fn ui_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: 
     }
 }
 
+/// First active network or account status shown beside the unread count: `(kind, label)`.
+pub fn ui_band_issue(s: Shell) -> (str, str) {
+    if s.net.down { return ("Offline", "Offline") }
+    for a in s.dir.accounts {
+        if a.trouble != "" { return (a.trouble.clone(), sync_status(a)) }
+    }
+    ("", "")
+}
+
+/// Action dispatched when clicking a band status item.
+pub fn ui_issue_act(kind: str) -> Act {
+    if kind == "Keychain" { Act.UnlockKeychain { account: "" } }
+    else if kind == "Offline" { Act.Refresh }
+    else { Act.PrefsOpen }
+}
+
 /// Quiet unread count (and offline/account trouble status, if any) shared by Classic and Wide.
 pub fn ui_unread_summary(s: Shell, tabs: Vec<BandTab>, compact: bool) -> str {
     let count = s.list.unread
     for t in tabs { if t.on { count = t.unread; break } }
     let summary = band_count(count, compact)
-    let issue = if s.net.down { "Offline" } else { "" }
-    if issue == "" {
-        for a in s.dir.accounts {
-            if a.trouble != "" { issue = sync_status(a); break }
-        }
-    }
+    let (_, issue) = ui_band_issue(s)
     if issue == "" { summary } else { "${summary} · ${issue}" }
+}
+
+/// Renders the quiet unread count followed by an independently clickable status (such as
+/// `Keychain locked`) for the Classic and Wide layout bars.
+pub fn ui_draw_unread_status(mut v: ui.slab.View<Act>, s: Shell, k: Look, tabs: Vec<BandTab>, compact: bool, width: f32) {
+    let count = s.list.unread
+    for t in tabs { if t.on { count = t.unread; break } }
+    let summary = band_count(count, compact)
+    let (issue_kind, issue) = ui_band_issue(s)
+    if issue == "" {
+        let fitted = middle_fit(summary, pane_guess_w(summary, PT_META), width)
+        line(mut v, "unread", fitted, .Fixed(width), PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+        return
+    }
+    let sep_w: f32 = 10.0
+    let issue_w = std.num.min<f32>(width, pane_guess_w(issue, PT_META) + 6.0)
+    let sum_need = pane_guess_w(summary, PT_META) + 4.0
+    let show_sum = width >= sep_w + issue_w + 36.0
+    let row = v.aligned("status_row", .Fixed(width), .Fixed(26.0), 0.0, .Center)
+    if show_sum {
+        let sum_w = std.num.min<f32>(sum_need, ui.nonneg_f32(width - sep_w - issue_w))
+        let fitted_s = middle_fit(summary, pane_guess_w(summary, PT_META), sum_w)
+        line(mut v, "unread", fitted_s, .Fixed(sum_w), PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+        line(mut v, "dot", "·", .Fixed(sep_w), PANE_META_LH, font_mid(PT_META, ui.FACE_REGULAR), k.faint)
+    }
+    let said = if issue_kind == "Keychain" { "Keychain locked. Unlock Keychain" } else if issue_kind == "Offline" { "Offline. Refresh" } else { "${issue}. Open Settings" }
+    let ibox = v.stack("issue", .Fixed(issue_w), .Fixed(26.0))
+    let iid = pane_hit(mut v, "go", said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, ui_issue_act(issue_kind))
+    let inner = v.aligned("text", .Fill, .Fill, 0.0, .Center)
+    v.decorative()
+    v.pad(insets(2.0, 0.0, 2.0, 0.0))
+    let fitted_i = middle_fit(issue, pane_guess_w(issue, PT_META), ui.nonneg_f32(issue_w - 4.0))
+    let itone = if iid == s.hover { k.text } else if issue_kind == "Keychain" || issue_kind == "SignIn" { k.warn } else { k.muted }
+    line(mut v, "name", fitted_i, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), itone)
+    v.end(move inner)
+    v.end(move ibox)
+    v.end(move row)
 }
 
 /// Flat recessed search trigger button that opens the command palette (`⌘K`).

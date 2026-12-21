@@ -31,6 +31,7 @@ fn wire_duplicate(a: ReqKind, b: ReqKind) -> bool {
             false
         }
         .Directory => b is .Directory
+        .UnlockKeychain { account } => b is .UnlockKeychain { account: other } && account == other
         .View { more, .. } => {
             if b is .View { more: other, .. } { return !more && !other }
             false
@@ -98,6 +99,7 @@ pub fn list_load(mut s: Shell) {
     s.list.loading = true
     s.list.asked_ms = s.clock.now_ms
     s.list.paging = false
+    s.list.stale = false
     s.list.loaded = false
     s.list.fault = ""
     s.list.total = 0
@@ -108,6 +110,43 @@ pub fn list_load(mut s: Shell) {
     } else {
         request(mut s, .View { more: false, keep: false })
     }
+}
+
+/// Tab switch: restores the cached first page for this tab immediately (reconciling silently
+/// with the service), or on a cold miss keeps the previous tab's rows visible until the first
+/// page lands (up to 300 ms) so pressing Tab never flashes a blank tray.
+pub fn list_switch(mut s: Shell) {
+    s.feed.focused = false
+    s.feed.pointed = false
+    s.search.server_rows.clear()
+    s.search.server_label = ""
+    s.search.combined = false
+    s.search.partial = false
+    s.list.epoch += 1
+    s.list.paging = false
+    s.list.fault = ""
+    if tabs_cache_get(mut s) is .Some(entry) {
+        let rows = entry.rows.clone()
+        wire_owed(s, mut rows)
+        rows_set(mut s, move rows, false)
+        s.list.next = entry.next.clone()
+        s.list.total = entry.total
+        s.list.unread = entry.unread
+        if entry.title != "" { s.list.title = entry.title.clone() }
+        s.list.loading = false
+        s.list.stale = false
+        s.list.loaded = true
+        request(mut s, .View { more: false, keep: true })
+        return
+    }
+    s.list.next = ""
+    s.list.loading = true
+    s.list.asked_ms = s.clock.now_ms
+    s.list.loaded = false
+    s.list.total = 0
+    s.list.unread = 0
+    s.list.stale = s.rows.len() > 0
+    request(mut s, .View { more: false, keep: false })
 }
 
 /// The place on screen, read again: its rows stay as they are until the answer, which keeps
@@ -218,6 +257,7 @@ pub fn wire_command(s: Shell, r: Req) -> str {
         .Photo { ask } => photo_command(ask)
         .ArchiveCodes { on } => if on { "{\"SetAutoArchiveSignin\":true}" } else { "{\"SetAutoArchiveSignin\":false}" }
         .RenameAccount { account, name } => "{\"RenameAccount\":{\"account\":${std.json.encode(account)},\"name\":${std.json.encode(name)}}}"
+        .UnlockKeychain { account } => "{\"RequestKeychainAccess\":{\"account\":${std.json.encode(account)}}}"
         .SaveContact { name, email, phone, org } => "{\"SaveContact\":{\"name\":${std.json.encode(name)},\"email\":${std.json.encode(email)},\"phone\":${std.json.encode(phone)},\"org\":${std.json.encode(org)}}}"
         .ImportVcard { vcard, source } => "{\"ImportVcard\":{\"vcard\":${std.json.encode(vcard)},\"source\":${std.json.encode(source)}}}"
         .ExportVcard => "{\"ExportVcard\":{}}"
@@ -406,7 +446,8 @@ pub fn wire_pop(mut s: Shell) -> Option<str> {
         let command = wire_command(s, r)
         if r.kind is .SaveDraft { s.draft.dirty = false }
         if r.kind is .FindHere { .. } { rf_sent(mut s) }
-        if r.kind is .Mail { key, .. } { wire_expect(mut s, key) }
+        // A Mail action asked again after Stale or Full adds its echo only once.
+        if r.kind is .Mail { key, .. } && r.tries < 2 { wire_expect(mut s, key) }
         // A reply's own Done (reply_done.blood). Asked again after Stale or Full, its echo is
         // expected already.
         if r.kind is .ReplyDone { key, .. } && r.tries < 2 { wire_expect(mut s, key) }
@@ -620,15 +661,25 @@ fn wire_listed(page: Vec<Row>, key: Key) -> bool {
 fn wire_keep_tail(s: Shell, mut page: Vec<Row>) {
     let floor: i64 = 0
     let any = false
+    let all_floor: i64 = 0
+    let any_all = false
     let label = ""
     for r in page {
         if r.kind == RowKind.Heading { label = r.label.clone() }
-        else if !any || r.date_ms < floor {
-            floor = r.date_ms
-            any = true
+        else {
+            if !any_all || r.date_ms < all_floor {
+                all_floor = r.date_ms
+                any_all = true
+            }
+            if r.kind == RowKind.Thread && r.pinned { continue }
+            if !any || r.date_ms < floor {
+                floor = r.date_ms
+                any = true
+            }
         }
     }
-    if !any { return }
+    if !any_all { return }
+    if !any { floor = all_floor }
     let held = false
     let heading = Row {}
     for i in 0..s.rows.len() {
@@ -658,13 +709,14 @@ fn wire_hollow(sections: std.json.Value, id: str) -> bool {
     false
 }
 
-fn wire_page(mut s: Shell, data: std.json.Value, move page: Vec<Row>, more: bool, keep: bool) {
+fn wire_page(mut s: Shell, data: std.json.Value, move page: Vec<Row>, more: bool, keep: bool) -> Vec<Row> {
     let next = word(data, "next")
     // The grouped Feed's rows are the service's while a page is read into them, and are folded
     // again once the list knows whether more follows (feed_groups.blood).
     let fold = feed_groups_unfold(mut s)
     let before = s.rows.len()
     wire_owed(s, mut page)
+    let raw = if !more { page.clone() } else { [] }
     if more {
         rows_append(mut s, move page)
     } else {
@@ -675,6 +727,7 @@ fn wire_page(mut s: Shell, data: std.json.Value, move page: Vec<Row>, more: bool
     s.list.next = move next
     if !keep { s.list.loading = false }
     if more || !keep { s.list.paging = false }
+    s.list.stale = false
     s.list.loaded = true
     s.list.fault = ""
     wire_revision(mut s, data)
@@ -686,6 +739,7 @@ fn wire_page(mut s: Shell, data: std.json.Value, move page: Vec<Row>, more: bool
     feed_groups_topup(mut s)
     // The place that is back after one person's mail has its cursor where it was (correspondent.blood).
     cor_landed(mut s)
+    raw
 }
 
 fn wire_view(mut s: Shell, data: std.json.Value, more: bool, keep: bool) {
@@ -734,7 +788,9 @@ fn wire_view(mut s: Shell, data: std.json.Value, more: bool, keep: bool) {
         }
     }
     if s.list.tab == "" { s.list.tab = move active }
-    wire_page(mut s, data, move page, more, keep)
+    let raw = wire_page(mut s, data, move page, more, keep)
+    if !more { tabs_cache_put(mut s, raw, s.list.next.clone(), s.list.total, s.list.unread, s.list.title.clone()) }
+    rk_flush_follows(mut s)
 }
 
 fn wire_search(mut s: Shell, data: std.json.Value, more: bool) {
@@ -761,7 +817,7 @@ fn wire_search(mut s: Shell, data: std.json.Value, more: bool) {
     // until one of theirs comes (correspondent.blood).
     cor_sift(mut s, data, more, mut page)
     s.list.total = s.search.total
-    wire_page(mut s, data, move page, more, false)
+    let _ = wire_page(mut s, data, move page, more, false)
     cor_walk(mut s)
     s.list.unread = 0
     for row in s.rows {
@@ -1133,6 +1189,7 @@ fn wire_submission(mut s: Shell, data: std.json.Value) -> bool {
     s.draft.done_after_send = false
     let follow_ms = s.draft.follow_ms
     s.draft.follow_ms = 0
+    if follow_ms > 0 { rk_queue_follow(mut s, data, follow_ms) }
     let account = word(data, "account")
     if account == "" { account = s.draft.account.clone() }
     let manual = word(field(data, "waiting"), "reason") == "manual"
@@ -1163,7 +1220,6 @@ fn wire_submission(mut s: Shell, data: std.json.Value) -> bool {
     s.say(notice, .Quiet, "Undo", .UndoSend, std.num.min<u64>(15000, std.num.max<u64>(3000, hold)))
     // The reply is in its ordinary hold: its own conversation may be marked done now.
     if done { rd_queued(mut s, data) }
-    if follow_ms > 0 { rk_on_submission(mut s, data, follow_ms) }
     true
 }
 
@@ -1237,6 +1293,12 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
             if tag != "Configured" { return false }
             request(mut s, .Directory)
             s.say("Account renamed", .Quiet, "", .Nothing, 2500)
+        }
+        .UnlockKeychain { .. } => {
+            if tag != "Configured" { return false }
+            request(mut s, .Directory)
+            if s.online && !s.net.down { request(mut s, .CheckMail) }
+            s.say("Keychain unlocked", .Quiet, "", .Nothing, 3500)
         }
         .SaveContact { .. } => {
             if tag != "ContactSaved" { return false }
@@ -1712,6 +1774,19 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             if name == "Invalid" { words = "That account name isn’t available." }
             tell = true
         }
+        .UnlockKeychain { .. } => {
+            let reason = word(field(err, "Provider"), "reason")
+            if reason == "keychainDenied" {
+                s.say("Keychain access was canceled.", .Quiet, "", .Nothing, 4000)
+            } else if reason == "keychainWouldAsk" {
+                s.say("Keychain is still locked. Unlock it in Keychain Access, then try again.", .Warn, "", .Nothing, 6500)
+            } else if name == "Stale" {
+                s.say("No saved Keychain entry found. Sign in again in Settings.", .Warn, "", .Nothing, 6500)
+            } else {
+                s.say("Couldn’t read from Keychain.", .Warn, "", .Nothing, 5000)
+            }
+            return
+        }
         .SaveContact { .. } => {
             s.contact_card.busy = false
             s.contact_card.pending_mac_save = false
@@ -1777,6 +1852,10 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
         .View { .. } | .Search { .. } => {
             s.list.loading = false
             s.list.paging = false
+            if s.list.stale {
+                s.list.stale = false
+                rows_set(mut s, [], false)
+            }
             s.list.fault = tabs_fault(s, name, words)
             said = s.rows.len() == 0
         }

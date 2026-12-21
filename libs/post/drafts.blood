@@ -198,9 +198,11 @@ priv fn dr_arrived(own: Vec<str>, aliases: Vec<str>, primary: str, delivery: Vec
 priv fn dr_recipients(mut f: dr_Fields, mode: str, own: Vec<str>, aliases: Vec<str>, sender: Person, mine: bool,
                       recipients: str, cc: str, facts: detail_Facts) {
     let skip = own.clone()
-    for a in facts.delivery { if !skip.contains(a) { skip.push(a.clone()) } }
+    for a in facts.delivery {
+        if dr_is_own(a.clone(), own.clone(), aliases.clone()) && !skip.contains(a) { skip.push(a.clone()) }
+    }
     let seen: Vec<str> = []
-    if mine || dr_is_own(sender.address, skip, aliases) {
+    if mine || dr_is_own(sender.address, own, aliases) {
         let first: Option<Person> = .None
         for p in people_of(recipients) {
             if first is .None && p.address != "" { first = .Some(p.clone()) }
@@ -257,9 +259,12 @@ priv fn dr_origin(mut db: sqlite.Db, mut d: dr_Composition, parent: str, own: Ve
     let date: str = st.text(5)?
     let text: str = st.text(6)?
     let mid: str = st.text(7)?
-    d.thread = .Some(st.text(8)?)
-    d.parent = .Some(parent.clone())
-    d.refs = dr_refs(st.text(10)?, mid)
+    let forward: bool = d.mode == "Forward"
+    if !forward {
+        d.thread = .Some(st.text(8)?)
+        d.parent = .Some(parent.clone())
+        d.refs = dr_refs(st.text(10)?, mid)
+    }
     let page = detail_page(mut db)?
     let facts = detail_message_facts(mut db, page, st.int(11)?)? ?? detail_Facts {}
     let cc = st.text(3)?
@@ -273,7 +278,6 @@ priv fn dr_origin(mut db: sqlite.Db, mut d: dr_Composition, parent: str, own: Ve
             d.sender = .Some(lower(sender.address))
         }
     }
-    let forward: bool = d.mode == "Forward"
     d.fields.subject = dr_subject(subject, forward)
     if forward {
         d.quoted = "---------- Forwarded message ----------\nFrom: ${sender.line()}\nDate: ${date}\nSubject: ${subject}\nTo: ${recipients}\n\n${text}"
@@ -298,6 +302,7 @@ pub fn dr_begin_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut 
     let account: str = want_text(args, "account")?
     let mode: str = dr_mode(args)?
     let parent: Option<str> = opt_text(args, "parent")?
+    let forward_source: Option<str> = parent.clone()
     let sender: Option<str> = opt_text(args, "from")?
     if !account_exists(mut db, account)? { fail invalid() }
     let requested: Option<str> = opt_text(args, "id")?
@@ -326,7 +331,7 @@ pub fn dr_begin_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut 
     }
     if d.sender is .None && own.len() > 0 { d.sender = .Some(own[0].clone()) }
     dr_store(mut db, d, now_ms)?
-    if d.mode == "Forward" && d.parent is .Some(source) {
+    if d.mode == "Forward" && forward_source is .Some(source) {
         dr_forward_files(mut db, id, d.account, source, now_ms)?
     }
     dr_answer(mut db, id, mut out)?

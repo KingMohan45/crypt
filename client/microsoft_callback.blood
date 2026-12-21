@@ -37,7 +37,8 @@ priv fn microsoft_peer_end(mut sockets: depot.Sockets, mut peer: MicrosoftPeer, 
 
 /// Ignore unrelated browser requests and unrelated states. Give an incomplete head three
 /// seconds, independent of the five-minute authorization deadline.
-fn microsoft_wait(listener: std.os.Fd, mut attempt: provider.MsAttempt, rx: std.sync.Channel<Work>) -> str
+fn microsoft_wait(listener: std.os.Fd, mut attempt: provider.MsAttempt, rx: std.sync.Channel<Work>,
+                     svc_replies: std.sync.Sink<depot.Reply>) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let sockets = depot.Sockets.open(listener, 4)?
     defer sockets.close()
@@ -46,6 +47,9 @@ fn microsoft_wait(listener: std.os.Fd, mut attempt: provider.MsAttempt, rx: std.
     loop {
         match rx.try_recv() {
             .Err(.Empty) => ()
+            .Ok(.ServiceAsk { .. }) => {
+                let _ = svc_replies.send(depot.Reply { result: "{\"err\":\"Busy\"}", wake_at: 0 })
+            }
             _ => return "Cancelled"
         }
         let span = attempt.wait_ms(80)

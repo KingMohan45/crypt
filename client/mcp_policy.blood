@@ -387,6 +387,7 @@ pub fn agent_forget(profile_dir: str, client_id: str) -> bool needs { std.sys.Fs
 }
 
 /// Whether `policy` allows an account ID or mailbox ID (e.g. `"acct:inbox"`).
+/// A mailbox entry never authorizes its whole parent account.
 pub fn agent_scope_allows(p: AgentPolicy, target: str) -> bool {
     if p.scope_all || target.len() == 0 { return true }
     for i in 0..p.scope_ids.len() {
@@ -394,8 +395,17 @@ pub fn agent_scope_allows(p: AgentPolicy, target: str) -> bool {
         if entry == "all" || entry == target { return true }
         // An account entry `"acct"` allows any mailbox `"acct:..."`.
         if target.starts_with("${entry}:") { return true }
-        // A mailbox entry `"acct:inbox"` allows querying account `"acct"` (further filtered per mailbox).
-        if entry.starts_with("${target}:") { return true }
+    }
+    false
+}
+
+/// Whether `policy` allows listing account `account` as a container when some of its mailboxes
+/// are in scope. Only for account listings whose mailboxes are filtered individually.
+pub fn agent_scope_allows_account_prefix(p: AgentPolicy, account: str) -> bool {
+    if p.scope_all || account.len() == 0 { return true }
+    if agent_scope_allows(p, account) { return true }
+    for i in 0..p.scope_ids.len() {
+        if p.scope_ids[i].starts_with("${account}:") { return true }
     }
     false
 }

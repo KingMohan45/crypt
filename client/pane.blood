@@ -101,6 +101,8 @@ fn pane_sheet_up(s: Shell) -> bool {
 
 fn pane_notice_up(s: Shell) -> bool { s.notice.on && !pane_sheet_up(s) }
 
+pub fn pane_notice_animating(s: Shell) -> bool { pane_notice_up(s) && s.notice.life_ms > 0 }
+
 /// `hit` with no focus ring of its own. Tab is the mailbox's key (the next tab), so a control of
 /// the frame only ever has the keys because the pointer pressed it, and a ring left on it by the
 /// next key would mark nothing: the cursor's fill is the list's one mark.
@@ -363,14 +365,15 @@ fn pane_list(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     let port = v.col("port", .Fill, .Fill, 0.0)
     v.pad(insets(0.0, ROW_INSET, 0.0, ROW_INSET))
     v.clip()
+    let timed_out_stale = s.list.stale && s.dir.loaded && s.clock.now_ms >= s.list.asked_ms + 300
     let at = feed_at(s)
     let rows = v.list("rows", .Fill, .Fill, at)
-    pane_rows(mut v, s, k, m, at)
+    if !timed_out_stale { pane_rows(mut v, s, k, m, at) }
     v.end(move rows)
     v.end(move port)
-    if s.rows.len() == 0 {
+    if s.rows.len() == 0 || timed_out_stale {
         pane_state(mut v, s, k, m)
-    } else if !pane_sheet_up(s) {
+    } else if !pane_sheet_up(s) && !s.list.stale {
         // A later page is asked for well ahead of the scroll, so its line shows only once the
         // rows on screen run out. While the service is down the notice has said why.
         let waiting = s.list.paging && at.end >= s.rows.len()
@@ -806,7 +809,9 @@ fn pane_folders(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     let layer = sheet_layer(mut v, "folders", k)
     let _ = pane_hit(mut v, "close", "Close folders", ui.Color.clear(), ui.Color.clear(), s.hover, 0.0, Act.ToggleFolders)
     let pos = v.col("pos", .Fill, .Fill, 0.0)
-    v.pad(insets(GUTTER, GUTTER, ui.nonneg_f32(m.width - GUTTER - FOLDERS_W), GUTTER))
+    let top: f32 = if s.controls_end > 0.0 { BAND } else { GUTTER }
+    let sheet_w = std.num.min<f32>(FOLDERS_W, ui.nonneg_f32(m.width - 2.0 * GUTTER))
+    v.pad(insets(GUTTER, top, ui.nonneg_f32(m.width - GUTTER - sheet_w), GUTTER))
     let sheet = v.col("sheet", .Fill, .Fill, 0.0)
     v.style(sheet_style(k))
     let places = v.scroll("places", .Fill, .Fill, 0.0)

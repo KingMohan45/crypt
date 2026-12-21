@@ -68,6 +68,7 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
         if s.palette.mode == PaletteMode.SearchTips {
             v.key(.Char { ch: '/' }, chord(), .PaletteClose)
             v.key(.Char { ch: '/' }, ui.slab.Mods { cmd: true, shift: true }, .PaletteClose)
+            v.key(.Char { ch: '?' }, ui.slab.Mods { cmd: true, shift: true }, .PaletteClose)
         }
         // In a space's editor Return runs the row under the cursor (it ticks an inbox) and
         // Command-Return keeps the space from any row, as its row's keycaps say (spaces.blood).
@@ -89,7 +90,7 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
     // put the keys on one of the card's other keys, Return presses that one, as the toolkit has it.
     if s.contact_card.open {
         v.key(.Escape, bare(), .Contact { act: .Close })
-        if s.focus != fid_contact_cancel() { v.key(.Enter, bare(), .Contact { act: .Submit }) }
+        if s.typing || s.focus.is_none() || s.focus == fid_contact_save() { v.key(.Enter, bare(), .Contact { act: .Submit }) }
         return
     }
     if s.link.open {
@@ -235,6 +236,7 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
         // whether Shift is reported beside a slash that takes it, so it is bound both ways.
         v.key(.Char { ch: '/' }, chord(), .SearchTips)
         v.key(.Char { ch: '/' }, ui.slab.Mods { cmd: true, shift: true }, .SearchTips)
+        v.key(.Char { ch: '?' }, ui.slab.Mods { cmd: true, shift: true }, .SearchTips)
         return
     }
     // The welcome's address has the keys (welcome.blood): Return goes on, Escape lets them go.
@@ -303,13 +305,15 @@ pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
     // Sign-in code strip shortcuts (outside compose only) and fixed reader navigation keys.
     code_keys(s, mut b, mut v)
     rk_keys(s, mut b, mut v)
-    // Every command's keys: the preset's, or the person's own (Settings › Keyboard).
-    keymap_bind_all(s, mut b, mut v)
+    // Fixed keys first, then every command's keys: the preset's, or the person's own
+    // (Settings › Keyboard).
     extra_keys(s, mut b, mut v)
+    keymap_bind_all(s, mut b, mut v)
     // Command-slash lists search's tips from its results as from its field. Here it is asked
     // for last: a keymap that gave the key to a command of its own keeps it (search_tips.blood).
     if s.search.open && search_tips_offered(s) {
         let _ = keymap_put(mut b, mut v, .Char { ch: '/' }, chord(), .SearchTips)
         let _ = keymap_put(mut b, mut v, .Char { ch: '/' }, ui.slab.Mods { cmd: true, shift: true }, .SearchTips)
+        let _ = keymap_put(mut b, mut v, .Char { ch: '?' }, ui.slab.Mods { cmd: true, shift: true }, .SearchTips)
     }
 }

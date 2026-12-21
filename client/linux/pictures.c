@@ -97,6 +97,7 @@ uint64_t blood_crypt_picture(uint64_t kind, const uint8_t *data, uint64_t length
     int (*loaderClose)(void *, void *) = dlsym(lib, "gdk_pixbuf_loader_close");
     void *(*loaderGetPixbuf)(void *) = dlsym(lib, "gdk_pixbuf_loader_get_pixbuf");
     void *(*applyOrientation)(void *) = dlsym(lib, "gdk_pixbuf_apply_embedded_orientation");
+    void *(*ref)(void *) = dlsym(lib, "g_object_ref");
     void *(*scaleSimple)(void *, int, int, int) = dlsym(lib, "gdk_pixbuf_scale_simple");
     int (*getWidth)(void *) = dlsym(lib, "gdk_pixbuf_get_width");
     int (*getHeight)(void *) = dlsym(lib, "gdk_pixbuf_get_height");
@@ -108,7 +109,7 @@ uint64_t blood_crypt_picture(uint64_t kind, const uint8_t *data, uint64_t length
                                  void (*)(void *, void *), int) = dlsym(lib, "g_signal_connect_data");
     void (*unref)(void *) = dlsym(lib, "g_object_unref");
     if (!loaderNew || !loaderSetSize || !loaderWrite || !loaderClose || !loaderGetPixbuf ||
-        !applyOrientation || !scaleSimple || !getWidth || !getHeight || !getRowstride ||
+        !applyOrientation || !ref || !scaleSimple || !getWidth || !getHeight || !getRowstride ||
         !getChannels || !getBitsPerSample || !getPixels || !connectData || !unref) return 0;
 
     const uint64_t feed = kind == 3 ? firstImage(data, length) : length;
@@ -125,6 +126,8 @@ uint64_t blood_crypt_picture(uint64_t kind, const uint8_t *data, uint64_t length
     // The loader's own picture, then one of ours standing the way its metadata says.
     void *loaded = ok ? loaderGetPixbuf(loader) : NULL;
     void *pixbuf = loaded ? applyOrientation(loaded) : NULL;
+    // applyOrientation answers NULL when the picture carries no orientation to apply.
+    if (!pixbuf && loaded) pixbuf = ref(loaded);
     unref(loader);
     if (!pixbuf) return 0;
 

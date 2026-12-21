@@ -598,12 +598,13 @@ fn nav_trouble(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, a: Account) 
     let words = "${name} · ${issue}"
     let cell = v.col_ix(i, .Fill, .Fixed(24.0), 0.0)
     let box = v.stack("row", .Fill, .Fill)
-    let _ = pane_hit(mut v, "open", words, ui.Color.clear(), k.picked, s.hover, R_KEY, Act.PrefsOpen)
+    let act = if a.trouble == "Keychain" { Act.UnlockKeychain { account: a.id.clone() } } else { Act.PrefsOpen }
+    let _ = pane_hit(mut v, "open", words, ui.Color.clear(), k.picked, s.hover, R_KEY, act)
     let c = v.aligned("c", .Fill, .Fill, 0.0, .Center)
     v.decorative()
     v.pad(insets(10.0, 0.0, 10.0, 0.0))
     line(mut v, "words", words, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR),
-        if a.trouble == "SignIn" { k.bad } else { k.muted })
+        if a.trouble == "SignIn" { k.bad } else if a.trouble == "Keychain" { k.warn } else { k.muted })
     v.end(move c)
     v.end(move box)
     v.end(move cell)

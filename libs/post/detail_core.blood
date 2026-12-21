@@ -267,7 +267,8 @@ pub fn detail_mailbox_line(name: str, mailbox: str) -> str {
     let text: str = kept.to_str() ?? ""
     let shown: str = text.trim()
     if shown.len() == 0 || shown == mailbox { return mailbox.clone() }
-    "${shown} <${mailbox}>"
+    let list: Vec<letter.Address> = [letter.Address { name: shown.clone(), mailbox: mailbox.clone() }]
+    letter.address_text(list)
 }
 
 /// At most `max` bytes of `text`, cut at a character boundary.

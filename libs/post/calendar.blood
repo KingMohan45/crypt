@@ -678,7 +678,7 @@ pub fn cal_unfold(bytes: [u8]) -> Vec<str> {
     let have: bool = false
     let too_long: bool = false
     let n: u64 = bytes.len()
-    let i: u64 = 0
+    let i: u64 = if n >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
     loop {
         let lf: u64 = std.bytes.find_byte(bytes, i, n, '\n')
         let end: u64 = if lf > i && bytes[lf - 1] == '\r' { lf - 1 } else { lf }

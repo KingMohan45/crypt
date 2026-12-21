@@ -227,7 +227,12 @@ pub fn meet_when_words(start: MeetTime, end: MeetTime, all_day: bool, c: Clock, 
             return "${day_s}, all day"
         }
         let valid_e = has_e && meet_wh_total_mins(e_days, e_mins) >= s_tot
-        return meet_wh_timed_words(s_days, s_mins, valid_e, e_days, e_mins, now_year, c.hour12)
+        let words = meet_wh_timed_words(s_days, s_mins, valid_e, e_days, e_mins, now_year, c.hour12)
+        if start.zone.len() > 0 {
+            let zw = meet_zone_words(start.zone)
+            if zw.len() > 0 { return "${words} (in ${zw})" }
+        }
+        return words
     }
 
     let (ls_days, ls_mins) = match meet_wh_wall(start.local) {

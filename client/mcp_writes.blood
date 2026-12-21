@@ -230,7 +230,7 @@ pub fn mcp_writes_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
         "send_draft" => wr_send_draft(tx, rx, policy, args)
         "send_later" => wr_send_later(tx, rx, policy, args)
         "reschedule_send" => wr_reschedule_send(tx, rx, policy, args)
-        "cancel_send" | "undo_send" => wr_cancel_send(tx, rx, args)
+        "cancel_send" | "undo_send" => wr_cancel_send(tx, rx, policy, args)
         _ => .Unknown
     }
 }
@@ -625,28 +625,6 @@ priv fn wr_unsubscribe(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 
 // --- Compose & send helpers ---
 
-priv fn wr_pick_account(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    policy: AgentPolicy, requested: str) -> Result<str, McpCall> {
-    if requested.len() > 0 {
-        if !agent_scope_allows(policy, requested) {
-            return .Err(.Refused { sentence: "Account is outside client scope." })
-        }
-        return .Ok(requested.clone())
-    }
-    let ok = match mcpc_ask(tx, rx, "\"Directory\"") { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let accs = field(field(ok, "Directory"), "accounts")
-    let fallback = ""
-    for i in 0..length(accs) {
-        let a = wire_at(accs, i)
-        let aid = wire_string(field(field(a, "info"), "id"))
-        if aid.len() == 0 || !agent_scope_allows(policy, aid) { continue }
-        if wire_flag(field(a, "rights"), "can_send") { return .Ok(aid) }
-        if fallback.len() == 0 { fallback = aid }
-    }
-    if fallback.len() > 0 { return .Ok(fallback) }
-    .Err(.Refused { sentence: "No account is available to compose in." })
-}
-
 priv fn wr_save_draft_cmd(id: str, rev: i64, from_addr: str, to: Vec<str>, cc: Vec<str>, bcc: Vec<str>,
     subject: str, body: str, receipt: bool) -> str {
     let from_part = if from_addr.len() > 0 { ",\"from\":${std.json.encode(from_addr)}" } else { "" }
@@ -701,7 +679,10 @@ priv fn wr_create_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
     let .Some(reply_to) = mcpc_str(args, "reply_to", 1024) else { return .Invalid { sentence: "reply_to must be a string." } }
     let .Some(mode_in) = mcpc_str(args, "mode", 16) else { return .Invalid { sentence: "mode must be a string." } }
     let .Some(receipt) = mcpc_bool(args, "request_read_receipt", false) else { return .Invalid { sentence: "request_read_receipt must be a boolean." } }
-    let account = match wr_pick_account(tx, rx, policy, req_acc) { .Ok(v) => v, .Err(e) => return e }
+    if mcpc_has(args, "to") && mcpc_strs(args, "to", 100) is .None { return .Invalid { sentence: "to must be an array of strings." } }
+    if mcpc_has(args, "cc") && mcpc_strs(args, "cc", 100) is .None { return .Invalid { sentence: "cc must be an array of strings." } }
+    if mcpc_has(args, "bcc") && mcpc_strs(args, "bcc", 100) is .None { return .Invalid { sentence: "bcc must be an array of strings." } }
+    let account = match mcpx_pick_draft_account(tx, rx, policy, req_acc, reply_to, from_addr) { .Ok(v) => v, .Err(e) => return e }
     let wire_mode = if mode_in == "reply" { "Reply" }
         else if mode_in == "reply_all" { "ReplyAll" }
         else if mode_in == "forward" { "Forward" }
@@ -917,7 +898,7 @@ priv fn wr_send_email(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     let .Some(req_acc) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
     let .Some(from_addr) = mcpc_str(args, "from", 320) else { return .Invalid { sentence: "from must be a string." } }
     let .Some(receipt) = mcpc_bool(args, "request_read_receipt", false) else { return .Invalid { sentence: "request_read_receipt must be a boolean." } }
-    let account = match wr_pick_account(tx, rx, policy, req_acc) { .Ok(v) => v, .Err(e) => return e }
+    let account = match mcpx_pick_draft_account(tx, rx, policy, req_acc, "", from_addr) { .Ok(v) => v, .Err(e) => return e }
     let from_part = if from_addr.len() > 0 { ",\"from\":${std.json.encode(from_addr)}" } else { "" }
     let b_ok = match mcpc_ask(tx, rx, "{\"BeginDraft\":{\"account\":${std.json.encode(account)},\"mode\":\"New\"${from_part}}}") {
         .Ok(v) => v
@@ -998,11 +979,21 @@ priv fn wr_reschedule_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
     if at_ms < earliest {
         return .Refused { sentence: "at_ms must be at least ${agent_hold_ms(policy)} ms in the future." }
     }
+    let cur_ok = match mcpc_ask(tx, rx, "{\"Outgoing\":${op}}") { .Ok(v) => v, .Err(e) => return e }
+    let cur = field(cur_ok, "Submission")
+    if !(cur is .Object { .. }) { return .Refused { sentence: "No outgoing operation with that id." } }
+    if !agent_scope_allows(policy, wire_string(field(cur, "account"))) {
+        return .Refused { sentence: "Outgoing operation is outside client scope." }
+    }
     let ok = match mcpc_ask(tx, rx, "{\"Reschedule\":{\"op\":${op},\"at_ms\":${at_ms}}}") { .Ok(v) => v, .Err(e) => return e }
     .Done { json: "{\"submission\":${mcpc_scrub_json(field(ok, "Submission"))}}" }
 }
 
-priv fn wr_cancel_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, args: std.json.Value) -> McpCall {
+priv fn wr_cancel_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !policy.allow_send {
+        return .Refused { sentence: "Cancelling sends is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
+    }
     if !mcpc_only(args, ["op", "operation"]) { return .Invalid { sentence: "Unknown argument for cancel_send." } }
     let op: i64 = 0
     if mcpc_has(args, "operation") {
@@ -1013,6 +1004,12 @@ priv fn wr_cancel_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
         op = n
     } else {
         return .Invalid { sentence: "operation (or op) is required." }
+    }
+    let cur_ok = match mcpc_ask(tx, rx, "{\"Outgoing\":${op}}") { .Ok(v) => v, .Err(e) => return e }
+    let cur = field(cur_ok, "Submission")
+    if !(cur is .Object { .. }) { return .Refused { sentence: "No outgoing operation with that id." } }
+    if !agent_scope_allows(policy, wire_string(field(cur, "account"))) {
+        return .Refused { sentence: "Outgoing operation is outside client scope." }
     }
     // `UndoSend` withdraws both held and scheduled sends and restores the draft to open state.
     let ok = match mcpc_ask(tx, rx, "{\"UndoSend\":${op}}") { .Ok(v) => v, .Err(e) => return e }

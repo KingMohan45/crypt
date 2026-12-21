@@ -83,8 +83,13 @@ pub fn contact_open(mut s: Shell, name: str, phone: str, email: str) {
     s.contact_card.email.set(email.trim().clone())
     s.contact_card.org.set("")
     s.contact_card.also_macos = std.os.macos() && s.native.contacts_status == 3 && s.prefs.contact_pictures
-    s.focus_next = if name.trim().len() == 0 { fid_contact(.Name) } else { fid_contact_save() }
+    s.contact_card.pending_mac_save = false
+    s.contact_card.mac_name = ""
+    s.contact_card.mac_email = ""
+    s.contact_card.mac_phone = ""
+    s.contact_card.mac_org = ""
     red_blur(mut s)
+    s.focus_next = if name.trim().len() == 0 { fid_contact(.Name) } else { fid_contact_save() }
 }
 
 pub fn contact_open_from_link(mut s: Shell) {
@@ -105,10 +110,20 @@ pub fn contact_close(mut s: Shell) {
     red_blur(mut s)
 }
 
+/// A close the person asked for: a save still in flight must not go on to Apple Contacts.
+fn contact_dismiss(mut s: Shell) {
+    s.contact_card.pending_mac_save = false
+    s.contact_card.mac_name = ""
+    s.contact_card.mac_email = ""
+    s.contact_card.mac_phone = ""
+    s.contact_card.mac_org = ""
+    contact_close(mut s)
+}
+
 pub fn contact_reduce(mut s: Shell, act: ContactAct) {
     match act.clone() {
         .OpenNew => contact_open(mut s, "", "", "")
-        .Close => contact_close(mut s)
+        .Close => contact_dismiss(mut s)
         .Edit { field, change } => {
             if !s.contact_card.open || s.contact_card.busy { return }
             let _ = match field {

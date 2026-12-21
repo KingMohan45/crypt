@@ -34,8 +34,10 @@ pub struct AccountPace {
     last_sync_ms: u64 = 0
     last_meta_ms: u64 = 0
     next_sync_ms: u64 = 0
+    next_send_ms: u64 = 0
     next_flush_ms: u64 = 0
     failures: u32 = 0
+    send_failures: u32 = 0
     flush_failures: u32 = 0
     idle_active: bool = false
     nudged: bool = false
@@ -124,8 +126,10 @@ priv fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
                 last_sync_ms: p.last_sync_ms,
                 last_meta_ms: p.last_meta_ms,
                 next_sync_ms: p.next_sync_ms,
+                next_send_ms: p.next_send_ms,
                 next_flush_ms: p.next_flush_ms,
                 failures: p.failures,
+                send_failures: p.send_failures,
                 flush_failures: p.flush_failures,
                 idle_active: p.idle_active,
                 nudged: p.nudged,
@@ -173,9 +177,11 @@ pub fn autosync_reset_backoff(mut sched: AutoSync, account: str) {
     for i in 0..sched.paces.len() {
         if account == "" || sched.paces[i].account == account {
             sched.paces[i].failures = 0
+            sched.paces[i].send_failures = 0
             sched.paces[i].flush_failures = 0
             sched.paces[i].last_meta_ms = 0
             sched.paces[i].next_sync_ms = 0
+            sched.paces[i].next_send_ms = 0
             sched.paces[i].next_flush_ms = 0
         }
     }
@@ -254,7 +260,7 @@ pub fn autosync_sign_in_from_secret(stored: StoredSecret, remote: post.Remote) -
         smtp_host,
         smtp_port,
         send: can_send,
-        write: if is_gmail { stored.write } else { true },
+        write: stored.write,
         folder: "INBOX",
         expires_ms,
         expires_ns: 0,
@@ -335,11 +341,11 @@ pub fn autosync_apply_sessions(mut s: Shell, online: bool, authorized: Vec<str>,
     let n = blocked.len()
     if n > 0 {
         let words = if n == 1 {
-            "Keychain access is needed for 1 account. Open Settings to unlock."
+            "Keychain access is needed for 1 account."
         } else {
-            "Keychain access is needed for ${n} accounts. Open Settings to unlock."
+            "Keychain access is needed for ${n} accounts."
         }
-        s.say(words, .Warn, "", .Nothing, 12000)
+        s.say(words, .Warn, "Unlock", .UnlockKeychain, 12000)
     }
 }
 
@@ -398,6 +404,18 @@ priv fn min_nonzero(a: u64, b: u64) -> u64 {
     std.num.min<u64>(a, b)
 }
 
+priv fn record_send_failure(mut sched: AutoSync, account: str, now_ms: u64) {
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].send_failures += 1
+    sched.paces[idx].next_send_ms = now_ms + autosync_backoff_ms(sched.paces[idx].send_failures)
+}
+
+priv fn record_send_ok(mut sched: AutoSync, account: str) {
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].send_failures = 0
+    sched.paces[idx].next_send_ms = 0
+}
+
 priv fn record_flush_failure(mut sched: AutoSync, account: str, now_ms: u64) {
     let idx = pace_index(mut sched, account)
     sched.paces[idx].flush_failures += 1
@@ -418,11 +436,12 @@ priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
         if !logins[i].send { continue }
         let account = logins[i].account.clone()
         if account_blocked_trouble(mut db, account)? { continue }
-        if pace_find(sched, account) is .Some(p) && p.next_flush_ms > now_ms { continue }
+        if pace_find(sched, account) is .Some(p) && p.next_send_ms > now_ms { continue }
         if !post.transfer_rights(mut db, account)?.queue { continue }
         if !has_due_outbox(mut db, account, now_ms)? { continue }
         if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
-            record_flush_failure(mut sched, account, now_ms)
+            post.sync_outcome(mut db, account, "SignIn", now_ms)?
+            record_send_failure(mut sched, account, now_ms)
             return (true, false)
         }
         let login = logins[i].clone()
@@ -449,8 +468,8 @@ priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             }
             _ => false
         }
-        if ok && res.unresolved == 0 { record_flush_ok(mut sched, account) }
-        else { record_flush_failure(mut sched, account, now_ms) }
+        if ok && res.unresolved == 0 { record_send_ok(mut sched, account) }
+        else { record_send_failure(mut sched, account, now_ms) }
         let changed = res.delivered > 0 || res.unresolved > 0 || post.revision(mut db)? != rev
         return (true, changed)
     }
@@ -471,6 +490,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         let drafts_due = if limited { false } else { post.draft_jobs_due(mut db, account, now_ms)? }
         if ripe == 0 && !drafts_due { continue }
         if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
+            post.sync_outcome(mut db, account, "SignIn", now_ms)?
             record_flush_failure(mut sched, account, now_ms)
             return (true, false)
         }
@@ -545,6 +565,7 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             let pre_idx = pace_index(mut sched, account)
             sched.paces[pre_idx].nudged = false
             if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
+                post.sync_outcome(mut db, account, "SignIn", now_ms)?
                 let idx = pace_index(mut sched, account)
                 sched.paces[idx].failures += 1
                 sched.paces[idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[idx].failures)
@@ -600,6 +621,7 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
     for login in logins {
         let account = login.account.clone()
         if account_blocked_trouble(mut db, account)? { continue }
+        let send_wait = if pace_find(sched, account) is .Some(p) { p.next_send_ms } else { 0u64 }
         let flush_wait = if pace_find(sched, account) is .Some(p) { p.next_flush_ms } else { 0u64 }
         let rights = post.transfer_rights(mut db, account)?
         if login.send && rights.queue {
@@ -609,7 +631,7 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
                 [.Text(account.clone()), .UInt(now)])?
             if out_due is .Some(ms) {
                 let due_u = if ms < 0 { 0u64 } else { ms.to_u64() }
-                let target = if flush_wait > due_u { flush_wait } else { due_u }
+                let target = if send_wait > due_u { send_wait } else { due_u }
                 at = min_nonzero(at, target)
             }
         }

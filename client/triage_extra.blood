@@ -302,7 +302,7 @@ fn te_mark_all_answer(mut s: Shell, scope: str, tab: str, ticket: u64, tag: str,
     let done = wire_num(data, "conversations")
     if op == 0 { return false }
     let flipped: Vec<Key> = []
-    if !triage_searching(s) && s.list.scope == scope && (tab == "" || s.list.tab == tab) {
+    if !triage_searching(s) && s.list.own == "" && s.list.scope == scope && (tab == "" || s.list.tab == tab) {
         for i in 0..s.rows.len() {
             if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() && s.rows[i].unread {
                 s.rows[i].unread = false

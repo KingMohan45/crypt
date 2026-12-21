@@ -457,7 +457,9 @@ pub fn in_store(mut db: sqlite.Db, mail: in_Mail, now_ms: u64, arrival: bool) ->
     let names: str = in_parts(mut db, rid, mail.files)?
     exec(mut db, "INSERT INTO search (rowid, subject, sender, recipients, body, files) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         [.Int(rid), .Text(mail.subject.clone()), .Text("${mail.sender} ${address}"), .Text("${mail.recipients} ${mail.cc}"), .Text(text), .Text(names)])?
-    in_contacts(mut db, mail, address, from_me)?
+    if role != "drafts" {
+        in_contacts(mut db, mail, address, from_me)?
+    }
     if arrival && mail.unread && !from_me && role == "inbox" {
         exec(mut db, "INSERT INTO arrivals (rid, arrived_ms) VALUES (?1, ?2)", [.Int(rid), .UInt(now_ms)])?
     }
@@ -528,7 +530,7 @@ pub fn in_new_mail(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
         if sender.len() > 0 { out.field_text("from", sender) } else { out.field_text("from", address) }
         if address.len() > 0 { out.field_text("address", address) } else { out.field_null("address") }
         out.field_text("subject", st.text(6)?)
-        out.field_text("preview", st.text(7)?)
+        out.field_text("preview", clean_preview(st.text(7)?, 300))
         out.field_int("arrived_ms", st.int(8)?)
         out.field_int("date_ms", st.int(9)?)
         out.field_text("category", st.text(10)?)
@@ -549,7 +551,8 @@ priv fn in_recent(mut db: sqlite.Db, wanted: Vec<str>, now_ms: u64) -> Map<str, 
     let counts: Map<str, i64> = Map.new()
     if wanted.len() == 0 { return counts }
     let since: i64 = now_ms.to_i64() - 7776000000
-    let st = db.prepare("SELECT recipients, cc FROM messages WHERE from_me = 1 AND date BETWEEN ?1 AND ?2")?
+    let st = db.prepare("SELECT recipients, cc FROM messages WHERE from_me = 1 AND date BETWEEN ?1 AND ?2
+        AND NOT EXISTS (SELECT 1 FROM placements p JOIN mailboxes b ON b.id = p.mailbox WHERE p.rid = messages.rid AND b.role = 'drafts')")?
     defer { let _ = try st.close() }
     bind(mut st, [.Int(since), .UInt(now_ms)])?
     while st.step()? {

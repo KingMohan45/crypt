@@ -387,6 +387,29 @@ pub fn kc_meta_set_write(mut db: sqlite.Db, account: str, send: bool, write: boo
         [.Text(account.clone()), .Bool(send), .Bool(write), .UInt(now_ms)])?
 }
 
+pub fn kc_meta_set_legacy(mut db: sqlite.Db, account: str, legacy_key: str, legacy_smtp_key: str, legacy_client_key: str)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if account == "" || !kc_table_exists(mut db, "saved_endpoints")? { return }
+    post.exec(mut db, "UPDATE saved_endpoints SET
+            legacy_key=CASE WHEN ?2<>'' THEN ?2 ELSE legacy_key END,
+            legacy_smtp_key=CASE WHEN ?3<>'' THEN ?3 ELSE legacy_smtp_key END,
+            legacy_client_key=CASE WHEN ?4<>'' THEN ?4 ELSE legacy_client_key END
+        WHERE account=?1",
+        [.Text(account.clone()), .Text(legacy_key.clone()), .Text(legacy_smtp_key.clone()), .Text(legacy_client_key.clone())])?
+}
+
+/// Updates the persisted send/write flags in ly.anoma.inbox.crypt when present.
+pub fn kc_secret_set_rights(profile_dir: str, account: str, send: bool, write: bool) needs { NativeKeychain } {
+    if profile_dir == "" || account == "" || !(kc_policy() is .Write) { return }
+    let (st, raw) = kc_raw_get(profile_dir, KC_SERVICE_CRYPT, account, false)
+    if st != KC_OK { return }
+    let .Some(sec) = kc_decode_secret(raw, account, "") else { return }
+    if sec.send == send && sec.write == write { return }
+    sec.send = send
+    sec.write = write
+    let _ = kc_raw_put(profile_dir, KC_SERVICE_CRYPT, account, kc_encode_secret(sec))
+}
+
 pub fn kc_meta_mark_signed_out(mut db: sqlite.Db, account: str, now_ms: u64)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     kc_meta_init(mut db)?
@@ -467,7 +490,8 @@ priv const KC_MIG_COLS: str = "SELECT mp.account, coalesce(mp.provider,''), coal
     coalesce(mp.smtp_host,''), coalesce(mp.smtp_port,0), coalesce(mp.smtp_starttls,0), coalesce(mp.smtp_user,''),
     coalesce(mp.config_path,''), coalesce(mp.needs_auth,0), coalesce(mp.oauth_json,''),
     coalesce(mp.modify_grant,0), coalesce(mp.fixture_file,0),
-    coalesce(a.address,''), coalesce(t.write_mail,0)
+    coalesce(a.address,''), coalesce(t.write_mail,0), coalesce(t.queue_mail,0),
+    CASE WHEN t.account IS NULL THEN 0 ELSE 1 END
     FROM migrated_providers mp
     LEFT JOIN accounts a ON a.id = mp.account
     LEFT JOIN transfer_options t ON t.account = mp.account"
@@ -550,6 +574,8 @@ priv fn kc_apply_migrated_row(mut db: sqlite.Db, st: sqlite.Stmt, mut meta: Endp
     let modify_grant = st.int(16)? != 0
     let addr = st.text(18)?
     let write_mail = st.int(19)? != 0
+    let queue_mail = st.int(20)? != 0
+    let has_policy = st.int(21)? != 0
 
     let norm = if prov == "gmail" || prov == "google" || rk == "google" || rk == "gmail" { "gmail" }
         else if prov == "microsoft" || rk == "microsoft" { "microsoft" }
@@ -573,9 +599,14 @@ priv fn kc_apply_migrated_row(mut db: sqlite.Db, st: sqlite.Stmt, mut meta: Endp
             if meta.legacy_client_key == "" && gc_cred != "" { meta.legacy_client_key = gc_cred }
             if meta.client_id == "" && gc_cid != "" { meta.client_id = gc_cid }
         }
-        if !from_saved && modify_grant {
-            if !meta.send { meta.send = true }
-            if !meta.write { meta.write = true }
+        if !from_saved {
+            if has_policy {
+                if queue_mail && !meta.send { meta.send = true }
+                if write_mail && !meta.write { meta.write = true }
+            } else if modify_grant {
+                if !meta.send { meta.send = true }
+                if !meta.write { meta.write = true }
+            }
         }
     } else {
         if meta.host == "" && ihost != "" { meta.host = ihost }
@@ -665,12 +696,14 @@ priv fn kc_parse_kv_google_client(raw: str) -> (str, str) {
     (cid, csec)
 }
 
-priv fn kc_fill_from_rust_db(profile_dir: str, mut meta: EndpointMeta) needs { sqlite.SqliteSys } {
+priv fn kc_fill_from_rust_db(mut db: sqlite.Db, profile_dir: str, mut meta: EndpointMeta, from_saved: bool) needs { sqlite.SqliteSys } {
     if profile_dir == "" || profile_dir == ":memory:" { return }
     let rdb = sqlite.Db.open_readonly("${profile_dir}/inbox.sqlite") catch { _ => return }
     defer { sqlite.Db.close(move rdb) ?? () }
     let _ = try {
         if meta.kind == "gmail" || meta.kind == "google" {
+            let has_policy = kc_table_exists(mut db, "transfer_options")? &&
+                post.has_row(mut db, "SELECT 1 FROM transfer_options WHERE account=?1", [.Text(meta.account.clone())])?
             if kc_table_exists(mut rdb, "google_accounts")? && kc_table_exists(mut rdb, "accounts")? {
                 let st = rdb.prepare("SELECT g.a, coalesce(g.credential,''), coalesce(g.config_path,'')
                     FROM google_accounts g LEFT JOIN accounts a ON a.id=g.a
@@ -693,7 +726,7 @@ priv fn kc_fill_from_rust_db(profile_dir: str, mut meta: EndpointMeta) needs { s
                     if kc_table_exists(mut rdb, "modify_grant")? && kc_col_exists(mut rdb, "modify_grant", "enabled")? {
                         let en = post.find_int(mut rdb, "SELECT coalesce(enabled,0) FROM modify_grant WHERE a=?1",
                             [.Text(ra.clone())])? ?? 0
-                        if en != 0 {
+                        if en != 0 && !from_saved && !has_policy {
                             meta.write = true
                             meta.send = true
                         }

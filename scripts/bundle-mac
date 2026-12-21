@@ -7,8 +7,8 @@ CDPATH='' cd -- "$(dirname "$0")/.."
 APP_NAME=${CRYPT_APP_NAME:-Crypt}
 BUNDLE_ID=${CRYPT_BUNDLE_ID:-ly.anoma.inbox}
 EXEC_NAME=${CRYPT_EXEC_NAME:-inbox}
-VERSION=${CRYPT_VERSION:-0.2.2}
-BUILD=${CRYPT_BUILD:-2200}
+VERSION=${CRYPT_VERSION:-0.2.3}
+BUILD=${CRYPT_BUILD:-2300}
 
 if [ -n "${CRYPT_BIN:-}" ]; then
     bin=$CRYPT_BIN
@@ -20,6 +20,11 @@ else
     bin=out/blood-crypt
 fi
 [ -x "$bin" ] || { echo "Run scripts/build first (missing executable: $bin)." >&2; exit 1; }
+# Mach-O magic: thin or universal, 32/64-bit, either byte order. A Linux or Windows build stops here.
+case $(od -An -tx1 -N 4 "$bin" | tr -d ' \n') in
+    feedface|cefaedfe|feedfacf|cffaedfe|cafebabe|bebafeca|cafebabf|bfbafeca) ;;
+    *) echo "$bin is not a macOS Mach-O executable." >&2; exit 1 ;;
+esac
 [ -f assets/Crypt.png ] || { echo 'Missing assets/Crypt.png.' >&2; exit 1; }
 
 # Reject path separators or empty values in bundle metadata.

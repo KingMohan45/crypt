@@ -148,10 +148,10 @@ pub fn mcp_controls_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
         "list_snoozes" => ctrl_list_snoozes(tx, rx, policy, args)
         "list_follow_ups" => ctrl_list_follow_ups(tx, rx, policy, args)
         "list_quiet" => ctrl_list_quiet(tx, rx, policy, args)
-        "list_screened" => ctrl_simple_read(tx, rx, args, "\"ScreenedSenders\"", "Screened", "screened")
+        "list_screened" => ctrl_list_screened(tx, rx, policy, args)
         "list_accounts" => ctrl_list_accounts(tx, rx, policy, args)
         "account_state" => ctrl_account_state(tx, rx, policy, args)
-        "list_rules" => ctrl_list_rules(tx, rx, args)
+        "list_rules" => ctrl_list_rules(tx, rx, policy, args)
         "list_outgoing" => ctrl_list_outgoing(tx, rx, policy, args)
         "read_preferences" => ctrl_read_preferences(tx, rx, cfg, args)
         "ask_mail" => ctrl_ask_mail(tx, rx, policy, args)
@@ -342,7 +342,8 @@ priv fn ctrl_list_attachments(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     let after = if cursor.len() > 0 { std.json.encode(cursor) } else { "null" }
     let cmd = "{\"Files\":{\"text\":\"\",\"scope\":\"\",\"conversation\":${wire_key_json(Key { account, id: conv })},\"after\":${after},\"limit\":${limit}}}"
     let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
-    let files = field(ok, "Files")
+    let files = field(ok, "FilePage")
+    if !(files is .Object { .. }) { files = field(ok, "Files") }
     if files is .Object { .. } { return .Done { json: mcpc_scrub_json(files) } }
     .Done { json: "{\"files\":${mcpc_scrub_json(files)}}" }
 }
@@ -431,6 +432,45 @@ priv fn ctrl_list_quiet(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
     .Done { json: out.finish() }
 }
 
+priv fn ctrl_list_screened(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, []) { return .Invalid { sentence: "This tool takes no arguments." } }
+    let ok = match mcpc_ask(tx, rx, "\"ScreenedSenders\"") { .Ok(v) => v, .Err(e) => return e }
+    let val = field(ok, "Screened")
+    if !(val is .Object { .. }) {
+        return .Done { json: "{\"screened\":${mcpc_scrub_json(val)}}" }
+    }
+    if policy.scope_all { return .Done { json: mcpc_scrub_json(val) } }
+    let out = post.Out.new()
+    out.obj()
+    if val is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if k == "senders" {
+                out.key("senders")
+                out.list()
+                if v is .List { items } {
+                    for j in 0..items.len() {
+                        let row = items.get(j)
+                        let acc = wire_string(field(row, "account"))
+                        if acc.len() > 0 && agent_scope_allows(policy, acc) {
+                            mcpc_write_scrubbed(mut out, row)
+                        }
+                    }
+                }
+                out.end_list()
+            } else {
+                out.key(k)
+                mcpc_write_scrubbed(mut out, v)
+            }
+        }
+    }
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
 priv fn ctrl_simple_read(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     args: std.json.Value, cmd: str, answer_key: str, out_key: str) -> McpCall {
     if !mcpc_only(args, []) { return .Invalid { sentence: "This tool takes no arguments." } }
@@ -440,12 +480,54 @@ priv fn ctrl_simple_read(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
     .Done { json: "{\"${out_key}\":${mcpc_scrub_json(val)}}" }
 }
 
-priv fn ctrl_list_rules(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, args: std.json.Value) -> McpCall {
+priv fn ctrl_list_rules(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
     if !mcpc_only(args, []) { return .Invalid { sentence: "list_rules takes no arguments." } }
     let ok = match mcpc_ask(tx, rx, "\"Rules\"") { .Ok(v) => v, .Err(e) => return e }
     let ap = field(ok, "Autopilot")
-    if ap is .Object { .. } { return .Done { json: mcpc_scrub_json(ap) } }
-    .Done { json: mcpc_scrub_json(ok) }
+    if !(ap is .Object { .. }) { return .Done { json: mcpc_scrub_json(ok) } }
+    if policy.scope_all { return .Done { json: mcpc_scrub_json(ap) } }
+    let out = post.Out.new()
+    out.obj()
+    if ap is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if k == "rules" {
+                out.key("rules")
+                out.list()
+                if v is .List { items } {
+                    for j in 0..items.len() {
+                        let rule = items.get(j)
+                        let acc_val = field(rule, "account")
+                        if acc_val is .Str { value } {
+                            if value.len() == 0 || !agent_scope_allows(policy, value) { continue }
+                        }
+                        mcpc_write_scrubbed(mut out, rule)
+                    }
+                }
+                out.end_list()
+            } else if k == "runs" {
+                out.key("runs")
+                out.list()
+                if v is .List { items } {
+                    for j in 0..items.len() {
+                        let run = items.get(j)
+                        let acc = wire_string(field(field(run, "key"), "account"))
+                        if acc.len() == 0 || !agent_scope_allows(policy, acc) { continue }
+                        mcpc_write_scrubbed(mut out, run)
+                    }
+                }
+                out.end_list()
+            } else {
+                out.key(k)
+                mcpc_write_scrubbed(mut out, v)
+            }
+        }
+    }
+    out.end_obj()
+    .Done { json: out.finish() }
 }
 
 priv fn ctrl_list_accounts(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
@@ -463,7 +545,7 @@ priv fn ctrl_list_accounts(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
     for i in 0..length(accs) {
         let a = wire_at(accs, i)
         let aid = wire_string(field(field(a, "info"), "id"))
-        if !agent_scope_allows(policy, aid) { continue }
+        if !agent_scope_allows_account_prefix(policy, aid) { continue }
         mcpc_write_scrubbed(mut out, a)
     }
     out.end_list()
@@ -593,7 +675,7 @@ priv fn ctrl_status(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
         let a = wire_at(accs, i)
         let info = field(a, "info")
         let aid = wire_string(field(info, "id"))
-        if !agent_scope_allows(policy, aid) { continue }
+        if !agent_scope_allows_account_prefix(policy, aid) { continue }
         out.obj()
         out.field_text("id", aid)
         out.field_text("name", wire_string(field(info, "name")))

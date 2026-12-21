@@ -44,9 +44,9 @@ priv const TRACKING_PATHS: [str; 11] = [
 
 pub fn tracking_picture(raw_url: str) -> Option<bool> {
     let url: str = raw_url.trim()
-    let start: u64 = if url.len() >= 8 && std.text.eq_ignore_ascii_case(url[0..8], "https://") {
+    let start: u64 = if url.len() >= 8 && url.is_char_boundary(8) && std.text.eq_ignore_ascii_case(url[0..8], "https://") {
         8
-    } else if url.len() >= 7 && std.text.eq_ignore_ascii_case(url[0..7], "http://") {
+    } else if url.len() >= 7 && url.is_char_boundary(7) && std.text.eq_ignore_ascii_case(url[0..7], "http://") {
         7
     } else if url.starts_with("//") {
         2
@@ -135,12 +135,18 @@ priv fn tracking_address(host: str, path: str) -> bool {
 /// fragment and normalize host spelling, escapes and path segments.
 pub fn picture_key(src: str) -> str {
     let start: u64 = if src.starts_with("//") { 2 }
-        else if src.len() >= 8 && std.text.eq_ignore_ascii_case(src[0..8], "https://") { 8 }
-        else if src.len() >= 7 && std.text.eq_ignore_ascii_case(src[0..7], "http://") { 7 }
+        else if src.len() >= 8 && src.is_char_boundary(8) && std.text.eq_ignore_ascii_case(src[0..8], "https://") { 8 }
+        else if src.len() >= 7 && src.is_char_boundary(7) && std.text.eq_ignore_ascii_case(src[0..7], "http://") { 7 }
         else { return "" }
     let i = start
     while i < src.len() && src.byte(i) != '/' && src.byte(i) != '?' && src.byte(i) != '#' { i += 1 }
-    let host = std.text.ascii_lower_str(src[start..i].clone())
+    let auth_from: u64 = start
+    let k: u64 = i
+    while k > start {
+        k -= 1
+        if src.byte(k) == '@' { auth_from = k + 1; break }
+    }
+    let host = std.text.ascii_lower_str(src[auth_from..i].clone())
     if host.ends_with(":443") { host = host[0..host.len() - 4].clone() }
     if host.ends_with(":80") { host = host[0..host.len() - 3].clone() }
     while host.ends_with(".") { host = host[0..host.len() - 1].clone() }

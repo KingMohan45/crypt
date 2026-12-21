@@ -416,7 +416,7 @@ priv fn mcpc_filter_read_result(name: str, policy: AgentPolicy, json: str) -> Mc
         let accs = field(root, "accounts")
         for i in 0..length(accs) {
             let a = wire_at(accs, i)
-            if agent_scope_allows(policy, wire_string(field(a, "id"))) { mcpc_write_scrubbed(mut out, a) }
+            if agent_scope_allows_account_prefix(policy, wire_string(field(a, "id"))) { mcpc_write_scrubbed(mut out, a) }
         }
         out.end_list()
         out.key("mailboxes")

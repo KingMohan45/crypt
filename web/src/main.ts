@@ -24,6 +24,7 @@ import { DEFAULT_PREFS, applyPrefs, loadPrefs, savePrefs } from "./theme"
 import type {
   AppState,
   AttachmentData,
+  ComposeState,
   ConvKey,
   DirectoryData,
   DraftData,
@@ -200,6 +201,18 @@ function render(preserveScroll: boolean | { list?: boolean; reader?: boolean } =
   const prevReaderScroll = keepReader ? (root.querySelector<HTMLElement>(".reader-scroll")?.scrollTop ?? 0) : 0
   const prevNavScroll = root.querySelector<HTMLElement>(".skin-sidebar-scroll")?.scrollTop ?? 0
 
+  // Keep focus and caret in a text field across re-renders (e.g. background search refresh).
+  const active = document.activeElement
+  const restoreField =
+    (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) && root.contains(active)
+      ? active
+      : null
+  const focusTag = restoreField?.tagName ?? null
+  const focusLabel = restoreField?.getAttribute("aria-label") ?? null
+  const focusClass = restoreField?.className ?? null
+  const selStart = restoreField?.selectionStart ?? null
+  const selEnd = restoreField?.selectionEnd ?? null
+
   clear(root)
   if (state.screen === "loading") {
     shellEl = el(
@@ -234,6 +247,24 @@ function render(preserveScroll: boolean | { list?: boolean; reader?: boolean } =
   if (prevNavScroll > 0) {
     const sc = root.querySelector<HTMLElement>(".skin-sidebar-scroll")
     if (sc) sc.scrollTop = prevNavScroll
+  }
+
+  if (focusTag) {
+    const fields = root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(focusTag.toLowerCase())
+    for (const field of fields) {
+      const labelMatch = focusLabel !== null && field.getAttribute("aria-label") === focusLabel
+      const classMatch = focusLabel === null && focusClass !== null && field.className === focusClass
+      if (!labelMatch && !classMatch) continue
+      field.focus({ preventScroll: true })
+      if (selStart !== null && selEnd !== null) {
+        try {
+          field.setSelectionRange(selStart, selEnd)
+        } catch {
+          // Field does not support selection ranges.
+        }
+      }
+      break
+    }
   }
 
   renderOverlay()
@@ -399,11 +430,22 @@ function enterLogin(error = ""): void {
   state.draftRows = []
   state.reader = null
   state.compose = null
+  state.searchQuery = null
+  state.searchHits = []
+  state.searchTotal = 0
+  state.searchNext = null
+  state.cursorKey = null
+  state.tab = null
+  state.undoStack = []
+  state.loadingList = false
+  state.loadingMore = false
+  state.epoch += 1
   state.palette = { kind: "closed" }
   state.settingsOpen = false
   state.foldersOpen = false
   state.loginError = error
   state.loginBusy = false
+  dismissToast()
   render()
 }
 
@@ -510,10 +552,15 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
   }
 }
 
-async function loadSearch(query: string, more = false): Promise<void> {
+async function loadSearch(
+  query: string,
+  more = false,
+  opts: { quiet?: boolean; preserveScroll?: boolean } = {},
+): Promise<void> {
+  const { quiet = false, preserveScroll = false } = opts
   const epoch = ++state.epoch
   if (more) state.loadingMore = true
-  else {
+  else if (!quiet) {
     state.loadingList = true
     state.searchHits = []
     state.searchTotal = 0
@@ -521,7 +568,7 @@ async function loadSearch(query: string, more = false): Promise<void> {
     state.cursorKey = null
   }
   state.listError = ""
-  render(more)
+  if (!quiet) render(more || preserveScroll)
 
   try {
     const ans = await cmd<{ SearchPage: SearchPageData }>({
@@ -533,6 +580,7 @@ async function loadSearch(query: string, more = false): Promise<void> {
       },
     })
     if (epoch !== state.epoch) return
+    if (quiet && state.searchQuery === null) return
     const p = ans.SearchPage
     if (p.revision >= state.revision) state.revision = p.revision
     state.searchHits = more ? [...state.searchHits, ...p.hits] : p.hits
@@ -540,13 +588,24 @@ async function loadSearch(query: string, more = false): Promise<void> {
     state.searchNext = p.more ? p.next : null
     state.loadingList = false
     state.loadingMore = false
-    render(more)
+    if (quiet) {
+      if (state.cursorKey && !listCursorIds().includes(state.cursorKey)) state.cursorKey = null
+      const splitReader = state.screen === "reader" && getSkin(state.prefs.layout).hasSplitPane
+      if ((state.screen === "list" || splitReader) && state.searchQuery !== null) {
+        render(preserveScroll)
+      } else {
+        updateTitle()
+      }
+      return
+    }
+    render(more || preserveScroll)
   } catch (err) {
     if (epoch !== state.epoch || err instanceof AuthError) return
     state.loadingList = false
     state.loadingMore = false
+    if (quiet) return
     state.listError = err instanceof CommandFault ? formatFault(err.fault) : formatFault(err)
-    render(more)
+    render(more || preserveScroll)
   }
 }
 
@@ -558,7 +617,7 @@ function scheduleRefresh(): void {
     try {
       await loadDirectory()
       if (state.searchQuery !== null) {
-        await loadSearch(state.searchQuery, false)
+        await loadSearch(state.searchQuery, false, { quiet: true, preserveScroll: true })
       } else {
         await loadView({ quiet: true, preserveScroll: true })
       }
@@ -875,7 +934,9 @@ function openDraftInCompose(draft: DraftData, returnTo: "list" | "reader"): void
     from: draft.from || "",
     choseFrom: false,
     dirty: false,
+    dirtyVersion: 0,
     saving: false,
+    savePromise: null,
     sending: false,
     status: "Saved",
     error: "",
@@ -887,8 +948,7 @@ function openDraftInCompose(draft: DraftData, returnTo: "list" | "reader"): void
   focusComposeInitial()
 }
 
-function buildSavePayload(): Record<string, unknown> {
-  const c = state.compose!
+function buildSavePayload(c: ComposeState): Record<string, unknown> {
   const d = c.draft
   const fields = {
     request_read_receipt: false,
@@ -948,6 +1008,50 @@ async function resolveTargetForReply(
   }
 }
 
+async function closeComposeFlow(): Promise<boolean> {
+  const c = state.compose
+  if (!c) return true
+  if (c.sending) return false
+  if (autosaveTimer !== null) {
+    window.clearTimeout(autosaveTimer)
+    autosaveTimer = null
+  }
+  const empty =
+    !c.toText.trim() &&
+    !c.ccText.trim() &&
+    !c.bccText.trim() &&
+    !c.subject.trim() &&
+    !c.body.trim() &&
+    !c.dirty &&
+    c.draft.revision === 1
+  let saved = false
+  if (empty) {
+    void cmd({ DiscardDraft: { id: c.draft.id, revision: c.draft.revision } }).catch(() => {})
+  } else if (c.dirty || c.saving) {
+    let ok = await actions.saveCompose(false)
+    if (!ok) {
+      if (state.compose === c) render()
+      return false
+    }
+    while (c.dirty && state.compose === c) {
+      ok = await actions.saveCompose(false)
+      if (!ok) {
+        if (state.compose === c) render()
+        return false
+      }
+    }
+    if (state.compose !== c) return false
+    saved = true
+  }
+  if (state.compose !== c) return false
+  const ret = c.returnTo
+  state.compose = null
+  state.screen = ret === "reader" && state.reader ? "reader" : "list"
+  render(true)
+  if (saved) void loadDraftRows()
+  return true
+}
+
 const actions: Actions = {
   async login(secret: string) {
     state.loginBusy = true
@@ -972,8 +1076,10 @@ const actions: Actions = {
     enterLogin("")
   },
 
-  openScope(scope: string, tab: string | null = null) {
-    if (state.screen === "compose" && state.compose) actions.closeCompose()
+  async openScope(scope: string, tab: string | null = null) {
+    if (state.screen === "compose" && state.compose) {
+      if (!(await closeComposeFlow())) return
+    }
     state.screen = "list"
     state.scope = scope
     state.tab = scope === "@inboxes" ? tab : null
@@ -988,18 +1094,22 @@ const actions: Actions = {
     void loadView()
   },
 
-  selectTab(tabId: string) {
+  async selectTab(tabId: string) {
     const wasInboxes = state.scope === "@inboxes"
     if (!wasInboxes) state.scope = "@inboxes"
     if (wasInboxes && state.tab === tabId && state.searchQuery === null) {
       if (state.screen === "list") return
-      if (state.screen === "compose" && state.compose) actions.closeCompose()
+      if (state.screen === "compose" && state.compose) {
+        if (!(await closeComposeFlow())) return
+      }
       state.screen = "list"
       state.reader = null
       render(true)
       return
     }
-    if (state.screen === "compose" && state.compose) actions.closeCompose()
+    if (state.screen === "compose" && state.compose) {
+      if (!(await closeComposeFlow())) return
+    }
     state.screen = "list"
     state.reader = null
     state.tab = tabId
@@ -1081,8 +1191,10 @@ const actions: Actions = {
     applyCursorDom(false)
   },
 
-  openThread(thread: ThreadRow) {
-    if (state.screen === "compose" && state.compose) actions.closeCompose()
+  async openThread(thread: ThreadRow) {
+    if (state.screen === "compose" && state.compose) {
+      if (!(await closeComposeFlow())) return
+    }
     state.cursorKey = threadCursorId(thread.key)
     void openConversation(thread.key)
   },
@@ -1090,7 +1202,7 @@ const actions: Actions = {
   async openDraftRow(row: DraftRowData) {
     if (state.screen === "compose" && state.compose) {
       if (state.compose.draft.id === row.id) return
-      actions.closeCompose()
+      if (!(await closeComposeFlow())) return
     }
     try {
       const ans = await cmd<{ Draft: DraftData }>({ GetDraft: row.id })
@@ -1307,6 +1419,9 @@ const actions: Actions = {
   async startDraft(mode: DraftMode, account?: string, parentMsgId?: string) {
     const target = await resolveTargetForReply(mode, account, parentMsgId)
     if (!target) return
+    if (state.compose) {
+      if (!(await closeComposeFlow())) return
+    }
     const returnTo: "list" | "reader" = state.screen === "reader" ? "reader" : "list"
     try {
       const ans = await cmd<{ Draft: DraftData }>({
@@ -1327,6 +1442,7 @@ const actions: Actions = {
     if (!state.compose) return
     state.compose[field] = value
     state.compose.dirty = true
+    state.compose.dirtyVersion += 1
     state.compose.error = ""
     updateComposeStatus()
     scheduleAutosave()
@@ -1343,36 +1459,47 @@ const actions: Actions = {
 
   async saveCompose(quiet = false): Promise<boolean> {
     const c = state.compose
-    if (!c || c.saving || c.sending) return false
+    if (!c || c.sending) return false
+    if (c.saving) return c.savePromise ?? false
     if (autosaveTimer !== null) {
       window.clearTimeout(autosaveTimer)
       autosaveTimer = null
     }
+    const version = c.dirtyVersion
     c.saving = true
     c.error = ""
     updateComposeStatus()
-    try {
-      const ans = await cmd<{ Draft: DraftData } | { SavedCopy: { source: string; draft: DraftData } }>({
-        SaveDraft: buildSavePayload(),
-      })
-      const saved = "Draft" in ans ? ans.Draft : ans.SavedCopy?.draft
-      if (saved && state.compose) {
-        state.compose.draft = saved
-        state.compose.dirty = false
-        state.compose.status = "Saved"
+    const run = (async (): Promise<boolean> => {
+      try {
+        const ans = await cmd<{ Draft: DraftData } | { SavedCopy: { source: string; draft: DraftData } }>({
+          SaveDraft: buildSavePayload(c),
+        })
+        const saved = "Draft" in ans ? ans.Draft : ans.SavedCopy?.draft
+        if (saved && state.compose === c) {
+          c.draft = saved
+          if (c.dirtyVersion === version) {
+            c.dirty = false
+            c.status = "Saved"
+          } else {
+            scheduleAutosave()
+          }
+        }
+        if (!quiet && state.compose === c) showToast("Draft saved")
+        return true
+      } catch (err) {
+        if (state.compose === c) {
+          c.error = err instanceof CommandFault ? formatFault(err.fault) : formatFault(err)
+          if (!quiet) render()
+        }
+        return false
+      } finally {
+        c.saving = false
+        c.savePromise = null
+        if (state.compose === c) updateComposeStatus()
       }
-      if (!quiet) showToast("Draft saved")
-      return true
-    } catch (err) {
-      if (state.compose) {
-        state.compose.error = err instanceof CommandFault ? formatFault(err.fault) : formatFault(err)
-        if (!quiet) render()
-      }
-      return false
-    } finally {
-      if (state.compose) state.compose.saving = false
-      updateComposeStatus()
-    }
+    })()
+    c.savePromise = run
+    return run
   },
 
   async sendCompose() {
@@ -1385,9 +1512,20 @@ const actions: Actions = {
       return
     }
     if (c.dirty || c.choseFrom) {
-      const ok = await actions.saveCompose(true)
-      if (!ok) return
+      let ok = await actions.saveCompose(true)
+      if (!ok) {
+        if (state.compose === c) render()
+        return
+      }
+      while (c.dirty && state.compose === c) {
+        ok = await actions.saveCompose(true)
+        if (!ok) {
+          if (state.compose === c) render()
+          return
+        }
+      }
     }
+    if (state.compose !== c) return
     c.sending = true
     c.error = ""
     render()
@@ -1396,35 +1534,37 @@ const actions: Actions = {
         SendDraft: { id: c.draft.id, revision: c.draft.revision },
       })
       const sub = ans.Submission
-      const ret = c.returnTo
-      state.compose = null
-      state.screen = ret === "reader" && state.reader ? "reader" : "list"
-      render(true)
+      if (state.compose === c) {
+        const ret = c.returnTo
+        state.compose = null
+        state.screen = ret === "reader" && state.reader ? "reader" : "list"
+        render(true)
 
-      const acct = state.dir?.accounts.find((a) => a.info.id === sub.account)
-      const manual = sub.waiting?.reason === "manual" || (acct && !acct.rights.can_send)
-      if (manual) {
-        state.undoStack.push({ kind: "send", op: sub.id, label: "Send" })
-        showToast("Kept in the outbox. This mailbox can't send it.", "warn", 7000, {
-          label: "Undo",
-          run: () => actions.undoLast(),
-        })
-      } else if (sub.state === "held" && sub.id > 0) {
-        const nowMs = state.view?.clock?.now_ms ?? Date.now()
-        const holdMs = sub.due_ms && sub.due_ms > nowMs ? sub.due_ms - nowMs : 8000
-        state.undoStack.push({ kind: "send", op: sub.id, label: "Sent" })
-        showToast("Sent", "quiet", Math.min(12000, Math.max(4000, holdMs)), {
-          label: "Undo",
-          run: () => actions.undoLast(),
-        })
-      } else {
-        showToast("Sent")
+        const acct = state.dir?.accounts.find((a) => a.info.id === sub.account)
+        const manual = sub.waiting?.reason === "manual" || (acct && !acct.rights.can_send)
+        if (manual) {
+          state.undoStack.push({ kind: "send", op: sub.id, label: "Send" })
+          showToast("Kept in the outbox. This mailbox can't send it.", "warn", 7000, {
+            label: "Undo",
+            run: () => actions.undoLast(),
+          })
+        } else if (sub.state === "held" && sub.id > 0) {
+          const nowMs = state.view?.clock?.now_ms ?? Date.now()
+          const holdMs = sub.due_ms && sub.due_ms > nowMs ? sub.due_ms - nowMs : 8000
+          state.undoStack.push({ kind: "send", op: sub.id, label: "Sent" })
+          showToast("Sent", "quiet", Math.min(12000, Math.max(4000, holdMs)), {
+            label: "Undo",
+            run: () => actions.undoLast(),
+          })
+        } else {
+          showToast("Sent")
+        }
+        void loadDraftRows()
       }
-      void loadDraftRows()
     } catch (err) {
-      if (state.compose) {
-        state.compose.sending = false
-        state.compose.error = err instanceof CommandFault ? formatFault(err.fault) : formatFault(err)
+      if (state.compose === c) {
+        c.sending = false
+        c.error = err instanceof CommandFault ? formatFault(err.fault) : formatFault(err)
         render()
       }
     }
@@ -1433,6 +1573,11 @@ const actions: Actions = {
   async discardCompose() {
     const c = state.compose
     if (!c || c.sending) return
+    if (c.saving) {
+      if (c.savePromise) await c.savePromise
+      if (state.compose !== c) return
+    }
+    if (c.sending) return
     if (autosaveTimer !== null) {
       window.clearTimeout(autosaveTimer)
       autosaveTimer = null
@@ -1453,25 +1598,7 @@ const actions: Actions = {
   },
 
   closeCompose() {
-    const c = state.compose
-    if (!c) return
-    const empty =
-      !c.toText.trim() &&
-      !c.ccText.trim() &&
-      !c.bccText.trim() &&
-      !c.subject.trim() &&
-      !c.body.trim() &&
-      !c.dirty &&
-      c.draft.revision === 1
-    if (empty) {
-      void cmd({ DiscardDraft: { id: c.draft.id, revision: c.draft.revision } }).catch(() => {})
-    } else if (c.dirty) {
-      void actions.saveCompose(true).then(() => loadDraftRows())
-    }
-    const ret = c.returnTo
-    state.compose = null
-    state.screen = ret === "reader" && state.reader ? "reader" : "list"
-    render(true)
+    void closeComposeFlow()
   },
 
   pickDraftFrom(address: string) {
@@ -1480,6 +1607,7 @@ const actions: Actions = {
     c.from = address
     c.choseFrom = true
     c.dirty = true
+    c.dirtyVersion += 1
     render()
     void actions.saveCompose(true)
   },

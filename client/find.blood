@@ -798,8 +798,7 @@ fn find_unfold(mut s: Shell, i: u64) {
         s.find.landed = true
         s.find.reveal = true
         s.reader.messages[i].open = true
-        // A long conversation's earlier messages come folded, their documents not made yet.
-        if s.reader.tail { rich_ready(mut s.reader.messages[i]) }
+        rich_ready(mut s.reader.messages[i])
         red_fold(mut s.reader.messages, i)
     }
     let state = s.reader.messages[i].state

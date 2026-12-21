@@ -132,7 +132,7 @@ fn settle_focus(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell
     let id = s.focus_next
     s.focus_next = ui.Id.none()
     if id == fid_body() {
-        if s.draft.open {
+        if s.draft.open && !body_blocked(s) {
             w.input(mut s, ui.slab.Input.Focus { id: ui.Id.none() })
             body_focus(mut s, mut sh)
         }
@@ -166,7 +166,7 @@ fn settle_focus(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell
 /// Whether the message's editor is what the pointer at `(x, y)` is over and nothing covers it:
 /// a sheet, the snippets it offers, or the notice that floats over the page's foot.
 fn body_under(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
-    if !s.draft.open || s.palette.open || s.prefs_open || s.link.open || s.folders_open { return false }
+    if !s.draft.open || body_blocked(s) { return false }
     if !cmp_body_rect(s, m).contains(x, y) { return false }
     if snippets_offer_under(s, m, x, y) { return false }
     !(s.notice.on && notice_rect(s, m).contains(x, y))
@@ -213,10 +213,17 @@ fn body_blink(mut s: Shell, now_ms: u64) -> bool {
     scribe.tick(mut s.draft.body, now_ms * 1000000)
 }
 
+/// Whether a sheet or another page stands over the message being written.
+fn body_blocked(s: Shell) -> bool {
+    s.keys_open || s.signature.address != "" || s.setup.open || s.palette.open || s.prefs_open || s.link.open
+        || s.contact_card.open || s.folders_open || shelf_showing(s) || reader_preview_up(s)
+        || (s.reader.open && s.reader.headers_open)
+}
+
 /// Whether the editor must let the keys go: its page is no longer what the person is on (put
 /// away, or under a sheet), or a control of the window's own has them.
 fn body_yields(s: Shell, w: ui.slab.Window<Act>) -> bool {
-    s.in_body && (!s.draft.open || s.palette.open || s.prefs_open || s.link.open || !w.eph.focus.is_none())
+    s.in_body && (!s.draft.open || body_blocked(s) || !w.eph.focus.is_none())
 }
 
 /// Where the editor stands this frame and the type it is set in: the page's own body text.
@@ -349,7 +356,7 @@ pub fn prepare(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell)
     // A text a look shows, Files' or the reader's, moved as its keys asked (shelf_look.blood).
     if shelf_look_scroll(mut s, mut w) { dirty = true }
     // A draft adopted in the open page's place brought a new editor: the keys stay in the message.
-    if s.in_body && s.draft.open && !s.draft.body.focused {
+    if s.in_body && s.draft.open && !body_blocked(s) && !s.draft.body.focused {
         body_focus(mut s, mut sh)
         dirty = true
     }

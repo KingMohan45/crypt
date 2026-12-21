@@ -237,7 +237,8 @@ priv fn q_in_role_word(lo: str) -> str {
     if lo == "trash" { return "trash" }
     if lo == "spam" || lo == "junk" { return "junk" }
     if lo == "starred" { return "flagged" }
-    if lo == "all" || lo == "archive" { return "all" }
+    if lo == "all" { return "all" }
+    if lo == "archive" { return "archive" }
     ""
 }
 
@@ -522,9 +523,13 @@ pub fn q_build_search_sql(ss: q_SearchScope, p: q_ParsedSearch) -> (str, str, Ve
         }
     }
     for r in p.in_roles {
-        params.push(.Text(r.clone()))
-        let idx: u64 = params.len()
-        conds.push("EXISTS (SELECT 1 FROM shown pr JOIN mailboxes br ON br.id = pr.mailbox WHERE pr.rid = m.rid AND br.role = ?${idx})")
+        if r == "archive" {
+            conds.push("EXISTS (SELECT 1 FROM shown pr JOIN mailboxes br ON br.id = pr.mailbox WHERE pr.rid = m.rid AND br.role = 'all') AND NOT EXISTS (SELECT 1 FROM shown px JOIN mailboxes bx ON bx.id = px.mailbox WHERE px.rid = m.rid AND bx.role IN ('inbox', 'sent', 'drafts'))")
+        } else {
+            params.push(.Text(r.clone()))
+            let idx: u64 = params.len()
+            conds.push("EXISTS (SELECT 1 FROM shown pr JOIN mailboxes br ON br.id = pr.mailbox WHERE pr.rid = m.rid AND br.role = ?${idx})")
+        }
     }
     for lb in p.in_labels {
         params.push(.Text(lb.clone()))

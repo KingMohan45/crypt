@@ -179,9 +179,10 @@ static uint64_t kc_read_target(const char *svc, const char *acct, int legacy_ord
     if (!target) { *status = BLOOD_CRYPT_KC_ERROR; return 0; }
     PCREDENTIALW cred = NULL;
     BOOL ok = CredReadW(target, CRED_TYPE_GENERIC, 0, &cred);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
     free(target);
     if (!ok) {
-        *status = kc_map_err(GetLastError());
+        *status = kc_map_err(err);
         return 0;
     }
 
@@ -283,7 +284,7 @@ uint64_t blood_crypt_kc_get(const uint8_t *profile, uint64_t profile_len,
     acct[account_len] = '\0';
 
     uint64_t n = kc_read_target(svc, acct, 0, out, cap, status);
-    if (*status == BLOOD_CRYPT_KC_MISSING && strcmp(svc, "ly.anoma.inbox.imap") == 0) {
+    if (*status == BLOOD_CRYPT_KC_MISSING) {
         n = kc_read_target(svc, acct, 1, out, cap, status);
     }
     return n;

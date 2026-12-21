@@ -128,7 +128,9 @@ fn ui_mail_tabs(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
 
     let unread = ui_unread_summary(s, tabs, inner_w < 540.0)
     let show_unread = inner_w >= 320.0
-    let unread_w: f32 = if show_unread { std.num.min<f32>(180.0, pane_guess_w(unread, PT_META) + 16.0) } else { 0.0 }
+    let (_, ml_issue) = ui_band_issue(s)
+    let unread_cap: f32 = if ml_issue != "" { 280.0 } else { 180.0 }
+    let unread_w: f32 = if show_unread { std.num.min<f32>(unread_cap, pane_guess_w(unread, PT_META) + 16.0) } else { 0.0 }
     let tabs_room = ui.nonneg_f32(inner_w - unread_w)
 
     let bar = v.aligned("tabbar", .Fill, .Fixed(MAIL_TABS_H), 0.0, .Center)
@@ -175,8 +177,7 @@ fn ui_mail_tabs(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     v.spacer("gap", .Fill, .Fixed(1.0))
 
     if show_unread {
-        let fitted_u = middle_fit(unread, pane_guess_w(unread, PT_META), unread_w)
-        label(mut v, "count", fitted_u, font(PT_META, ui.FACE_REGULAR), k.muted)
+        ui_draw_unread_status(mut v, s, k, tabs, inner_w < 540.0, unread_w)
     }
     v.end(move bar)
 }

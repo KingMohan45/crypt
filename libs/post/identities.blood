@@ -73,6 +73,7 @@ pub fn sender_alias_kind(pattern: str) -> str {
 /// or `a@x.y.domain.tld`) and does not match the bare apex `a@domain.tld`.
 pub fn sender_alias_matches(pattern: str, address: str) -> bool {
     if pattern.len() == 0 || address.len() == 0 || address.len() > 320 { return false }
+    if address.contains("*") { return false }
     if !letter.mailbox_valid(address) { return false }
     let p: str = lower(pattern)
     let a: str = lower(address)
@@ -232,7 +233,7 @@ pub fn sender_alias_remove(mut db: sqlite.Db, args: std.json.Value, mut out: Out
 
 pub fn sender_allowed(mut db: sqlite.Db, account: str, address: str) -> bool
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    if address == "" { return false }
+    if address == "" || address.contains("*") { return false }
     if has_row(mut db, "SELECT 1 FROM accounts WHERE id=?1 AND address=?2 COLLATE NOCASE
         UNION ALL SELECT 1 FROM sender_addresses WHERE account=?1 AND address=?2",
         [.Text(account.clone()), .Text(address.clone())])? { return true }
@@ -374,7 +375,7 @@ pub fn sender_select(mut db: sqlite.Db, args: std.json.Value, mut out: Out)
     let account = want_text(args, "account")?
     if !account_exists(mut db, account)? { fail invalid() }
     if opt_text(args, "address")? is .Some(address) {
-        if !letter.mailbox_valid(address) || !sender_allowed(mut db, account, address)? { fail bad_request("fromNotVerified") }
+        if address.contains("*") || !letter.mailbox_valid(address) || !sender_allowed(mut db, account, address)? { fail bad_request("fromNotVerified") }
         exec(mut db, "INSERT INTO sender_choice_local(account,address) VALUES(?1,?2)
             ON CONFLICT(account) DO UPDATE SET address=excluded.address WHERE address!=excluded.address",
             [.Text(account.clone()), .Text(lower(address))])?

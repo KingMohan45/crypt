@@ -40,6 +40,8 @@ pub struct ImapSession {
     out: Vec<u8> = []
     taken: bool = false
     finished: Vec<ImapDone> = []
+    /// RFC 2177 IDLE: mailbox activity was seen and not yet reported by `idle_changed`.
+    idle_news: bool = false
 }
 
 /// A session awaiting the server's greeting. `secure`: the transport is already verified TLS
@@ -312,6 +314,7 @@ pub fn ImapSession.start_idle(mut s: ImapSession) fails { ProviderError } {
     imapc_idle(s)?
     if s.stage != .Selected { fail .Protocol }
     if !s.has_capability("IDLE") { fail .Unsupported }
+    s.idle_news = false
     imapc_command(mut s, .Idle, "IDLE")
 }
 
@@ -343,10 +346,11 @@ pub fn ImapSession.idle_ready(s: ImapSession) -> bool {
 
 /// Whether untagged mailbox activity arrived during the active IDLE.
 pub fn ImapSession.idle_changed(s: ImapSession) -> bool {
-    s.pending is .Some(cmd) && cmd.done.kind == .Idle && cmd.idle_dirty
+    s.idle_news
 }
 
 fn imapc_mark_idle_dirty(mut s: ImapSession) {
+    s.idle_news = true
     let active: Option<ImapcPending> = std.mem.replace(mut s.pending, .None)
     let .Some(cmd) = move active else { return }
     if cmd.done.kind == .Idle { cmd.idle_dirty = true }

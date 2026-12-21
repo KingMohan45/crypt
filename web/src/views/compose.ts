@@ -164,7 +164,7 @@ export function renderCompose(state: AppState, actions: Actions): HTMLElement {
         {
           class: "key-btn is-primary",
           type: "button",
-          disabled: c.sending,
+          disabled: c.sending || c.saving,
           onClick: () => void actions.sendCompose(),
         },
         c.sending ? "Sending…" : "Send",
@@ -205,7 +205,7 @@ export function renderCompose(state: AppState, actions: Actions): HTMLElement {
       {
         class: "key-btn",
         type: "button",
-        disabled: c.sending,
+        disabled: c.sending || c.saving,
         onClick: () => void actions.discardCompose(),
       },
       "Discard",
