@@ -27,7 +27,7 @@ pub const NAV_SHOWN: u64 = 8
 /// What a frame declares for the sidebar at most (`leftnav_nodes`): its head, headings and
 /// foot; one row, with a count and a chevron; and how many rows are no label's and no
 /// account's inbox (the shared places, the spaces, one account's own places).
-const NAV_NODES: u64 = 160
+const NAV_NODES: u64 = 220
 const NAV_ROW_NODES: u64 = 19
 const NAV_OTHER_ROWS: u64 = 64
 /// The most opened labels the settings keep, the longest id one of them may have, the most
@@ -564,6 +564,14 @@ fn nav_fold(mut v: ui.slab.View<Act>, s: Shell, k: Look, r: NavRow) {
 fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
     let foot = v.col("foot", .Fill, .Hug, 2.0)
     v.pad(insets(6.0, 6.0, 6.0, 2.0))
+    let syncing_shown: u64 = 0
+    for i in 0..s.dir.accounts.len() {
+        let a = s.dir.accounts[i]
+        if a.demo || !a.syncing || a.trouble != "" { continue }
+        if syncing_shown >= NAV_TROUBLES { continue }
+        syncing_shown += 1
+        nav_syncing(mut v, k, i, a)
+    }
     let told: u64 = 0
     let more: u64 = 0
     for i in 0..s.dir.accounts.len() {
@@ -588,6 +596,31 @@ fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
     nav_row(mut v, s, k, row, "${command} ,", 0u8, Act.PrefsOpen)
     v.end(move cell)
     v.end(move foot)
+}
+
+/// Background backfill progress row with a quiet monochrome bar (`inventory.messages` /
+/// `inventory.of_about` from Gmail `messagesTotal` when known).
+fn nav_syncing(mut v: ui.slab.View<Act>, k: Look, i: u64, a: Account) {
+    let words = if a.total_msgs > a.synced_msgs {
+        "Syncing ${fmt_count(a.synced_msgs)} / ${fmt_count(a.total_msgs)}"
+    } else if a.synced_msgs > 0 {
+        "Syncing ${fmt_count(a.synced_msgs)}…"
+    } else {
+        "Syncing…"
+    }
+    let cell = v.col_ix(i + 100, .Fill, .Hug, 4.0)
+    v.pad(insets(10.0, 4.0, 10.0, 4.0))
+    line(mut v, "words", words, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+    if a.total_msgs > a.synced_msgs && a.total_msgs > 0 {
+        let track_w: f32 = ui.nonneg_f32(NAV_W - 32.0)
+        let frac: f32 = a.synced_msgs.to_f32() / a.total_msgs.to_f32()
+        let fill_w: f32 = std.num.max<f32>(3.0, std.num.min<f32>(track_w, track_w * frac))
+        let bar = v.stack("bar", .Fixed(track_w), .Fixed(3.0))
+        v.style(ui.slab.Style { fill_color: .Some(k.well_canvas), radius: 1.5, clip_children: true })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, fill_w, 3.0), fill: k.muted })
+        v.end(move bar)
+    }
+    v.end(move cell)
 }
 
 /// An account's lasting problem, in Settings' own words for it: its name, then what is wrong,

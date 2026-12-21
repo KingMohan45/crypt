@@ -804,9 +804,12 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
 
         out.key("inventory")
         out.obj()
-        out.field_null("activity")
+        let backfilling = options.remote && a.streams > 0 && a.caught_up < a.streams
+        let known_total: i64 = if options.remote { sync_total_get(mut db, a.id)? } else { 0 }
+        let of_about: i64 = if known_total > n_msgs { known_total } else { n_msgs }
+        if backfilling && !live.limited() { out.field_text("activity", "syncing") } else { out.field_null("activity") }
         out.field_int("messages", n_msgs)
-        out.field_int("of_about", n_msgs)
+        out.field_int("of_about", of_about)
         out.field_null("eta")
         if options.remote && live.limited() && (a.caught_up == 0 || a.caught_up < a.streams) {
             out.field_text("paused", if live.path == "Constrained" { "lowDataMode" } else { "meteredNetwork" })

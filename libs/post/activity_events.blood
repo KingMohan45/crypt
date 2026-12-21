@@ -104,3 +104,18 @@ pub fn directory_trouble(mut db: sqlite.Db, account: str, mut out: Out)
     if is_kc { out.field_text("reason", "keychainWouldAsk") } else { out.field_null("reason") }
     out.end_obj()
 }
+
+/// Persist the provider-reported approximate total message count (e.g. Gmail `messagesTotal`)
+/// in `meta` so the sidebar can show backfill progress without a schema migration.
+pub fn sync_total_put(mut db: sqlite.Db, account: str, total: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT OR REPLACE INTO meta (k, n, v) VALUES (?1, ?2, '')",
+        [.Text("sync_total:${account}"), .UInt(total)])?
+}
+
+/// Read the last saved provider-reported approximate total message count, or 0 if unknown.
+pub fn sync_total_get(mut db: sqlite.Db, account: str) -> i64
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let n: i64 = find_int(mut db, "SELECT n FROM meta WHERE k = ?1", [.Text("sync_total:${account}")])? ?? 0
+    if n < 0 { 0 } else { n }
+}

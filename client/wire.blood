@@ -540,6 +540,7 @@ fn wire_directory(mut s: Shell, data: std.json.Value) {
         let id = word(info, "id")
         if id == "" { continue }
         let rights = field(a, "rights")
+        let inv = field(a, "inventory")
         d.accounts.push(Account {
             can_mark: word(rights, "mark") != "Refused",
             can_star: word(rights, "star") != "Refused",
@@ -550,6 +551,9 @@ fn wire_directory(mut s: Shell, data: std.json.Value) {
             can_make_label: !(field(rights, "can_make_label") is .Bool { value: false }),
             google: word(info, "kind") == "google", skipped: wire_num(a, "unreadable_count"),
             trouble: if word(field(a, "trouble"), "reason") == "keychainWouldAsk" { "Keychain" } else { word(field(a, "trouble"), "kind") },
+            syncing: word(inv, "activity") == "syncing",
+            synced_msgs: wire_num(inv, "messages"),
+            total_msgs: wire_num(inv, "of_about"),
             imap: word(info, "kind") == "imap", owner: word(info, "owner"), imap_folders: imap_folders(a),
             id, name: word(info, "name"), address: word(info, "address"),
             senders: verified_addresses(a),

@@ -120,6 +120,9 @@ pub struct Account {
     google: bool = false
     skipped: u64 = 0
     trouble: str = ""
+    syncing: bool = false
+    synced_msgs: u64 = 0
+    total_msgs: u64 = 0
     imap: bool = false
     owner: str = ""
     imap_folders: Vec<ImapFolder> = []
