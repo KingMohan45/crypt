@@ -28,7 +28,8 @@ pub fn ui_classic_draw(s: Shell, mut v: ui.slab.View<Act>) {
     v.style(ui.slab.Style { fill_color: .Some(k.tray), radius: 0.0, clip_children: true })
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, m.tray.w, 1.0), fill: k.hair })
     if m.nav > 0.0 {
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, m.tray.h), fill: k.hair })
+        let nav_ink = if nav_hover(s, m) { k.faint } else { k.hair }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, m.tray.h), fill: nav_ink })
     }
     pane_tray_body(s, k, m, mut v)
     v.end(move tray)

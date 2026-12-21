@@ -813,6 +813,7 @@ pub struct Prefs {
     /// The sidebar at the window's start (from 880 pt of window), the labels opened in it, by
     /// id, and whether it shows every label (leftnav.blood).
     sidebar: bool = false
+    nav_width: u64 = 236
     sidebar_open: Vec<str> = []
     sidebar_all: bool = false
     /// New mail outside the window (beacon.blood): banners are off until the person turns them
@@ -959,6 +960,7 @@ pub struct Shell {
     /// (host.blood); a host that cannot is shown no control for a size it would not take.
     text_size_offered: bool = false
     divider: Divider = Divider {}
+    nav_divider: Divider = Divider {}
     /// Pointer coordinates for split resizing, editor scrolling and drag feedback.
     pointer_x: f32 = -1.0
     pointer_y: f32 = -1.0

@@ -16,6 +16,9 @@ namespace crypt
 
 /// The sidebar's width and the narrowest window it stands in (`DOCKED_WIDTH`, `DOCKED_FROM`).
 pub const NAV_W: f32 = 236.0
+pub const NAV_DEFAULT_W: u64 = 236
+pub const NAV_MIN_W: u64 = 200
+pub const NAV_MAX_W: u64 = 420
 pub const NAV_FROM: f32 = 880.0
 /// A row, how far a nested one steps in, a row's glyph's box and a label's chevron's.
 const NAV_ROW: f32 = 28.0
@@ -219,9 +222,79 @@ fn leftnav_leave(mut s: Shell, move msg: Act) -> ui.Cmd<Act> {
 /// The sidebar's members for the saved settings object, or "" while every one is as the app
 /// comes (reduce.blood `prefs_encode`): whether it is asked for, whether every label shows,
 /// and the labels opened.
+/// Effective sidebar width, clamped so dragging never crushes the mail list or reader.
+pub fn nav_width(s: Shell) -> f32 {
+    let raw = if s.nav_divider.active { s.nav_divider.width } else { s.prefs.nav_width.to_f32() }
+    let most = std.num.min<f32>(NAV_MAX_W.to_f32(), std.f32.floor(ui.nonneg_f32(s.vw) * 0.42))
+    std.num.max<f32>(NAV_MIN_W.to_f32(), std.num.min<f32>(most, std.f32.floor(raw + 0.5)))
+}
+
+fn nav_edge_x(s: Shell, m: Metrics) -> f32 {
+    if s.prefs.layout == UiKind.Classic { m.nav } else { GUTTER + m.nav }
+}
+
+fn nav_hit(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
+    m.nav > 0.0 && !s.covered() && !s.folders_open && !s.away &&
+        x >= nav_edge_x(s, m) - 5.0 && x < nav_edge_x(s, m) + 5.0 &&
+        y >= BAND && y < m.height
+}
+
+pub fn nav_hover(s: Shell, m: Metrics) -> bool {
+    s.nav_divider.active || nav_hit(s, m, s.pointer_x, s.pointer_y)
+}
+
+/// Capture sidebar-edge drags (double-click resets to 236 pt; Escape/blur cancels).
+pub fn nav_input(mut s: Shell, mut w: ui.slab.Window<Act>, ev: ui.HostEvent) -> bool {
+    if ev.kind == ui.EV_BLUR || ev.kind == ui.EV_RESIZE || ev.kind == ui.EV_KEY {
+        let held = s.nav_divider.active
+        s.nav_divider = Divider {}
+        if held { w.invalidate() }
+        return held && ev.kind == ui.EV_KEY && ev.a == ui.HOST_KEY_ESCAPE
+    }
+    if ev.kind != ui.EV_DOWN && ev.kind != ui.EV_MOVE && ev.kind != ui.EV_UP { return false }
+    if !leftnav_on(s) && !s.nav_divider.active { return false }
+    let m = metrics(s)
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    let hit = nav_hit(s, m, x, y)
+    if ev.kind == ui.EV_DOWN {
+        let last = s.nav_divider.clicked_ns
+        let dy = y - s.nav_divider.click_y
+        s.nav_divider = Divider {}
+        if !hit || !w.eph.press.is_none() { return false }
+        if last != 0 && ev.t_ns >= last && ev.t_ns - last <= 500_000_000 && dy >= -4.0 && dy <= 4.0 {
+            s.prefs.nav_width = NAV_DEFAULT_W
+        } else {
+            s.nav_divider = Divider { active: true, anchor: x, start: m.nav, width: m.nav }
+        }
+        w.invalidate()
+        return true
+    }
+    if !s.nav_divider.active {
+        if ev.kind == ui.EV_MOVE && hit != nav_hover(s, m) { w.invalidate() }
+        return false
+    }
+    s.pointer_x = x
+    s.pointer_y = y
+    s.nav_divider.width = s.nav_divider.start + x - s.nav_divider.anchor
+    if ev.kind == ui.EV_UP {
+        let width = nav_width(s)
+        if m.nav > 0.0 && !s.covered() && !s.folders_open && width != s.nav_divider.start {
+            s.prefs.nav_width = width.to_u64()
+        } else if hit {
+            s.nav_divider.clicked_ns = ev.t_ns
+            s.nav_divider.click_y = y
+        }
+        s.nav_divider.active = false
+    }
+    w.invalidate()
+    true
+}
+
 pub fn leftnav_json(p: Prefs) -> str {
-    if !p.sidebar && !p.sidebar_all && p.sidebar_open.len() == 0 { return "" }
-    ",\"sidebar\":${p.sidebar},\"sidebar_all\":${p.sidebar_all},\"sidebar_open\":${std.json.encode(p.sidebar_open)}"
+    if !p.sidebar && !p.sidebar_all && p.sidebar_open.len() == 0 && p.nav_width == NAV_DEFAULT_W { return "" }
+    let w_json = if p.nav_width == NAV_DEFAULT_W { "" } else { ",\"nav_width\":${p.nav_width}" }
+    ",\"sidebar\":${p.sidebar},\"sidebar_all\":${p.sidebar_all},\"sidebar_open\":${std.json.encode(p.sidebar_open)}${w_json}"
 }
 
 /// Reads them back (`prefs_decode`). The file may be written by hand: a member that is not what
@@ -230,6 +303,10 @@ pub fn leftnav_json(p: Prefs) -> str {
 pub fn leftnav_load(mut p: Prefs, v: std.json.Value) {
     if field(v, "sidebar") is .Bool { value } { p.sidebar = value }
     if field(v, "sidebar_all") is .Bool { value } { p.sidebar_all = value }
+    if field(v, "nav_width") is .Number { value } {
+        let n = std.num.parse_u64(value.text) ?? NAV_DEFAULT_W
+        p.nav_width = std.num.max<u64>(NAV_MIN_W, std.num.min<u64>(n, NAV_MAX_W))
+    }
     let list = field(v, "sidebar_open")
     p.sidebar_open.clear()
     for i in 0..length(list) {
@@ -320,7 +397,7 @@ pub fn draw_leftnav(s: Shell, m: Metrics, k: Look, mut v: ui.slab.View<Act>) {
         nav_note(mut v, k, "state", words)
     }
     v.end(move body)
-    nav_foot(mut v, s, k)
+    nav_foot(mut v, s, k, m.nav)
     v.end(move dock)
 }
 
@@ -561,7 +638,7 @@ fn nav_fold(mut v: ui.slab.View<Act>, s: Shell, k: Look, r: NavRow) {
 /// The foot: an account that can't be reached says so in a line that opens Settings, where its
 /// way back is; a mailbox with only the sample in it offers an account of the person's own;
 /// then Settings, with its key.
-fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
+fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look, nav_w: f32) {
     let foot = v.col("foot", .Fill, .Hug, 2.0)
     v.pad(insets(6.0, 6.0, 6.0, 2.0))
     let syncing_shown: u64 = 0
@@ -570,7 +647,7 @@ fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
         if a.demo || !a.syncing || (a.trouble != "" && a.trouble != "RateLimited") { continue }
         if syncing_shown >= NAV_TROUBLES { continue }
         syncing_shown += 1
-        nav_syncing(mut v, k, i, a)
+        nav_syncing(mut v, k, i, a, nav_w)
     }
     let told: u64 = 0
     let more: u64 = 0
@@ -602,7 +679,7 @@ fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
 
 /// Background backfill progress row with a quiet monochrome bar (`inventory.messages` /
 /// `inventory.of_about` from Gmail `messagesTotal` when known).
-fn nav_syncing(mut v: ui.slab.View<Act>, k: Look, i: u64, a: Account) {
+fn nav_syncing(mut v: ui.slab.View<Act>, k: Look, i: u64, a: Account, nav_w: f32) {
     let paused = if a.trouble == "RateLimited" { " · waiting" } else { "" }
     let words = if a.total_msgs > a.synced_msgs {
         "Syncing ${fmt_count(a.synced_msgs)} / ${fmt_count(a.total_msgs)}${paused}"
@@ -615,7 +692,7 @@ fn nav_syncing(mut v: ui.slab.View<Act>, k: Look, i: u64, a: Account) {
     v.pad(insets(10.0, 4.0, 10.0, 4.0))
     line(mut v, "words", words, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
     if a.total_msgs > a.synced_msgs && a.total_msgs > 0 {
-        let track_w: f32 = ui.nonneg_f32(NAV_W - 32.0)
+        let track_w: f32 = ui.nonneg_f32(nav_w - 32.0)
         let frac: f32 = a.synced_msgs.to_f32() / a.total_msgs.to_f32()
         let fill_w: f32 = std.num.max<f32>(3.0, std.num.min<f32>(track_w, track_w * frac))
         let bar = v.stack("bar", .Fixed(track_w), .Fixed(3.0))

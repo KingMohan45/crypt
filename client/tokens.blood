@@ -181,7 +181,7 @@ pub fn metrics(s: Shell) -> Metrics {
     let width = ui.nonneg_f32(s.vw)
     let height = ui.nonneg_f32(s.vh)
     // Fit the list and optional reading column in the room beside the sidebar.
-    let nav: f32 = if leftnav_on(s) { NAV_W } else { 0.0 }
+    let nav: f32 = if leftnav_on(s) { nav_width(s) } else { 0.0 }
     let layout = s.prefs.layout
     let nav_space: f32 = if nav > 0.0 { if layout == UiKind.Classic { nav } else { nav + GUTTER } } else { 0.0 }
     let tray = if layout == UiKind.Classic {

@@ -443,6 +443,7 @@ fn page(mut s: Shell, mut w: ui.slab.Window<Act>, down: bool) {
 pub fn host_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
     // Whether the window has the keys: the message's caret blinks only while it does.
     if ev.kind == ui.EV_FOCUS { s.away = false } else if ev.kind == ui.EV_BLUR { s.away = true }
+    if nav_input(mut s, mut w, ev) { return true }
     if split_input(mut s, mut w, ev) { return true }
     if s.signature.address != "" {
         if ev.kind == ui.EV_TICK {

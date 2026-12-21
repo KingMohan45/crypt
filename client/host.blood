@@ -815,7 +815,8 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         }
         prepare(mut s, mut w, mut sh)
         if std.os.macos() {
-            let hover = split_hover(s, metrics(s))
+            let m_cur = metrics(s)
+            let hover = split_hover(s, m_cur) || nav_hover(s, m_cur)
             if hover != resize_cursor {
                 let _ = NativeDesktop.divider(if hover { 1 } else { 0 })
                 resize_cursor = hover
