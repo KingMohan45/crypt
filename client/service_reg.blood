@@ -160,8 +160,41 @@ pub fn svc_remove_if_ours(profile_dir: str, reg: ServiceReg) needs { std.sys.Fs 
     let _ = try std.sys.Fs.remove(svc_path(profile_dir))
 }
 
+/// Reads the probe response on a non-blocking socket within a 400 ms poll deadline
+/// so a busy or wedged service cannot hang discovery.
+priv fn svc_read_info(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + 400_000_000u64
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.interest(std.sys.READABLE))?
+        let ready: Vec<std.sys.PollEvent> = []
+        loop {
+            if buf.len() >= 16_384 { return true }
+            let got: i64 = try {
+                std.sys.Net.recv_upto(fd, mut buf, 4096)?.to_i64()
+            } catch {
+                err => {
+                    let code: i32 = http.errno_of(err)
+                    if code == std.os.EAGAIN || code == std.os.EINTR { -1i64 } else { return false }
+                }
+            }
+            if got == 0 { return true }
+            if got > 0 { continue }
+            let now: u64 = std.sys.Clock.now()
+            if now >= deadline { return false }
+            ready.clear()
+            std.sys.Poll.wait(mut poller, mut ready, .Some(deadline - now))?
+            if ready.len() == 0 { return false }
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 /// Sends `GET /api/info` to `reg` on loopback with its bearer secret.
-pub fn svc_info(reg: ServiceReg) -> Option<ServiceInfo> needs { std.sys.Net } {
+pub fn svc_info(reg: ServiceReg) -> Option<ServiceInfo> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let port = svc_url_port(reg.url)?
     let timeout = std.os.Timespec { sec: 0, nsec: 400_000_000 }
     let fd = try { std.sys.Net.connect(0x7f000001u32, port, .Some(timeout))? } catch {
@@ -169,18 +202,14 @@ pub fn svc_info(reg: ServiceReg) -> Option<ServiceInfo> needs { std.sys.Net } {
     }
     let req = "GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${reg.secret}\r\nConnection: close\r\n\r\n"
     let buf = std.bytes.Bytes.new()
-    let ok = try {
+    let sent = try {
         let req_bytes = std.text.to_bytes(req)
         std.sys.Net.send(fd, req_bytes.view_of())?
-        loop {
-            if buf.len() >= 16_384 { break }
-            let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
-            if n == 0 { break }
-        }
         true
     } catch {
         std.sys.IoError { .. } => false
     }
+    let ok = if sent { svc_read_info(fd, mut buf) } else { false }
     try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
     if !ok || buf.len() == 0 { return .None }
     let text = try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => return .None }
@@ -200,7 +229,7 @@ pub fn svc_info(reg: ServiceReg) -> Option<ServiceInfo> needs { std.sys.Net } {
 
 /// Discovers a live, protocol-1 service registered in `profile_dir` (checking PID liveness
 /// and confirming `GET /api/info` answers `protocol == 1` and `local == true`).
-pub fn svc_discover(profile_dir: str) -> Option<ServiceReg> needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+pub fn svc_discover(profile_dir: str) -> Option<ServiceReg> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let reg = svc_read_file(profile_dir)?
     if reg.protocol != depot.PROTOCOL || !svc_pid_alive(reg.pid) { return .None }
     let info = svc_info(reg.clone())?
@@ -217,8 +246,16 @@ pub fn svc_read_live(profile_dir: str) -> Option<ServiceReg> needs { std.sys.Fs,
 
 /// Sends SIGTERM to a running registered service and waits up to ~5s for exit.
 /// Returns `true` if the process exited (or was already gone).
-pub fn svc_stop(profile_dir: str, reg: ServiceReg) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Sleep } {
+pub fn svc_stop(profile_dir: str, reg: ServiceReg) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Sleep, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if !svc_pid_alive(reg.pid) {
+        svc_remove_if_ours(profile_dir, reg)
+        return true
+    }
+    let verified = match svc_info(reg.clone()) {
+        .Some(info) => info.protocol == depot.PROTOCOL && info.local,
+        .None => false,
+    }
+    if !verified {
         svc_remove_if_ours(profile_dir, reg)
         return true
     }

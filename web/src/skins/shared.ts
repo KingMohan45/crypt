@@ -2,8 +2,15 @@ import type { Actions } from "../actions"
 import { el, keycaps, modSymbol } from "../dom"
 import { fmtCount, fmtUnread } from "../format"
 import { icon } from "../icons"
-import type { AppState } from "../types"
+import type { AccountTrouble, AppState } from "../types"
 import { populateFolderNav } from "../views/folders"
+
+export function troubleLabel(t: AccountTrouble): string {
+  if (t.reason === "keychainWouldAsk" || t.kind === "Keychain") return "Keychain locked"
+  if (t.kind === "SignIn") return "Sign in again"
+  if (t.kind === "Offline") return "Offline"
+  return t.kind || "Account trouble"
+}
 
 export function canCompose(state: AppState): boolean {
   const accounts = state.dir?.accounts
@@ -40,11 +47,14 @@ export function unreadSummary(state: AppState, compact = false): string {
   const activeTab = state.scope === "@inboxes" ? tabs.find((t) => t.id === activeTabId) : undefined
   const unread = activeTab ? activeTab.unread : (state.view?.count.unread ?? state.dir?.inbox.unread ?? 0)
   const base = fmtUnread(unread, compact)
+  const trouble = state.dir?.accounts.find((a) => a.trouble)?.trouble
   const issue = state.offline
     ? "Offline"
     : state.checking
       ? "Checking…"
-      : (state.dir?.accounts.find((a) => a.trouble)?.trouble ?? "")
+      : trouble
+        ? troubleLabel(trouble)
+        : ""
   return issue ? `${base} · ${issue}` : base
 }
 

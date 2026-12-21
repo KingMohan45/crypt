@@ -65,6 +65,21 @@ pub struct TabTally {
     more: bool = false
 }
 
+/// Cached first page of an inbox split or saved-search tab so Tab switches paint immediately
+/// while the fresh `View` reconciles in the background.
+@derive(Clone)
+pub struct TabCacheEntry {
+    scope: str = ""
+    tab: str = ""
+    own: str = ""
+    revision: u64 = 0
+    next: str = ""
+    total: u64 = 0
+    unread: u64 = 0
+    title: str = ""
+    rows: Vec<Row> = []
+}
+
 /// Inbox and label state for the tab strip (`Shell.tab_desk`).
 pub struct TabDesk {
     /// The inbox last on screen: a pinned label's list keeps that inbox's tabs as ways back.
@@ -90,6 +105,8 @@ pub struct TabDesk {
     /// The service would not count `count_home`: it is not asked again for that inbox until
     /// the saved searches change, and every saved search keeps its tab there.
     refused: bool = false
+    /// Bounded LRU of recently viewed tab pages (at most 8) for instant tab switching.
+    cache: Vec<TabCacheEntry> = []
     /// The pins changed: the host keeps the settings file as soon as it sees this, and
     /// clears it (host.blood).
     changed: bool = false
@@ -305,22 +322,73 @@ fn tabs_return(mut s: Shell) -> bool {
 /// tab read again, as the splits always did. One of the inbox's splits is the inbox's own
 /// list on that split; a saved search takes the inbox's list; a pinned label's list is
 /// gone to as the folders go to it.
+fn tabs_cacheable(s: Shell) -> bool {
+    !s.search.open && s.list.fault == "" && !s.list.stale && s.list.scope != ""
+        && !date_jump_live(s)
+        && (tabs_inbox(s, s.list.scope) || tabs_pinned(s, s.list.scope))
+}
+
+pub fn tabs_cache_put(mut s: Shell, rows: Vec<Row>, next: str, total: u64, unread: u64, title: str) {
+    // A dated page retires the tab's older cached top page instead of storing its own.
+    if !tabs_cacheable(s) && !date_jump_live(s) { return }
+    let i: u64 = 0
+    while i < s.tab_desk.cache.len() {
+        let same = s.tab_desk.cache[i].scope == s.list.scope
+            && s.tab_desk.cache[i].tab == s.list.tab
+            && s.tab_desk.cache[i].own == s.list.own
+        if same {
+            let _ = s.tab_desk.cache.remove(i) ?? TabCacheEntry {}
+        } else { i += 1 }
+    }
+    if !tabs_cacheable(s) { return }
+    if s.tab_desk.cache.len() >= 8 { let _ = s.tab_desk.cache.remove(0) ?? TabCacheEntry {} }
+    s.tab_desk.cache.push(TabCacheEntry {
+        scope: s.list.scope.clone(), tab: s.list.tab.clone(), own: s.list.own.clone(),
+        revision: s.net.revision, next: next.clone(), total, unread, title: title.clone(),
+        rows: rows.clone(),
+    })
+}
+
+pub fn tabs_cache_put_current(mut s: Shell) {
+    if !s.list.loaded || s.list.loading || !tabs_cacheable(s) { return }
+    let fold = feed_groups_unfold(mut s)
+    let raw = s.rows.clone()
+    feed_groups_refold(mut s, move fold, FgHow.Stay)
+    tabs_cache_put(mut s, raw, s.list.next.clone(), s.list.total, s.list.unread, s.list.title.clone())
+}
+
+pub fn tabs_cache_get(mut s: Shell) -> Option<TabCacheEntry> {
+    for i in 0..s.tab_desk.cache.len() {
+        let same = s.tab_desk.cache[i].scope == s.list.scope
+            && s.tab_desk.cache[i].tab == s.list.tab
+            && s.tab_desk.cache[i].own == s.list.own
+        if same {
+            let fallback = s.tab_desk.cache[i].clone()
+            let hit = s.tab_desk.cache.remove(i) ?? fallback
+            s.tab_desk.cache.push(hit.clone())
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
 pub fn tabs_go(mut s: Shell, t: BandTab) {
     if t.on && !s.reader.open { return }
+    tabs_cache_put_current(mut s)
     match t.kind {
         .Split => {
             if !tabs_return(mut s) { return }
             s.list.own = ""
             s.list.tab = t.id.clone()
             red_leave(mut s)
-            list_load(mut s)
+            list_switch(mut s)
         }
         .Saved => {
             // Only an inbox the directory lists is read by a saved search.
             if find_saved_at(s, t.id) is .None || !tabs_return(mut s) || !tabs_inbox(s, s.list.scope) { return }
             s.list.own = t.id.clone()
             red_leave(mut s)
-            list_load(mut s)
+            list_switch(mut s)
         }
         .Pin => {
             let .Some(i) = s.place_of(t.id) else { return }
@@ -409,6 +477,7 @@ pub fn tabs_page(mut s: Shell, data: std.json.Value, more: bool, keep: bool) -> 
     let before = s.rows.len()
     // What the queue still owes the service is already shown here (wire.blood `wire_owed`).
     wire_owed(s, mut page)
+    let raw = if !more { page.clone() } else { [] }
     if more { rows_append(mut s, move page) } else { rows_set(mut s, move page, keep) }
     s.list.next = move next
     s.list.total = wire_num(data, "total")
@@ -422,8 +491,10 @@ pub fn tabs_page(mut s: Shell, data: std.json.Value, more: bool, keep: bool) -> 
     }
     if !keep { s.list.loading = false }
     if more || !keep { s.list.paging = false }
+    s.list.stale = false
     s.list.loaded = true
     s.list.fault = ""
+    if !more { tabs_cache_put(mut s, raw, s.list.next.clone(), s.list.total, s.list.unread, s.list.title.clone()) }
     // A page of rows already listed moves the cursor on and no more: the next is asked for
     // while the list still wants rows.
     if more && s.rows.len() == before && feed_wants_more(s) { red_more(mut s) }

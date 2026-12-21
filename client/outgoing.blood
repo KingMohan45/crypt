@@ -651,7 +651,11 @@ fn og_taken(mut s: Shell, op: i64, edit: bool, data: std.json.Value) -> bool {
     }
     if edit {
         s.draft = Draft { open: true, touched: true }
-        return wire_adopt(mut s, data)
+        let ok = wire_adopt(mut s, data)
+        if ok && s.draft.open {
+            s.focus_next = if s.draft.mode == Mode.New || s.draft.mode == Mode.Forward { fid_to() } else { fid_body() }
+        }
+        return ok
     }
     s.draft.last_id = move draft
     s.say("It won't be sent. It's in Drafts.", .Quiet, "Reopen", .Reopen, 6000)
@@ -678,6 +682,7 @@ pub fn og_answer(mut s: Shell, ask: OutAsk, tag: str, data: std.json.Value) -> b
             let .Some(it) = out_item(data) else { return false }
             if it.id != op { return false }
             cd_admit(s, mut it)
+            rk_follow_known(mut s, op, it.account.clone(), word(data, "conversation"))
             s.out.put(move it, now)
         }
         .Later { .. } => {
@@ -864,14 +869,18 @@ pub fn og_changed(mut s: Shell, change: std.json.Value) {
     let id = ch.id
     let state = ch.state
     let now = s.clock.now_ms
-    if s.out.change(ch, now) { og_ask(mut s, .Read { op: id }) }
-    // The message whose hold's notice is up is spoken for by that notice.
-    if id != s.net.held_send {
-        if state == OutState.Rejected {
-            s.say("A message couldn't be sent.", .Bad, "Outbox", .Outbox, 8000)
-        } else if state == OutState.Unconfirmed {
-            s.say("Crypt isn't sure a message was sent.", .Warn, "Outbox", .Outbox, 8000)
+    let state_name = ch.state_name.clone()
+    let follow_read = state_name == "accepted" && rk_follow_pending(s, id)
+    if s.out.change(ch, now) || follow_read { og_ask(mut s, .Read { op: id }) }
+    if state == OutState.Unconfirmed {
+        if id == s.net.held_send {
+            s.net.held_send = 0
+            s.net.held_draft = ""
         }
+        s.say("Crypt isn't sure a message was sent.", .Warn, "Outbox", .Outbox, 8000)
+    } else if id != s.net.held_send && state == OutState.Rejected {
+        // The message whose hold's notice is up is spoken for by that notice.
+        s.say("A message couldn't be sent.", .Bad, "Outbox", .Outbox, 8000)
     }
     og_show(mut s)
 }

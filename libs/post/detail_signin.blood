@@ -93,7 +93,7 @@ fn detail_s_intent(subject: str, text: str) -> bool {
     let subj: str = lower(detail_s_cut(subject, 512))
     if detail_s_has_not(subj) { return false }
     let start: str = lower(detail_s_cut(text, 600))
-    detail_s_has_intent(subj) || detail_s_has_intent(start)
+    detail_s_has_intent(subj) || detail_s_has_intent(start) || detail_s_has_link_subject(subj)
 }
 
 /// Whether `subject` alone says the mail is a sign-in link.

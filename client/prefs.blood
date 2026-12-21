@@ -16,6 +16,7 @@ const PRF_TRACK_H: f32 = 22.0
 const PRF_NOTE_Y: f32 = 32.0
 /// The density's well: three cells and its 3 pt of padding.
 const PRF_CELLS_W: f32 = 246.0
+const PRF_KEYCHAIN_H: f32 = 52.0
 
 /// Settings, a sheet layer directly under the root stack: a press outside the sheet closes it.
 pub fn draw_prefs(s: Shell, mut v: ui.slab.View<Act>) {
@@ -64,7 +65,33 @@ fn limited_downloads(s: Shell) -> bool {
     s.dir.network == "Metered" || s.dir.network == "Constrained"
 }
 
+pub fn prf_keychain_locked(s: Shell) -> u64 {
+    let n: u64 = 0
+    for a in s.dir.accounts {
+        if a.trouble == "Keychain" { n += 1 }
+    }
+    n
+}
+
+fn prf_keychain_banner(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let n = prf_keychain_locked(s)
+    if n == 0 || s.draft.open { return }
+    let wrap = v.col("keychain_banner", .Fill, .Fixed(PRF_KEYCHAIN_H), 0.0)
+    v.pad(insets(0.0, 12.0, 0.0, 0.0))
+    let row = v.aligned("box", .Fill, .Fill, 10.0, .Center)
+    let floor = well_style(k, k.well_sheet, R_WELL)
+    v.style(ui.slab.Style { pad: insets(12.0, 0.0, 8.0, 0.0), ..floor })
+    symbol(mut v, "lock", "lock", 15.0, 13.0, k.warn)
+    let words = if n == 1 { "Keychain is locked for 1 account" } else { "Keychain is locked for ${n} accounts" }
+    line(mut v, "words", words, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    let _ = key_button(mut v, "unlock", "Unlock", 28.0, s, Act.UnlockKeychain { account: "" })
+    pane_key_words(mut v, 28.0)
+    v.end(move row)
+    v.end(move wrap)
+}
+
 fn prf_height(s: Shell, inner: f32) -> f32 {
+    let keychain: f32 = if prf_keychain_locked(s) > 0 && !s.draft.open { PRF_KEYCHAIN_H } else { 0.0 }
     let automatic = if s.online || s.setup.signed.len() != 0 { PRF_NOTE_Y + prf_note_h(inner) + 6.0 } else { 0.0 }
     let network = if s.dir.download || limited_downloads(s) { HEADING_H + PRF_NOTE_Y + prf_note_h(inner) + 6.0 } else { 0.0 }
     let accounts = std.num.max<u64>(1, s.dir.accounts.len())
@@ -73,8 +100,8 @@ fn prf_height(s: Shell, inner: f32) -> f32 {
     let code_row = PRF_NOTE_Y + prf_note_h(inner) + 6.0
     let codes = HEADING_H + code_row + (if s.dir.auto_signin is .Some(_) { code_row } else { 0.0 })
     let adding: f32 = if s.setup.offered { PRF_ACCOUNT_H } else { 0.0 }
-    // Split view's row and the sidebar's each carry a sentence; the other five are plain rows (including layout).
-    automatic + network + codes + photo_settings_h(s, inner) + signatures + snippets_settings_h(s) + 2.0 * PRF_PAD + PRF_TITLE_H + 3.0 * HEADING_H + 5.0 * PRF_ROW_H
+    // Split view's row and the sidebar's each carry a sentence; the other four are plain rows (including layout).
+    keychain + automatic + network + codes + photo_settings_h(s, inner) + signatures + snippets_settings_h(s) + 2.0 * PRF_PAD + PRF_TITLE_H + 3.0 * HEADING_H + 4.0 * PRF_ROW_H
         + 2.0 * (PRF_NOTE_Y + prf_note_h(inner) + 6.0)
         + accounts.to_f32() * PRF_ACCOUNT_H + adding + beacon_prefs_height(s, inner) + native_prefs_height(s, inner) + system_general_height(s) + appearance_prefs_height(s) + text_size_prefs_height(s)
         + keymap_prefs_height(s)
@@ -91,6 +118,7 @@ fn prf_content(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
     v.spacer("gap", .Fill, .Fixed(1.0))
     keycap(mut v, "esc", "Esc", k)
     v.end(move title)
+    prf_keychain_banner(s, k, mut v)
 
     prf_heading(k, "appearance", "Appearance", mut v)
     appearance_mode_row(s, k, mut v)
@@ -280,11 +308,17 @@ fn prf_account(s: Shell, k: Look, a: Account, index: u64, mut v: ui.slab.View<Ac
     if show { line(mut v, "address", a.address, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted) }
     if edit == s.hover { label(mut v, "rename", "Rename", font(PT_META, ui.FACE_MEDIUM), k.muted) }
     else if issue != "" {
-        if !rejoin { label(mut v, "issue", issue, font(PT_META, ui.FACE_MEDIUM), k.text) }
+        if !rejoin && !(a.trouble == "Keychain" && !s.draft.open) {
+            label(mut v, "issue", issue, font(PT_META, ui.FACE_MEDIUM), if a.trouble == "Keychain" { k.warn } else { k.text })
+        }
     }
     else if !a.can_send { label(mut v, "limit", if a.can_draft { "Local drafts" } else { "Read only" }, font(PT_META, ui.FACE_REGULAR), k.faint) }
     v.end(move row)
     v.end(move box)
+    if a.trouble == "Keychain" && !s.draft.open {
+        let _ = key_button(mut v, "unlock", "Unlock Keychain", 26.0, s, .UnlockKeychain { account: a.id.clone() })
+        pane_key_words(mut v, 26.0)
+    }
     if s.setup.offered && !s.draft.open && secure_input() && a.google && (!s.setup.signed.contains(a.id) || !a.can_send) {
         setup_link(s, k, "google", if rejoin || s.setup.signed.contains(a.id) { "Sign in again" } else { "Sign in" },
             "Sign in with Google for ${a.address}", .SetupRejoin { account: a.id.clone() }, mut v)

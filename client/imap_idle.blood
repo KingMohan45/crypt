@@ -93,9 +93,10 @@ priv fn idle_collect_specs(logins: Vec<SignIn>) -> Vec<IdleSpec> {
 pub fn idle_reconcile(mut state: IdleState, ctl: std.sync.Sink<IdleCtl>, logins: Vec<SignIn>, enabled: bool) {
     let specs: Vec<IdleSpec> = if enabled { idle_collect_specs(logins) } else { [] }
     if state.enabled == enabled && idle_specs_same(state.specs, specs) { return }
-    state.enabled = enabled
-    state.specs = specs.clone()
-    let _ = ctl.try_send(.Sync { enabled, specs })
+    if ctl.try_send(.Sync { enabled, specs: specs.clone() }) is .Ok(_) {
+        state.enabled = enabled
+        state.specs = specs
+    }
 }
 
 /// Drain pending IDLE watcher events into `sched`. Returns `true` if any account was nudged.
@@ -133,6 +134,7 @@ priv fn idle_sleep_check(cmd_rx: std.sync.Channel<IdleCmd>, total_ms: u64, mut p
     needs { std.sys.Sleep } {
     let slept: u64 = 0
     while slept < total_ms {
+        if pending is .Some(_) { return false }
         match cmd_rx.try_recv() {
             .Ok(c) => { pending = .Some(c.clone()); return false }
             .Err(.Closed) => { pending = .Some(.Stop); return false }
@@ -146,13 +148,11 @@ priv fn idle_sleep_check(cmd_rx: std.sync.Channel<IdleCmd>, total_ms: u64, mut p
 }
 
 priv fn idle_poll_cmd(cmd_rx: std.sync.Channel<IdleCmd>, mut pending: Option<IdleCmd>) -> bool {
-    let interrupted = false
-    loop {
-        match cmd_rx.try_recv() {
-            .Ok(c) => { pending = .Some(c.clone()); interrupted = true }
-            .Err(.Closed) => { pending = .Some(.Stop); return true }
-            .Err(.Empty) => return interrupted
-        }
+    if pending is .Some(_) { return true }
+    match cmd_rx.try_recv() {
+        .Ok(c) => { pending = .Some(c.clone()); true }
+        .Err(.Closed) => { pending = .Some(.Stop); true }
+        .Err(.Empty) => false
     }
 }
 

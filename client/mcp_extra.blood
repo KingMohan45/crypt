@@ -25,7 +25,6 @@ namespace crypt
 priv const MCPX_READ_DEFAULT: u64 = 98_304
 priv const MCPX_READ_MAX: u64 = 2_097_152
 priv const MCPX_ATTACH_BYTES_MAX: u64 = 10_485_760
-priv const MCPX_ATTACH_FILE_MAX: u64 = 26_214_400
 priv const MCPX_B64_ATTACH_MAX: u64 = 13_981_016
 priv const MCPX_B64_WIRE_RAW_MAX: u64 = ((MAX_COMMAND - 8192) / 4) * 3
 priv const MCPX_HTML_MAX: u64 = 4_194_304
@@ -414,7 +413,9 @@ priv fn mcpx_validate_local_file(raw: str, profile_dir: str) -> Result<str, str>
         std.sys.IoError { .. } => return .Err("The local path does not exist or cannot be read.")
     }
     if !(st.kind is .File) { return .Err("The attachment must be a regular file.") }
-    if st.len > MCPX_ATTACH_FILE_MAX { return .Err("The file exceeds the 25 MiB attachment limit.") }
+    if st.len > MCPX_B64_WIRE_RAW_MAX {
+        return .Err("The file is too large to attach (limit ${MCPX_B64_WIRE_RAW_MAX} bytes).")
+    }
     .Ok(resolved)
 }
 
@@ -425,7 +426,7 @@ priv fn mcpx_read_local_file_checked(resolved: str, limit: u64) -> Result<std.by
         std.sys.IoError { .. } => return .Err("The local path does not exist or cannot be read.")
     }
     if !(pre.kind is .File) { return .Err("The attachment must be a regular file.") }
-    if pre.len > limit { return .Err("The file exceeds the 25 MiB attachment limit.") }
+    if pre.len > limit { return .Err("The file is too large to attach (limit ${limit} bytes).") }
     let fd = try { std.sys.Fs.open(resolved, .ReadNonBlock)? } catch {
         std.sys.IoError { .. } => return .Err("The local file could not be opened.")
     }
@@ -436,11 +437,11 @@ priv fn mcpx_read_local_file_checked(resolved: str, limit: u64) -> Result<std.by
     if !(fst.kind is .File) || fst.dev != pre.dev || fst.inode != pre.inode || fst.inode_hi != pre.inode_hi {
         return .Err("The attachment must be a regular file (changed during open).")
     }
-    if fst.len > limit { return .Err("The file exceeds the 25 MiB attachment limit.") }
+    if fst.len > limit { return .Err("The file is too large to attach (limit ${limit} bytes).") }
     let buf = std.bytes.Bytes.new()
     try {
         while std.sys.Fs.read_some(fd, mut buf)? > 0 {
-            if buf.len() > limit { return .Err("The file exceeds the 25 MiB attachment limit.") }
+            if buf.len() > limit { return .Err("The file is too large to attach (limit ${limit} bytes).") }
         }
     } catch {
         std.sys.IoError { .. } => return .Err("Could not read the local file.")
@@ -453,36 +454,66 @@ priv fn mcpx_validate_or_create_dir(raw: str, profile_dir: str) -> Result<str, s
     if raw.len() == 0 || !mcpx_is_abs(raw) || mcpx_has_parent_ref(raw) {
         return .Err("Use an absolute directory path without .. components.")
     }
-    let resolved = try { std.sys.Fs.resolve(raw)? } catch {
+    let clean = mcpx_trim_sep(raw)
+    // Find the deepest existing ancestor; the destination itself may not exist yet.
+    let probe = clean.clone()
+    let suffix: Vec<str> = []
+    let base = ""
+    let found = false
+    for _ in 0..256u64 {
+        let resolved = try { std.sys.Fs.resolve(probe)? } catch {
+            std.sys.IoError { .. } => ""
+        }
+        if resolved.len() > 0 {
+            base = mcpx_trim_sep(resolved)
+            found = true
+            break
+        }
+        let leaf = std.path.file_name(probe) ?? ""
+        if leaf.len() == 0 || leaf == "." || leaf == ".." {
+            return .Err("Cannot resolve the destination directory.")
+        }
+        suffix.push(leaf.clone())
+        let parent = mcpx_trim_sep(std.path.parent(probe) ?? "")
+        if parent.len() == 0 || parent == probe {
+            return .Err("Cannot resolve the destination directory.")
+        }
+        probe = parent
+    }
+    if !found || base.len() == 0 { return .Err("Cannot resolve the destination directory.") }
+    let _ = match mcpx_check_containment(base, profile_dir) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let bst = try { std.sys.Fs.stat(base)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot inspect the destination directory.")
+    }
+    if !(bst.kind is .Dir) {
+        return .Err("The destination must be a directory, not a file or symlink.")
+    }
+    let cur = base.clone()
+    let sep = esc_sep()
+    let i = suffix.len()
+    while i > 0 {
+        i -= 1
+        let next = "${cur}${sep}${suffix[i]}"
+        // Each new component is created with create_dir_mode, which refuses an existing or symlinked entry.
+        let made = try {
+            std.sys.Fs.create_dir_mode(next, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => return .Err("Cannot create the chosen directory.")
+        }
+        if !made { return .Err("Cannot create the chosen directory.") }
+        cur = next
+    }
+    let resolved = try { std.sys.Fs.resolve(cur)? } catch {
         std.sys.IoError { .. } => return .Err("Cannot resolve the destination directory.")
     }
-    let clean = mcpx_trim_sep(resolved)
-    let _ = match mcpx_check_containment(clean, profile_dir) { .Ok(()) => (), .Err(e) => return .Err(e) }
-    if std.sys.Fs.exists(clean) ?? false {
-        let st = try { std.sys.Fs.stat(clean)? } catch {
-            std.sys.IoError { .. } => return .Err("Cannot inspect the destination directory.")
-        }
-        if !(st.kind is .Dir) {
-            return .Err("The destination must be a directory, not a file or symlink.")
-        }
-        return .Ok(clean)
-    }
-    let created = try {
-        let parent = std.path.parent(clean) ?? ""
-        if parent.len() > 0 && !(std.sys.Fs.exists(parent) ?? false) {
-            std.sys.Fs.make_dir_all(parent)?
-        }
-        std.sys.Fs.create_dir_mode(clean, 448u32)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !created { return .Err("Cannot create the chosen directory.") }
-    let st = try { std.sys.Fs.stat(clean)? } catch {
+    let final_clean = mcpx_trim_sep(resolved)
+    let _ = match mcpx_check_containment(final_clean, profile_dir) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let st = try { std.sys.Fs.stat(final_clean)? } catch {
         std.sys.IoError { .. } => return .Err("Cannot inspect the created directory.")
     }
     if !(st.kind is .Dir) { return .Err("The destination must be a directory.") }
-    .Ok(clean)
+    .Ok(final_clean)
 }
 
 /// Allocates a private (0700) temporary directory inside the OS temp root for `save_attachments`.
@@ -627,21 +658,32 @@ priv fn mcpx_is_url_stop(b: u8) -> bool {
 }
 
 priv fn mcpx_trim_url_trail(s: str) -> str {
+    let paren_open: u64 = 0
+    let paren_close: u64 = 0
+    let bracket_open: u64 = 0
+    let bracket_close: u64 = 0
+    let brace_open: u64 = 0
+    let brace_close: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '(' { paren_open += 1 }
+        else if c == ')' { paren_close += 1 }
+        else if c == '[' { bracket_open += 1 }
+        else if c == ']' { bracket_close += 1 }
+        else if c == '{' { brace_open += 1 }
+        else if c == '}' { brace_close += 1 }
+    }
     let end = s.len()
     while end > 0 {
         let b = s.byte(end - 1)
         if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' {
             end -= 1
-        } else if b == ')' || b == ']' || b == '}' {
-            let open: u8 = if b == ')' { '(' } else if b == ']' { '[' } else { '{' }
-            let opens: u64 = 0
-            let closes: u64 = 0
-            for i in 0..end {
-                let c = s.byte(i)
-                if c == open { opens += 1 }
-                else if c == b { closes += 1 }
-            }
-            if closes > opens { end -= 1 } else { break }
+        } else if b == ')' {
+            if paren_close > paren_open { end -= 1; paren_close -= 1 } else { break }
+        } else if b == ']' {
+            if bracket_close > bracket_open { end -= 1; bracket_close -= 1 } else { break }
+        } else if b == '}' {
+            if brace_close > brace_open { end -= 1; brace_close -= 1 } else { break }
         } else {
             break
         }
@@ -675,7 +717,8 @@ priv fn mcpx_extract_plain_links(text: str, mut out: Vec<str>) -> bool {
         if !is_start { i += 1; continue }
         let j = i
         while j < n && !mcpx_is_url_stop(text.byte(j)) { j += 1 }
-        let candidate = mcpx_trim_url_trail(text[i..j].clone())
+        let cut = std.num.min<u64>(j, i + paper.MAX_ATTR + 1)
+        let candidate = mcpx_trim_url_trail(text[i..cut].clone())
         if mcpx_push_link(mut out, candidate) {
             truncated = true
             break
@@ -733,7 +776,7 @@ priv fn mcpx_server_word(server: std.json.Value) -> str {
     "local"
 }
 
-priv fn mcpx_pick_draft_account(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+pub fn mcpx_pick_draft_account(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     policy: AgentPolicy, requested: str, reply_to: str, from_addr: str) -> Result<str, McpCall> {
     if requested.len() > 0 {
         if !agent_scope_allows(policy, requested) {
@@ -1477,7 +1520,7 @@ priv fn mcpx_attach_file(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
         .Ok(p) => p
         .Err(why) => return .Refused { sentence: why }
     }
-    let data = match mcpx_read_local_file_checked(resolved, MCPX_ATTACH_FILE_MAX) {
+    let data = match mcpx_read_local_file_checked(resolved, MCPX_B64_WIRE_RAW_MAX) {
         .Ok(b) => move b
         .Err(why) => return .Refused { sentence: why }
     }
@@ -1485,14 +1528,10 @@ priv fn mcpx_attach_file(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
     let final_name = mcpx_safe_name(if name_in.len() > 0 { name_in } else { base_name })
     let final_mime = if mime_in.len() > 0 { mime_in } else { mcpx_mime_for(final_name) }
 
-    // Prefer `AttachBytes` when it fits inside `MAX_COMMAND` so both local and remote-service
-    // sessions store the exact verified bytes without reopening the path.
-    let cmd = if data.len() <= MCPX_B64_WIRE_RAW_MAX {
-        let encoded = post.b64_encode(data.view_of())
-        "{\"AttachBytes\":{\"draft\":${std.json.encode(draft)}${rev_part},\"name\":${std.json.encode(final_name)},\"mime\":${std.json.encode(final_mime)},\"bytes\":${std.json.encode(encoded)}}}"
-    } else {
-        "{\"AttachFile\":{\"draft\":${std.json.encode(draft)}${rev_part},\"path\":${std.json.encode(resolved)},\"name\":${std.json.encode(final_name)},\"mime\":${std.json.encode(final_mime)}}}"
-    }
+    // Validated bytes always fit inside `MAX_COMMAND` when base64-encoded, so both local and
+    // remote-service sessions store the exact verified bytes without reopening the path.
+    let encoded = post.b64_encode(data.view_of())
+    let cmd = "{\"AttachBytes\":{\"draft\":${std.json.encode(draft)}${rev_part},\"name\":${std.json.encode(final_name)},\"mime\":${std.json.encode(final_mime)},\"bytes\":${std.json.encode(encoded)}}}"
     let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
     let attached = field(ok, "Attached")
     if attached is .Object { .. } { return .Done { json: mcpc_scrub_json(attached) } }

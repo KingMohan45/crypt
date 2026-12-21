@@ -244,12 +244,33 @@ fn scrub_target(raw: [u8], head: ScrubHead, digest: bool) -> ScrubType {
     scrub_content(value) ?? ScrubType {}
 }
 
+/// Skip the optional UTF-8 mark, empty lines and one mbox envelope separator, as the reader does.
+fn scrub_start(raw: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    if end - at >= 3 && raw[at] == 0xEF && raw[at + 1] == 0xBB && raw[at + 2] == 0xBF { i = at + 3 }
+    while i < end && (raw[i] == '\r' || raw[i] == '\n') {
+        let line = line_next(raw, i, end)
+        i = line.end
+    }
+    if end - i >= 5 && std.bytes.eq(raw[i..i + 5], b"From ") {
+        // `From sender date` is an mbox separator; `From : a@x.example` is still the field.
+        let after = skip_wsp(raw, i + 5, end)
+        if after >= end || raw[after] != ':' {
+            let line = line_next(raw, i, end)
+            i = line.end
+        }
+    }
+    i
+}
+
 /// Copy a message or a multipart child into one output buffer. Unlike the display parser,
 /// this walk leaves the complete line break before a delimiter in the preceding part.
 fn scrub_walk(
     raw: [u8], at: u64, end: u64, depth: u64, message: bool, digest: bool, mut out: std.bytes.Bytes
 ) {
-    let head = scrub_head(raw, at, end, message, mut out)
+    let begin: u64 = if message { scrub_start(raw, at, end) } else { at }
+    if begin > at { out.push_bytes(raw[at..begin]) }
+    let head = scrub_head(raw, begin, end, message, mut out)
     if depth >= MAX_DEPTH {
         out.push_bytes(raw[head.body..end])
         return

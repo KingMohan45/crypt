@@ -203,7 +203,12 @@ fn rich_scan_phone(text: str, start: u64, to: u64) -> u64 {
         }
     }
     if open_paren { return start }
-    if i < to && !rich_is_phone_bound(text.byte(i)) { return start }
+    if i < to && !rich_is_phone_bound(text.byte(i)) {
+        let b = text.byte(i)
+        let tail = (b == '.' || b == '-') &&
+            (i + 1 >= to || !(paper.is_alpha(text.byte(i + 1)) || paper.is_digit(text.byte(i + 1))))
+        if !tail { return start }
+    }
     if has_plus {
         if digits < 7 || digits > 15 { return start }
         if seps == 0 && digits < 10 { return start }

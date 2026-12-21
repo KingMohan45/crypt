@@ -25,7 +25,7 @@ export const mailSkin: UiSkin = {
   hasSplitPane: false,
   hasFloatingDock: false,
   renderShell({ state, actions }) {
-    const writable = canCompose(state)
+    const writable = canCompose(state) && state.screen !== "compose"
     const isReading = state.screen === "reader" && state.reader !== null
     const isComposing = state.screen === "compose" && state.compose !== null
 

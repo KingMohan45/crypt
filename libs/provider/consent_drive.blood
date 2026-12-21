@@ -509,5 +509,10 @@ pub fn consent_refresh(client: ConsentClient, refresh_token: str, access: Consen
     let reply: ConsentdReply = consentd_post(mut form, limits)?
     let tokens: ConsentTokens = consentd_tokens(move reply, access, true)?
     let ConsentTokens { access: token, refresh, lifetime_s, granted } = move tokens
-    ConsentGrant { client: client.id.clone(), access: granted, token, renewal: refresh, expires_ns: consentd_expiry(lifetime_s) }
+    let renewal: Vec<u8> = refresh
+    if renewal.len() == 0 {
+        renewal.reserve(refresh_token.len())
+        renewal.push_bytes(refresh_token)
+    }
+    ConsentGrant { client: client.id.clone(), access: granted, token, renewal, expires_ns: consentd_expiry(lifetime_s) }
 }

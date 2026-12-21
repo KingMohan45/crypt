@@ -315,7 +315,7 @@ pub fn meet_answerable(s: Shell, inv: Invite) -> bool {
 fn meet_same(inv: Invite, later: Invite) -> bool {
     if inv.uid == "" || later.uid != inv.uid { return false }
     if later.instance == inv.instance && later.instance_ms == inv.instance_ms { return true }
-    !later.instance && later.kind == MeetKind.Cancellation
+    !later.instance && (later.kind == MeetKind.Cancellation || later.cancelled)
 }
 
 /// Whether a version at the same sequence still says something else.
@@ -337,7 +337,7 @@ pub fn meet_gone(s: Shell, message: str, inv: Invite) -> MeetGone {
         let .Some(c) = meet_card(s, m.id) else { continue }
         for later in s.meet.cards[c].invites {
             if later.kind == MeetKind.Reply || !meet_same(inv, later) { continue }
-            if later.kind == MeetKind.Cancellation {
+            if later.kind == MeetKind.Cancellation || later.cancelled {
                 if later.sequence >= inv.sequence || inv.kind != MeetKind.Cancellation { since = MeetGone.OffSince }
             } else if later.kind == MeetKind.New || later.kind == MeetKind.Update {
                 if later.sequence > inv.sequence || (later.sequence == inv.sequence && meet_differs(inv, later)) {
@@ -346,7 +346,7 @@ pub fn meet_gone(s: Shell, message: str, inv: Invite) -> MeetGone {
             }
         }
     }
-    if since == MeetGone.No && inv.kind == MeetKind.Cancellation { return MeetGone.Off }
+    if since == MeetGone.No && (inv.kind == MeetKind.Cancellation || inv.cancelled) { return MeetGone.Off }
     since
 }
 
@@ -485,6 +485,10 @@ pub fn meet_said(s: Shell, inv: Invite) -> str {
         if !meet_mine(s, s.reader.key.account, g.address) { others += 1 }
     }
     let you = if others == 0 { "you" } else if others == 1 { "you and 1 other" } else { "you and ${fmt_count(others)} others" }
+    if inv.cancelled && (inv.kind == MeetKind.New || inv.kind == MeetKind.Update) {
+        if org != "" && !mine { return "Canceled by ${org}" }
+        return "Canceled"
+    }
     match inv.kind {
         .New => {
             if mine {
@@ -654,11 +658,12 @@ fn meet_settle(mut s: Shell, op: i64, sent: bool) {
 }
 
 /// Take back the answer whose reply is operation `op`. One ask at a time.
-fn meet_take_back(mut s: Shell, op: i64) {
-    if op == 0 || s.meet.taking != 0 { return }
+fn meet_take_back(mut s: Shell, op: i64) -> bool {
+    if op == 0 || s.meet.taking != 0 { return false }
     s.meet.taking = op
     if s.meet.hold.op == op { s.meet.hold = MeetHold {} }
     request(mut s, .Meet { ask: .Unanswer { op } })
+    true
 }
 
 /// Z and the notice's Undo (reduce.blood `red_undo`): an answer still held is taken back
@@ -672,8 +677,8 @@ pub fn meet_undo(mut s: Shell, newest: u64) -> bool {
     }
     if s.meet.hold.ticket < newest { return false }
     if s.net.held_send != 0 && s.meet.hold.ticket < s.net.held_ticket { return false }
+    if !meet_take_back(mut s, op) { return false }
     if s.notice.on && s.notice.does == NoticeDo.Undo { s.notice.on = false }
-    meet_take_back(mut s, op)
     true
 }
 
@@ -736,7 +741,7 @@ pub fn meet_act(mut s: Shell, act: MeetAct) {
     match act {
         .Answer { ask } => meet_press(mut s, ask)
         .Change { message } => meet_change(mut s, message)
-        .TakeBack { op } => meet_take_back(mut s, op)
+        .TakeBack { op } => { let _ = meet_take_back(mut s, op) }
         .Agenda => meet_agenda(mut s, 0)
         .AgendaStep { by } => {
             let delta: i64 = if by > 0 { 1 } else if by < 0 { -1 } else { 0 }

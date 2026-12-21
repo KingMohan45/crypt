@@ -112,7 +112,7 @@ pub fn imp_shown(sender: str) -> str {
     let i: u64 = n - 1
     while i > 0 {
         i -= 1
-        if name.byte(i) == ' ' && name.byte(i + 1) == '<' {
+        if name.byte(i) == '<' {
             open = i
             break
         }

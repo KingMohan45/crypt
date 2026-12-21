@@ -36,22 +36,38 @@ fn google_error(reason: str) -> str { "{\"err\":${std.json.encode(reason)}}" }
 /// Only the corresponding live form can proceed after a browser callback.
 /// Closing the form before that handoff prevents the code exchange.
 priv fn google_browser(listener: std.os.Fd, mut attempt: provider.ConsentAttempt, ticket: u64,
-                       rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64) -> str
+                       rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
+                       svc_replies: std.sync.Sink<depot.Reply>) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, MailWake } {
     let .Some(url) = attempt.url() else { return "Invalid" }
     if !emit_mail(tx, host, .GoogleVisit { ticket, url }) { return "Cancelled" }
-    let error = google_wait(listener, mut attempt, rx) catch { _ => return "Loopback" }
+    let error = google_wait(listener, mut attempt, rx, svc_replies) catch { _ => return "Loopback" }
     if error != "" { return error }
     if !emit_mail(tx, host, .GoogleConfirm { ticket }) { return "Cancelled" }
-    let answer = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return "Cancelled" }
-    match move answer {
-        .GoogleDecision { ticket: t, accept } => if t == ticket && accept { "" } else { "Cancelled" }
-        _ => "Cancelled"
+    let decision = ""
+    let waiting = true
+    while waiting {
+        let answer = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return "Cancelled" }
+        match move answer {
+            .GoogleDecision { ticket: t, accept } => {
+                decision = if t == ticket && accept { "" } else { "Cancelled" }
+                waiting = false
+            }
+            .ServiceAsk { .. } => {
+                let _ = svc_replies.send(depot.Reply { result: "{\"err\":\"Busy\"}", wake_at: 0 })
+            }
+            _ => {
+                decision = "Cancelled"
+                waiting = false
+            }
+        }
     }
+    decision
 }
 
 fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: GoogleSignIn, profile_dir: str, demo: bool,
-                  rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64) -> str
+                  rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
+                  svc_replies: std.sync.Sink<depot.Reply>) -> str
     needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Net, std.sys.Poll, std.sys.Time, std.sys.Random, std.sys.Clock, MailWake } {
     defer entry.client.wipe()
     let address = entry.address.clone()
@@ -80,7 +96,7 @@ fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Google
     let attempt = provider.consent_begin(entry.client, access, lifetime, port, address) catch {
         _ => { std.sys.Net.close(move listener) ?? (); return google_error("Invalid") }
     }
-    let error = google_browser(listener, mut attempt, entry.ticket, rx, tx, host)
+    let error = google_browser(listener, mut attempt, entry.ticket, rx, tx, host, svc_replies)
     std.sys.Net.close(move listener) ?? ()
     if error != "" {
         attempt.cancel()

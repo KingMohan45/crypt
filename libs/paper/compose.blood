@@ -205,11 +205,11 @@ priv fn cmp_is_suppressed_preheader(dom: Dom, ix: u64, end_ix: u64) -> bool {
     while j < end_ix {
         let n = dom.nodes[j]
         let je = cmp_node_end(dom, j, end_ix)
-        if n.tag is .Link | .Image { return false }
         if j > ix && (n.flags & BOX_HIDDEN) != 0 {
             j = je
             continue
         }
+        if n.tag is .Link | .Image { return false }
         if j > ix && n.is_block() { pend = bytes > 0 }
         if n.tag is .Text {
             let (a, b) = cmp_slice(dom.text, n.text)
@@ -845,12 +845,18 @@ priv fn cmp_push_standin(
     true
 }
 
-priv fn cmp_push_bare(mut st: cmp_State, stack: Vec<cmp_Frame>, img_id: u32, r_link: u32) {
-    if st.doc.runs.len() >= MAX_RUNS { return }
+priv fn cmp_push_bare(mut st: cmp_State, mut stack: Vec<cmp_Frame>, img_id: u32, r_link: u32) {
+    if st.doc.runs.len() >= MAX_RUNS {
+        cmp_abort_on_limit(mut st, mut stack)
+        return
+    }
     let top = stack[stack.len() - 1]
     let sep_len: u64 = if st.blk_open || st.buf.len() == 0 { 0 } else { 2 }
     let pref_len: u64 = if st.blk_open { 0 } else { cmp_prefix_len(top.quote, top.indent, Marker.None) }
-    if st.buf.len() + sep_len + pref_len + 7 > cmp_max_buf(st) { return }
+    if st.buf.len() + sep_len + pref_len + 7 > cmp_max_buf(st) {
+        cmp_abort_on_limit(mut st, mut stack)
+        return
+    }
     if !st.blk_open {
         if sep_len == 2 { st.buf.push_str("\n\n") }
         cmp_push_prefix(mut st.buf, top.quote, top.indent, Marker.None)
@@ -1227,7 +1233,7 @@ priv fn cmp_handle_image(
             return
         }
     }
-    if bare { cmp_push_bare(mut st, stack, img_id, link_id) }
+    if bare && !is_i3 { cmp_push_bare(mut st, mut stack, img_id, link_id) }
 }
 
 priv fn cmp_open_link(dom: Dom, mut st: cmp_State, node_ix: u64) -> u32 {
@@ -2129,6 +2135,7 @@ pub fn compose(dom: Dom) -> Document {
         let no_content_yet = st.doc.blocks.len() == 0 && (!st.blk_open || st.doc.runs.len() == st.blk_run_at.to_u64())
         if no_content_yet && (node.flags & BOX_PREHEADER) != 0 && cmp_is_suppressed_preheader(dom, i, end_i) {
             st.doc.hidden += 1
+            cmp_record_hidden_images(dom, mut st, i, end_i)
             i = end_i
             continue
         }

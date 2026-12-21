@@ -113,6 +113,7 @@ pub fn ImapSearch.step(mut f: ImapSearch, mut s: ImapSession) -> Option<ImapFoun
                 let .Some(done) = imapq_wait(mut s)? else { return .None }
                 done.check()?
                 let .Some(mailbox) = done.mailbox else { fail .Protocol }
+                if mailbox.uid_not_sticky { fail .InvalidCheckpoint }
                 f.epoch = ImapEpoch { mailbox: f.mailbox.clone(), validity: mailbox.validity }
                 if mailbox.exists == 0 { return .Some(imapq_finish(mut f, false)) }
                 if !f.pinned { f.window = imapq_window(s.limits()) }

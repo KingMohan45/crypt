@@ -164,7 +164,7 @@ fn freshen_bound(mut db: sqlite.Db, sessions: Vec<SignIn>)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
     let now = wall_ms()
     for sign in sessions {
-        if incoming_due(mut db, sign, now)? { incoming_once(mut db, sign, now)? }
+        if incoming_due(mut db, sign, now)? { incoming_once(mut db, sign, now)?; break }
     }
 }
 

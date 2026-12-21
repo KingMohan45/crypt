@@ -94,7 +94,7 @@ export const classicSkin: UiSkin = {
     const desktopTabs = renderCompactTabs(state, actions, "")
     const mobileTabs = renderCompactTabs(state, actions, "is-compact")
 
-    const newBtn = canCompose(state)
+    const newBtn = canCompose(state) && state.screen !== "compose"
       ? el(
           "button",
           {

@@ -14,6 +14,8 @@ export function draftCursorId(id: string): string {
 
 let lastPointerX = -1
 let lastPointerY = -1
+let searchDraftQuery: string | null = null
+let searchDraftText = ""
 
 function onRowPointerMove(ev: PointerEvent, id: string, actions: Actions): void {
   if (ev.clientX === lastPointerX && ev.clientY === lastPointerY) return
@@ -129,14 +131,25 @@ export function renderList(
   const { showDock = true, activeKey = null, tag = "main" } = opts
   const tray = el(tag, { class: "tray" })
 
+  if (state.searchQuery === null) {
+    searchDraftQuery = null
+    searchDraftText = ""
+  } else if (searchDraftQuery !== state.searchQuery) {
+    searchDraftQuery = state.searchQuery
+    searchDraftText = state.searchQuery
+  }
+
   // Search header bar
   if (state.searchQuery !== null) {
     const input = el("input", {
       class: "search-bar-input",
       type: "search",
-      value: state.searchQuery,
+      value: searchDraftText,
       placeholder: "Search mail",
       "aria-label": "Search mail",
+      onInput: () => {
+        searchDraftText = input.value
+      },
       onKeydown: (ev: KeyboardEvent) => {
         if (ev.key === "Enter") {
           ev.preventDefault()

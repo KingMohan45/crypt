@@ -141,8 +141,10 @@ pub struct Field {
 
 /// Whether `stem` (lowercase) is a name Windows keeps for a device.
 fn safe_device(stem: str) -> bool {
-    stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "com1" || stem == "com2"
-        || stem == "com3" || stem == "com4" || stem == "lpt1" || stem == "lpt2" || stem == "lpt3"
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return true }
+    if stem.len() != 4 { return false }
+    if !stem.starts_with("com") && !stem.starts_with("lpt") { return false }
+    stem.byte(3) >= '0' && stem.byte(3) <= '9'
 }
 
 /// A file name safe on any system, as the Rust app keeps one: controls and direction marks are
@@ -164,10 +166,14 @@ pub fn safe_name(name: str) -> str {
         }
     }
     let spaced: str = kept.to_str() ?? ""
-    let trimmed: str = spaced.trim()
-    let dots: u64 = 0
-    while dots < trimmed.len() && trimmed.byte(dots) == '.' { dots += 1 }
-    let s0: str = trimmed[dots..trimmed.len()].trim()
+    let s0: str = spaced.trim()
+    loop {
+        let before = s0.len()
+        let dots: u64 = 0
+        while dots < s0.len() && s0.byte(dots) == '.' { dots += 1 }
+        s0 = s0[dots..s0.len()].trim()
+        if s0.len() == before { break }
+    }
     let trail: u64 = s0.len()
     while trail > 0 && (s0.byte(trail - 1) == '.' || s0.byte(trail - 1) == ' ' || s0.byte(trail - 1) == '\t') {
         trail -= 1
@@ -198,6 +204,12 @@ pub fn safe_name(name: str) -> str {
         short.push(s[stem_len..s.len()])
         s = short
     }
+    let tail: u64 = s.len()
+    while tail > 0 && (s.byte(tail - 1) == '.' || s.byte(tail - 1) == ' ' || s.byte(tail - 1) == '\t') {
+        tail -= 1
+    }
+    s = s[0..tail].clone()
+    if s.len() == 0 { return "attachment" }
     s
 }
 

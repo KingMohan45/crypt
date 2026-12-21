@@ -60,6 +60,8 @@ pub extern service NativeDesktop {
     fn window_frame_get(mut out4: [f64]) -> u64 = "blood_crypt_window_frame_get"
     fn window_frame_set(x: f64, y: f64, w: f64, h: f64) -> u64 = "blood_crypt_window_frame_set"
     fn install_crash_log(dir: [u8]) -> u64 = "blood_crypt_install_crash_log"
+    @c_symbol("blood_crypt_live_cb")
+    fn live_cb_sym() -> std.ffi.CFn<ui.LiveEventCAbi>
 }
 
 /// Thread-safe OS credential storage and build-time bundled OAuth metadata
@@ -199,10 +201,12 @@ enum BarStage {
     Guide
     Signature
     Palette
+    Contact
     Link
     Setup
     Prefs
     Draft
+    Headers
     Folders
     Files
     Preview
@@ -215,10 +219,12 @@ fn mbar_stage(s: Shell) -> BarStage {
     if s.keys_open { return BarStage.Guide }
     if s.signature.address != "" { return BarStage.Signature }
     if s.palette.open { return BarStage.Palette }
+    if s.contact_card.open { return BarStage.Contact }
     if s.link.open { return BarStage.Link }
     if s.setup.open { return BarStage.Setup }
     if s.prefs_open { return BarStage.Prefs }
     if s.draft.open { return BarStage.Draft }
+    if s.reader.open && s.reader.headers_open { return BarStage.Headers }
     if s.folders_open { return BarStage.Folders }
     if shelf_showing(s) { return BarStage.Files }
     if reader_preview_up(s) { return BarStage.Preview }

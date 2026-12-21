@@ -12,6 +12,26 @@ function Copy-Staged([string]$Source, [string]$Destination) {
     Remove-Item -LiteralPath $staging
 }
 
+# SHA-256 of a file with CRLF and lone CR normalized to LF, matching shasum on an LF checkout.
+function Get-LfNormalizedSha256([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $ms = New-Object System.IO.MemoryStream
+    try {
+        for ($i = 0; $i -lt $bytes.Length; $i++) {
+            $b = $bytes[$i]
+            if ($b -eq 0x0D) {
+                if ($i + 1 -lt $bytes.Length -and $bytes[$i + 1] -eq 0x0A) { $i++ }
+                $b = 0x0A
+            }
+            $ms.WriteByte($b)
+        }
+        $hash = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            return [BitConverter]::ToString($hash.ComputeHash($ms.ToArray())).Replace('-', '').ToLowerInvariant()
+        } finally { $hash.Dispose() }
+    } finally { $ms.Dispose() }
+}
+
 # SDK 3e3a92ed creates a staging file for VACUUM INTO only on POSIX, but two
 # cleanup blocks still call unlink/lstat/link on Windows. Guard just those
 # blocks in Crypt's private copy. Leave other SDK revisions and the original
@@ -70,12 +90,12 @@ try {
     # The digest scripts/b checks: SHA-256 of the `shasum -a 256` listing of these four files.
     $listing = ''
     foreach ($name in 'client.blood', 'codec.blood', 'types.blood', 'package.blood') {
-        $listing += (Get-FileHash -LiteralPath (Join-Path 'libs\ws' $name) -Algorithm SHA256).Hash.ToLowerInvariant() + "  $name`n"
+        $listing += (Get-LfNormalizedSha256 (Join-Path 'libs\ws' $name)) + "  $name`n"
     }
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
     $digest = -join ($sha256.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($listing)) | ForEach-Object { $_.ToString('x2') })
     if ($digest -ne '57eae104fd80ffe17a89e1775f9dd53f583e19c8203eb80a2b7198b24ec3e99a') {
-        throw 'Use libs\ws from blood-slack revision 2ddfebd135bd342f4aaa50497e1142c2d270b05a (LF line endings).'
+        throw 'Use libs\ws from blood-slack revision 2ddfebd135bd342f4aaa50497e1142c2d270b05a.'
     }
 
     Protect-SqliteBuild

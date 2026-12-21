@@ -42,7 +42,7 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
 /// the socket's transient request id. Keep the result across service restarts.
 /// Recording the intent first matters: a crash after committing the command
 /// but before recording its reply must return Stale rather than run it again.
-priv fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
+fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
                        profile_dir: str, demo: bool, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
     needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
     if ask.resume != 0 { return check_resume(mut db, logins, mut run, mut probe, ask)? }
@@ -331,6 +331,34 @@ priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want
     }
     depot.serve_with_options(listener, hooks_raw, grant, length(accounts), directory.wake_at, web, nudge, requests, answers)?
     0
+}
+
+/// Runs a quiet loopback `depot` server embedded inside a desktop `Crypt.app` process so
+/// local MCP clients (`inboxctl mcp`), CLI tools, and the web UI can share the open mailbox
+/// through `<profile_dir>/service.json`. Exits cleanly when `answers` closes.
+pub fn bind_embedded_service(profile_dir: str, port: u16, web_dir: str, no_web: bool, allow_hosts: Vec<str>,
+                             requests: std.sync.Sink<depot.Ask>, answers: std.sync.Channel<depot.Reply>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    defer requests.close()
+    defer answers.close()
+    let resolved_web = resolve_web_dir(web_dir, no_web)
+    let .Some(grant) = svc_new_secret() else { return }
+    let directory = try { answers.recv()? } catch { std.sync.ChannelClosed {} => return }
+    let accounts = field(field(field(json_value(directory.result), "ok"), "Directory"), "accounts")
+    if !(accounts is .List { .. }) { return }
+    svc_remove_left(profile_dir)
+    let bound: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.listen(0x7f000001, port, 32)?) } catch { e => .Err(e) }
+    let .Ok(listener) = bound else {
+        std.sys.Stdio.eprintln("Crypt: could not bind embedded local service on 127.0.0.1:${port}.")
+        return
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => return }
+    let url = "http://127.0.0.1:${bound_port}"
+    let reg = svc_register(profile_dir, depot.VERSION, url, grant, "", "")
+    defer { if reg is .Some(r) { svc_remove_if_ours(profile_dir, r) } }
+    let web = depot.WebOptions { web_dir: move resolved_web, allow_hosts: allow_hosts.clone(), hooks_enabled: false }
+    let _ = try depot.serve_with_web(listener, grant, length(accounts), directory.wake_at, web, requests, answers)
 }
 
 pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool, offline: bool, port: u16,

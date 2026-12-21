@@ -346,6 +346,7 @@ fn rf_go(mut s: Shell) -> bool {
         s.reader.messages[i].open = true
         rich_ready(mut s.reader.messages[i])
         red_fold(mut s.reader.messages, i)
+        meet_want(mut s)
         // Its quoted history is held against the conversation before a step looks in it.
         let _ = quote_sync(mut s)
         changed = true

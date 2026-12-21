@@ -122,7 +122,7 @@ fn mst_scope(scope: Option<str>, allow_smtp: bool, allow_offline: bool, renewing
             }
         }
     }
-    if !imap && !renewing { fail .Provider(ProviderFailure.local(.Permission, "msScopeMissing")) }
+    if !imap { fail .Provider(ProviderFailure.local(.Permission, "msScopeMissing")) }
     smtp
 }
 

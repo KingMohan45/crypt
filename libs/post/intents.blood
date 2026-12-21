@@ -446,6 +446,10 @@ pub fn wi_note_undo(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.Sqli
                     if was_in_inbox && inbox_key.len() > 0 {
                         wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "inbox", inbox_key, p.origin, now_ms)?
                     }
+                    let junk_key: str = place_for_role(mut db, it.account, PlaceRole.Junk)? ?? ""
+                    if junk_key.len() > 0 && wi_has_box(it.boxes_before, mailbox_id(it.account, "junk")) {
+                        wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "inbox", junk_key, p.origin, now_ms)?
+                    }
                 } else if p.verb == "move" {
                     if p.origin.len() > 0 {
                         wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "move", p.origin, p.dest, now_ms)?

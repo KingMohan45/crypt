@@ -187,6 +187,15 @@ fn place_keep(mut s: Shell, now: u64, closing: bool, writing: bool, in_body: boo
             p.conversation = s.rows[i].key.id.clone()
             p.reading = s.reader.open && s.reader.key.same(s.rows[i].key)
         }
+    } else {
+        // While search or Files covers the mail, the place underneath stays what it was.
+        p.tab = s.prefs.session.tab.clone()
+        p.saved = s.prefs.session.saved.clone()
+        p.home = s.prefs.session.home.clone()
+        p.scroll = s.prefs.session.scroll
+        p.account = s.prefs.session.account.clone()
+        p.conversation = s.prefs.session.conversation.clone()
+        p.reading = s.prefs.session.reading
     }
     if writing && !s.draft.sending && s.draft.id != "" && (!s.draft.fresh || s.draft.touched) {
         p.draft = s.draft.id.clone()

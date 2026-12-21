@@ -395,7 +395,7 @@ fn esc_sanitize_html(raw: str) -> str {
             while k < n {
                 if raw.byte(k) == '<' && esc_starts_ci(raw, k, needle) {
                     let c_after = k + needle.len()
-                    if c_after >= n || esc_is_space(raw.byte(c_after)) || raw.byte(c_after) == '>' {
+                    if c_after >= n || esc_is_space(raw.byte(c_after)) || raw.byte(c_after) == '>' || raw.byte(c_after) == '/' {
                         let ce = esc_find_tag_end(raw, c_after)
                         after = if ce < n { ce + 1 } else { n }
                         break
@@ -427,7 +427,7 @@ fn esc_sanitize_html(raw: str) -> str {
             while k < n {
                 if raw.byte(k) == '<' && esc_starts_ci(raw, k, "</style") {
                     let c_after = k + 7
-                    if c_after >= n || esc_is_space(raw.byte(c_after)) || raw.byte(c_after) == '>' {
+                    if c_after >= n || esc_is_space(raw.byte(c_after)) || raw.byte(c_after) == '>' || raw.byte(c_after) == '/' {
                         let ce = esc_find_tag_end(raw, c_after)
                         out.push_str("</style>")
                         after = if ce < n { ce + 1 } else { n }

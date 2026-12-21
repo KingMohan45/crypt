@@ -120,6 +120,22 @@ export function connectSocket(handlers: {
     timer = window.setTimeout(open, delay)
   }
 
+  async function scheduleAfterProbe(): Promise<void> {
+    if (closed) return
+    let unauthorized = false
+    try {
+      unauthorized = (await fetchInfo()) === null
+    } catch {
+      // Network or server unavailable: retry with backoff.
+    }
+    if (closed) return
+    if (unauthorized) {
+      handlers.onUnauthorized?.()
+      return
+    }
+    schedule()
+  }
+
   function open(): void {
     if (closed) return
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:"
@@ -171,7 +187,7 @@ export function connectSocket(handlers: {
         return
       }
       handlers.onStatus(true)
-      schedule()
+      void scheduleAfterProbe()
     })
 
     socket.addEventListener("error", () => {

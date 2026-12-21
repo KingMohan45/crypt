@@ -201,10 +201,13 @@ fn rk_expand_all(mut s: Shell) {
         i -= 1
         if !s.reader.messages[i].open {
             s.reader.messages[i].open = true
-            rich_ready(mut s.reader.messages[i])
         }
     }
     let keep = rk_target(s) ?? (n - 1)
+    red_fold(mut s.reader.messages, keep)
+    for j in 0..n {
+        if s.reader.messages[j].open { rich_ready(mut s.reader.messages[j]) }
+    }
     red_fold(mut s.reader.messages, keep)
     meet_want(mut s)
 }
@@ -316,6 +319,70 @@ pub fn rk_on_submission(mut s: Shell, data: std.json.Value, follow_ms: i64) {
     let key = Key { account, id: conv }
     if s.row_of(key) is .Some(i) && follow_own(s, s.rows[i]) {
         request(mut s, .Follow { ask: .Set { key, until_ms: follow_ms } })
+    }
+}
+
+/// Keeps a follow-up chosen on a send whose conversation is not yet eligible, to set once
+/// it appears in the list with the person's own message newest.
+pub fn rk_queue_follow(mut s: Shell, data: std.json.Value, follow_ms: i64) {
+    if follow_ms <= 0 { return }
+    let account = word(data, "account")
+    if account.len() == 0 { account = s.draft.account.clone() }
+    if account.len() == 0 { return }
+    let conv = word(data, "conversation")
+    let key = Key { account, id: conv }
+    if !key.none() && s.row_of(key) is .Some(i) && follow_own(s, s.rows[i]) {
+        request(mut s, .Follow { ask: .Set { key, until_ms: follow_ms } })
+        return
+    }
+    let op = std.num.parse_i64(word(data, "id")) ?? 0
+    for i in 0..s.pending_follows.len() {
+        if !key.none() && s.pending_follows[i].key.same(key) {
+            s.pending_follows[i].until_ms = follow_ms
+            s.pending_follows[i].at_ms = s.clock.now_ms
+            return
+        }
+    }
+    s.pending_follows.push(PendingFollow { key, op, until_ms: follow_ms, at_ms: s.clock.now_ms })
+}
+
+/// Whether a pending follow-up waits on this submission to learn its conversation.
+pub fn rk_follow_pending(s: Shell, op: i64) -> bool {
+    if op == 0 { return false }
+    for pf in s.pending_follows {
+        if pf.op == op && pf.key.none() { return true }
+    }
+    false
+}
+
+/// Records the conversation a delivered submission belongs to, for its pending follow-up.
+pub fn rk_follow_known(mut s: Shell, op: i64, account: str, conversation: str) {
+    if op == 0 || conversation.len() == 0 || account.len() == 0 { return }
+    for i in 0..s.pending_follows.len() {
+        if s.pending_follows[i].op == op && s.pending_follows[i].key.none() {
+            s.pending_follows[i].key = Key { account: account.clone(), id: conversation.clone() }
+        }
+    }
+    rk_flush_follows(mut s)
+}
+
+/// Sets any pending follow-up whose conversation now has the person's own message newest.
+pub fn rk_flush_follows(mut s: Shell) {
+    if s.pending_follows.len() == 0 { return }
+    let now = s.clock.now_ms
+    let i: u64 = 0
+    while i < s.pending_follows.len() {
+        let pf = s.pending_follows[i].clone()
+        let expired = pf.at_ms != 0 && now != 0 && now >= pf.at_ms + 600000
+        let ready = !expired && !pf.key.none() && s.row_of(pf.key) is .Some(r) && follow_own(s, s.rows[r])
+        if ready {
+            let _ = s.pending_follows.remove(i) ?? PendingFollow {}
+            request(mut s, .Follow { ask: .Set { key: pf.key, until_ms: pf.until_ms } })
+        } else if expired {
+            let _ = s.pending_follows.remove(i) ?? PendingFollow {}
+        } else {
+            i += 1
+        }
     }
 }
 

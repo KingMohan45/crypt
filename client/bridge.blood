@@ -37,6 +37,8 @@ pub enum Work {
     /// read as data by whichever loop runs here (rulebook_thunderbird.blood). Typed, and
     /// answered on this computer: neither its path nor its text is ever written to a link.
     Filters { path: str }
+    /// A request routed from the embedded loopback `depot` server running alongside the desktop window.
+    ServiceAsk { ask: depot.Ask }
 }
 
 pub enum MailEvent {
@@ -181,18 +183,24 @@ fn expire_sign_ins(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>,
     true
 }
 
-fn sign_in_wake(sessions: Vec<SignIn>, next: u64) -> u64 {
+fn sign_in_wake(sessions: Vec<SignIn>, next: u64, offline: bool) -> u64 needs { std.sys.Time } {
     let at = next
+    let now = wall_ms()
     for login in sessions {
-        if login.expires_ms != 0 && (at == 0 || login.expires_ms < at) { at = login.expires_ms }
+        if login.oauth && offline { continue }
+        if login.expires_ms != 0 && login.expires_ms > now && (at == 0 || login.expires_ms < at) {
+            at = login.expires_ms
+        }
     }
     at
 }
 
 priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initial: Vec<SignIn>,
                    rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
-                   idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>)
-    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs, MailWake, std.sys.Net, std.sys.Poll, std.sys.Random } fails { sqlite.SqliteError } {
+                   idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
+                   embed_svc: bool, svc_replies: std.sync.Sink<depot.Reply>)
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs, MailWake, std.sys.Net, std.sys.Poll, std.sys.Random } fails { sqlite.SqliteError } {
+    defer svc_replies.close()
     let db = sqlite.Db.open(path, .ReadWrite { create: true })?
     defer { sqlite.Db.close(move db) ?? () }
     post.init(mut db)?
@@ -221,7 +229,21 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
         if !emit_mail(tx, host, autosync_sessions_event(logins, blocked)) { return }
     }
     if host != 0 && due != 0 {
-        let _ = emit_mail(tx, host, .WakeAt { at: sign_in_wake(logins, due) })
+        let _ = emit_mail(tx, host, .WakeAt { at: sign_in_wake(logins, due, init_path.path == "Offline") })
+    }
+    let svc_open = false
+    let svc_run = ServiceCheck {}
+    let svc_probe = provider.gmail_open(provider.GMAIL_API, provider.WireLimits { total_ms: 10000 }) catch { _ => return }
+    defer provider.GmailLink.close(move svc_probe)
+    let svc_rev = post.revision(mut db)?
+    if embed_svc {
+        db.exec("CREATE TABLE IF NOT EXISTS service_requests (
+            intent TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, answer TEXT) WITHOUT ROWID")?
+        db.exec("CREATE INDEX IF NOT EXISTS service_expiry ON service_requests(at_ms)")?
+        let first = post.run(mut db, "\"Directory\"", wall_ms())?
+        if svc_replies.send(depot.Reply { result: move first, wake_at: due }) is .Ok(_) {
+            svc_open = true
+        }
     }
     loop {
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
@@ -271,7 +293,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 let compat = if booked is .None && prepared is .None {
                     api_compat_command(mut db, mut logins, mut sched, mut compat_state, profile_dir, demo, json)
                 } else { Option<str>.None }
-                if compat is .Some(_) && host != 0 && logins.len() != prev_len {
+                if compat is .Some(cv) && host != 0 && (logins.len() != prev_len || (cv == "{\"ok\":\"Configured\"}" && (json.contains("\"RequestKeychainAccess\"") || json.contains("\"AdoptClientNow\"")))) {
                     let _ = emit_mail(tx, host, autosync_sessions_event(logins, []))
                 }
                 if booked is .None && prepared is .None && compat is .None { autosync_note_command(mut sched, json) }
@@ -296,7 +318,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             .SignInGoogle { entry } => {
                 let mark = book_mark_google(entry)
                 compat_state.active_google = entry.ticket
-                let answer = google_connect(mut db, mut logins, move entry, profile_dir, demo, rx, tx, host)
+                let answer = google_connect(mut db, mut logins, move entry, profile_dir, demo, rx, tx, host, svc_replies)
                 compat_state.active_google = 0
                 book.signed_in(logins, mark, answer)
                 answer
@@ -304,7 +326,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             .GoogleDecision { .. } => continue
             .SignInMicrosoft { entry } => {
                 let mark = book_mark_microsoft(entry)
-                let answer = microsoft_connect(mut db, mut logins, move entry, profile_dir, demo, rx, tx, host)
+                let answer = microsoft_connect(mut db, mut logins, move entry, profile_dir, demo, rx, tx, host, svc_replies)
                 book.signed_in(logins, mark, answer)
                 answer
             }
@@ -312,12 +334,40 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             .SignInImap { entry } => setup_connect(mut db, mut logins, profile_dir, demo, move entry)
             .Import { path } => import_file(mut db, path)
             .Filters { path } => rule_filters_file(path)
+            .ServiceAsk { ask } => {
+                if !svc_open { continue }
+                let prev_len = logins.len()
+                let cmd_text = ask.command.clone()
+                let reply = if ask.hook is .Some(_) {
+                    depot.Reply { http_status: 404, result: "{\"err\":\"NotFound\"}" }
+                } else {
+                    service_result(mut db, mut logins, mut sched, mut compat_state, profile_dir, demo, mut svc_run, mut svc_probe, ask)?
+                }
+                if !demo && cmd_text.len() > 0 { kc_on_command_done(mut db, profile_dir, cmd_text, reply.result) }
+                if host != 0 && (logins.len() != prev_len || (reply.result == "{\"ok\":\"Configured\"}" && (cmd_text.contains("\"RequestKeychainAccess\"") || cmd_text.contains("\"AdoptClientNow\"")))) {
+                    let _ = emit_mail(tx, host, autosync_sessions_event(logins, []))
+                }
+                let _ = idle_drain(idle_ev, mut sched, wall_ms())
+                let end_path = post.path_state(mut db)?
+                idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !setup && host != 0 && end_path.path != "Offline" && !end_path.limited())
+                due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
+                let latest = post.revision(mut db)?
+                let changed = latest != svc_rev || reply.changed
+                svc_rev = latest
+                reply.changed = changed
+                reply.wake_at = due
+                if changed && host != 0 {
+                    let _ = emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" })
+                }
+                if svc_replies.send(move reply) is .Err(_) { svc_open = false }
+                continue
+            }
         }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
         let end_path = post.path_state(mut db)?
         idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !setup && host != 0 && end_path.path != "Offline" && !end_path.limited())
         due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
-        if host != 0 && tx.send(.WakeAt { at: sign_in_wake(logins, due) }) is .Err(_) { break }
+        if host != 0 && tx.send(.WakeAt { at: sign_in_wake(logins, due, end_path.path == "Offline") }) is .Err(_) { break }
         if !emit_mail(tx, host, .Answer { result }) { break }
         if images { photo_arrivals(mut db, mut seen, tx, host) }
     }
@@ -371,6 +421,7 @@ priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: 
             .Ok(.Filters { path }) => {
                 if !emit_mail(tx, host, .Answer { result: rule_filters_file(path) }) { break }
             }
+            .Ok(.ServiceAsk { .. }) => ()
             .Err(.Closed) => break
             .Err(.Empty) => {
                 if relay.poll(mut link, 12)? is .Some(frame) && host != 0 {
@@ -401,27 +452,34 @@ priv fn read_mail(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailE
 }
 
 pub fn serve_mail(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool)
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
     let dummy_ctl = std.sync.Channel.new<IdleCtl>(1)
     let dummy_ev = std.sync.Channel.new<IdleEvent>(1)
+    let dummy_svc = std.sync.Channel.new<depot.Reply>(1)
     let dummy_tx = dummy_ctl.sink()
+    let dummy_svc_tx = dummy_svc.sink()
     dummy_ctl.close()
     dummy_ev.close()
-    serve_mail_with_idle(b, logins, auto_online, rx, tx, host, mode, read_only, dummy_tx, dummy_ev)
+    dummy_svc.close()
+    serve_mail_with_idle(b, logins, auto_online, rx, tx, host, mode, read_only, dummy_tx, dummy_ev, false, dummy_svc_tx)
     dummy_tx.release()
+    dummy_svc_tx.release()
     let _ = std.sync.Channel.into_vec(move dummy_ctl)
     let _ = std.sync.Channel.into_vec(move dummy_ev)
+    let _ = std.sync.Channel.into_vec(move dummy_svc)
 }
 
 pub fn serve_mail_with_idle(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool,
-                            idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>)
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
+                            idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
+                            embed_svc: bool, svc_replies: std.sync.Sink<depot.Reply>)
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
     defer tx.close()
     defer rx.close()
+    defer svc_replies.close()
     match b {
         .Local { path, demo } => try {
             if read_only && path != ":memory:" { read_mail(path, rx, tx)? }
-            else { local_loop(path, demo, mode is .SetupStdio, auto_online, logins, rx, tx, host, idle_ctl, idle_ev)? }
+            else { local_loop(path, demo, mode is .SetupStdio, auto_online, logins, rx, tx, host, idle_ctl, idle_ev, embed_svc, svc_replies)? }
         } catch {
             sqlite.SqliteError { .. } => { let _ = emit_mail(tx, host, .Stopped { fault: "Storage" }) }
         }

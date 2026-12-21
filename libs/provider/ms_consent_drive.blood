@@ -266,8 +266,13 @@ fn msd_tokens(move reply: ConsentdReply, send: bool, offline: bool, renewing: bo
     }
 }
 
-fn msd_grant(move tokens: MsTokens) -> MsGrant needs { std.sys.Clock } {
+fn msd_grant(move tokens: MsTokens, require_refresh: bool) -> MsGrant needs { std.sys.Clock } fails { ProviderError } {
     let MsTokens { access: token, refresh: renewal, lifetime_s, can_send } = move tokens
+    if require_refresh && renewal.len() == 0 {
+        consent_wipe(mut token)
+        consent_wipe(mut renewal)
+        fail .Authorization
+    }
     MsGrant { token, renewal, expires_ns: consentd_expiry(lifetime_s), can_send }
 }
 
@@ -298,7 +303,7 @@ pub fn MsAttempt.exchange(move a: MsAttempt, limits: WireLimits) -> MsGrant need
     consent_wipe(mut code)
     let reply: ConsentdReply = msd_post(token_path, mut form, limits)?
     let tokens: MsTokens = msd_tokens(move reply, send, offline, false)?
-    msd_grant(move tokens)
+    msd_grant(move tokens, offline)?
 }
 
 /// Trade a Microsoft refresh token for a fresh access token (and optional rotated refresh token)
@@ -317,7 +322,7 @@ pub fn ms_refresh_scoped(client_id: str, tenant: str, refresh: str, send: bool, 
     consentd_field(mut form, "scope", scope)
     let reply: ConsentdReply = msd_post(token_path, mut form, limits)?
     let tokens: MsTokens = msd_tokens(move reply, send, true, true)?
-    msd_grant(move tokens)
+    msd_grant(move tokens, false)?
 }
 
 /// Trade a Microsoft refresh token for a fresh IMAP access token (and optional rotated refresh token).

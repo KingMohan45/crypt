@@ -59,6 +59,10 @@ pub struct SnipDesk {
     at: u64 = 0
     /// The byte offset of the ";" whose offer Escape put away.
     hidden: Option<u64> = .None
+    /// The trigger text Escape put away with `hidden`.
+    hidden_typed: str = ""
+    /// The open draft the offer's highlight and hidden trigger belong to (`snip_draft_key`).
+    draft: str = ""
 }
 
 /// The words, as the native app has them. The name's hint is the command menu's field's while
@@ -112,18 +116,34 @@ fn snip_row_held(s: Shell) -> bool {
     false
 }
 
+fn snip_draft_key(s: Shell) -> str {
+    if !s.draft.open { return "" }
+    "${s.draft.account}\n${s.draft.id}\n${s.draft.last_id}\n${s.draft.parent}"
+}
+
+/// The offer's state belongs to one draft's opening: another draft, or none, starts it anew.
+fn snip_draft_reset(mut s: Shell) {
+    let key = snip_draft_key(s)
+    if s.snip.draft == key { return }
+    s.snip.draft = move key
+    s.snip.at = 0
+    s.snip.hidden = .None
+    s.snip.hidden_typed = ""
+}
+
 /// The trigger the message's caret is at the end of, while an offer may show: the message's
 /// editor has the keys, nothing is selected, no input method is composing, and Escape has not
 /// put this trigger's offer away.
 fn snip_live(s: Shell) -> Option<SnipTrigger> {
     if !s.draft.open || s.draft.locked() || s.palette.open || s.prefs_open || s.link.open || s.signature.address != "" { return .None }
+    if s.snip.draft != snip_draft_key(s) { return .None }
     if !s.in_body && !snip_row_held(s) { return .None }
     if scribe.composing(s.draft.body) { return .None }
     let sel = s.draft.body.sel
     if sel.anchor != sel.caret { return .None }
     let .Some(t) = snip_trigger(s.draft.body.doc.text, sel.caret) else { return .None }
     if s.snip.hidden is .Some(at) {
-        if at == t.start { return .None }
+        if at == t.start && s.snip.hidden_typed == t.typed { return .None }
     }
     .Some(t)
 }
@@ -158,17 +178,19 @@ fn snip_put_in(mut s: Shell, index: u64) {
 /// of the message being written: the next ";" is offered again.
 fn snip_unhide(mut s: Shell) {
     let .Some(at) = s.snip.hidden else { return }
-    if s.draft.open {
+    if s.draft.open && s.snip.draft == snip_draft_key(s) {
         if snip_trigger(s.draft.body.doc.text, s.draft.body.sel.caret) is .Some(t) {
-            if t.start == at { return }
+            if t.start == at && t.typed == s.snip.hidden_typed { return }
         }
     }
     s.snip.hidden = .None
+    s.snip.hidden_typed = ""
 }
 
 /// The message's words changed (`draft_edited`): the highlight starts again at the offer's
 /// first row.
 pub fn snippets_typed(mut s: Shell) {
+    snip_draft_reset(mut s)
     s.snip.at = 0
     snip_unhide(mut s)
 }
@@ -562,6 +584,8 @@ fn snip_settle(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell)
 /// it, in the message's own type, and the keys are where `reduce` asked. With the card away
 /// the editor lets them go.
 pub fn snippets_prepare(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    // Another draft, or none, starts the offer's highlight and hidden trigger anew.
+    snip_draft_reset(mut s)
     // The caret may have left a trigger with no word changed, or its message may be gone.
     snip_unhide(mut s)
     if !snip_card(s) {
@@ -624,6 +648,7 @@ pub fn snippets_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.Windo
 
 /// Every `SnipAct` (`reduce`).
 pub fn snippets_reduce(mut s: Shell, act: SnipAct) {
+    snip_draft_reset(mut s)
     match act {
         .New => snip_card_open(mut s, .None)
         .Edit { index } => snip_card_open(mut s, .Some(index))
@@ -645,7 +670,10 @@ pub fn snippets_reduce(mut s: Shell, act: SnipAct) {
             }
         }
         .Hide => {
-            if snip_live(s) is .Some(t) { s.snip.hidden = .Some(t.start) }
+            if snip_live(s) is .Some(t) {
+                s.snip.hidden = .Some(t.start)
+                s.snip.hidden_typed = t.typed.clone()
+            }
         }
         .Menu => snip_menu(mut s)
     }

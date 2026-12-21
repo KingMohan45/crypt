@@ -275,7 +275,7 @@ pub const dc_PROVIDERS: [str; 339] = [
     "sohu\tSohu Mail\timap\timap.sohu.com:993:implicit\tsmtp.sohu.com:465:implicit\taddress\tapp-password\thttps://se.mail.sohu.com/help\thttps://se.mail.sohu.com/help\tTurn on IMAP/SMTP in webmail; the 独立密码 it shows is the password.\t\tchecked",
     "sonic\tSonic\timap\timap.sonic.net:993:implicit\tmail.sonic.net:465:implicit\taddress\taccount\t\t\t\t#27AAE1\tchecked",
     "soverin\tSoverin\timap\timap.soverin.net:993:implicit\tsmtp.soverin.net:465:implicit\taddress\taccount\t\t\tMailboxes are set up on your own domain.\t#4D1F1F\tchecked",
-    "spectrum\tSpectrum (Charter)\timap\tmobile.charter.net:993:implicit\tmobile.charter.net:587:implicit\taddress\taccount\t\t\tThe mail host is mobile.charter.net, not mail.charter.net.\t#005EFF\tchecked",
+    "spectrum\tSpectrum (Charter)\timap\tmobile.charter.net:993:implicit\tmobile.charter.net:587:starttls\taddress\taccount\t\t\tThe mail host is mobile.charter.net, not mail.charter.net.\t#005EFF\tchecked",
     "spintel\tSpinTel\timap\timap.spintel.net.au:993:implicit\tsmtp.spintel.net.au:465:implicit\tlocal-part\taccount\t\t\tSign in with the part of your address before @spin.net.au.\t#0CB3EF\tchecked",
     "startmail\tStartMail\timap\timap.startmail.com:993:implicit\tsmtp.startmail.com:465:implicit\taddress\tapp-password\thttps://support.startmail.com/hc/en-us/articles/360006536217-Configure-a-trusted-device-IMAP-password\t\tUse the generated IMAP password from webmail; your login password fails.\t#6573FF\tchecked",
     "sunrise\tSunrise\timap\timap.sunrise.ch:993:implicit\tsmtp2.sunrise.ch:465:implicit\taddress\taccount\t\t\t\t#DA291C\tunchecked",

@@ -29,7 +29,7 @@ export interface AccountInfo {
   name: string
   kind: string
   owner: string
-  address: string
+  address: string | null
   hue?: number
   filing?: string
 }
@@ -45,12 +45,20 @@ export interface AccountRights {
   remote_writes: boolean
 }
 
+export interface AccountTrouble {
+  kind: string
+  since_ms: number
+  attempts: number
+  next_attempt_ms: number | null
+  reason: string | null
+}
+
 export interface AccountEntry {
   info: AccountInfo
   identities: Identity[]
   sender_aliases: SenderAlias[]
   rights: AccountRights
-  trouble: string | null
+  trouble: AccountTrouble | null
   sync: string
   pending_changes?: number
 }
@@ -375,7 +383,9 @@ export interface ComposeState {
   from: string
   choseFrom: boolean
   dirty: boolean
+  dirtyVersion: number
   saving: boolean
+  savePromise: Promise<boolean> | null
   sending: boolean
   status: string
   error: string

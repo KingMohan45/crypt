@@ -89,7 +89,8 @@ pub fn cal_header_invite(mut db: sqlite.Db, rid: i64, title: str, mut out: Out)
 
 /// The stable, opaque part of a reply draft's id. Lengths disambiguate even UIDs with colons.
 priv fn cs_prefix(account: str, inv: cal_Invitation) -> str {
-    let seed: str = "${account.len()}:${account}:${inv.uid.len()}:${inv.uid}:${cal_instance(inv)}"
+    let organizer: str = cal_organizer_key(inv, "")
+    let seed: str = "${account.len()}:${account}:${organizer.len()}:${organizer}:${inv.uid.len()}:${inv.uid}:${cal_instance(inv)}"
     let hash: str = sha256_hex(seed)
     "rsvp-${hash[0..32]}"
 }
@@ -177,7 +178,7 @@ priv fn cs_kept(mut db: sqlite.Db, account: str, inv: cal_Invitation) -> Option<
     if inv.uid.len() == 0 { return .None }
     let prefix: str = cs_prefix(account, inv)
     let st = db.prepare("SELECT id, state, created_ms, frozen FROM outbox
-        WHERE account = ?1 AND state <> 'canceled' AND draft >= ?2 AND draft < ?3
+        WHERE account = ?1 AND state NOT IN ('canceled', 'rejected') AND draft >= ?2 AND draft < ?3
         ORDER BY id DESC LIMIT 8")?
     defer { let _ = try st.close() }
     bind(mut st, [.Text(account.clone()), .Text("${prefix}-"), .Text("${prefix}.")])?
@@ -211,11 +212,25 @@ priv fn cs_changed(inv: cal_Invitation, marker: cs_Marker) -> Vec<str> {
     changed
 }
 
+/// Every address that belongs to the account: its primary and verified senders.
+priv fn cs_own_addresses(mut db: sqlite.Db, account: str, primary: str) -> Vec<str>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let own: Vec<str> = []
+    if primary.len() > 0 { own.push(primary.clone()) }
+    for address in sender_addresses(mut db, account)? {
+        if address.len() > 0 && !own.contains(address) { own.push(address.clone()) }
+    }
+    own
+}
+
 /// The first guest addressed at this account, never the message's To or the organizer.
-priv fn cs_guest(inv: cal_Invitation, own: str) -> Option<cal_Attendee> {
-    if own.len() == 0 { return .None }
+priv fn cs_guest(inv: cal_Invitation, own: Vec<str>, aliases: Vec<str>) -> Option<cal_Attendee> {
     for guest in inv.attendees {
-        if cal_same_address(guest.address, own) { return .Some(guest.clone()) }
+        for address in own {
+            if cal_same_address(guest.address, address) { return .Some(guest.clone()) }
+        }
+        let guest_address: str = cal_strip_mailto(guest.address)
+        if guest_address.len() > 0 && sender_alias_any(aliases, guest_address) { return .Some(guest.clone()) }
     }
     .None
 }
@@ -228,7 +243,9 @@ pub fn cs_effective(mut db: sqlite.Db, account: str, own: str, inv: cal_Invitati
         let changed: Vec<str> = cs_changed(inv, k.marker)
         if changed.len() == 0 { return cal_partstat_text(k.marker.answer, "") }
     }
-    let .Some(guest) = cs_guest(inv, own) else { return "" }
+    let identities: Vec<str> = cs_own_addresses(mut db, account, own)?
+    let aliases: Vec<str> = sender_alias_patterns(mut db, account)?
+    let .Some(guest) = cs_guest(inv, identities, aliases) else { return "" }
     cal_partstat_text(guest.partstat, guest.partstat_other)
 }
 
@@ -500,8 +517,10 @@ priv fn cs_respond(mut db: sqlite.Db, key: Key, message: str, event: cs_Event,
     answer: cal_Partstat, now_ms: u64, mut out: Out)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     if cal_cancelled(event.inv) { fail invalid() }
-    let own: str = account_address(mut db, key.account)?
-    let .Some(me) = cs_guest(event.inv, own) else { fail refusal("Permission", "notInvited") }
+    let primary: str = account_address(mut db, key.account)?
+    let identities: Vec<str> = cs_own_addresses(mut db, key.account, primary)?
+    let aliases: Vec<str> = sender_alias_patterns(mut db, key.account)?
+    let .Some(me) = cs_guest(event.inv, identities, aliases) else { fail refusal("Permission", "notInvited") }
     let .Some(person) = event.inv.organizer else { fail invalid() }
     let organizer: str = cal_strip_mailto(person.address)
     if !letter.mailbox_valid(organizer) { fail invalid() }
@@ -512,7 +531,7 @@ priv fn cs_respond(mut db: sqlite.Db, key: Key, message: str, event: cs_Event,
     let kept: Option<cs_Kept> = cs_kept(mut db, key.account, event.inv)?
     if kept is .Some(k) { cs_withdraw(mut db, k, now_ms)? }
     let id: str = cs_new_draft_id(mut db, key.account, event.inv)?
-    let draft = cs_draft(id, key.account, message, own, organizer, me, event.inv.summary, answer)
+    let draft = cs_draft(id, key.account, message, lower(me.address), organizer, me, event.inv.summary, answer)
     let put: Out = Out.new()
     dr_put_draft(mut db, draft, now_ms, mut put)?
     let file = cs_attachment(id, event.inv, answer, ics)

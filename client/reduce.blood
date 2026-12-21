@@ -32,6 +32,7 @@ fn red_read(mut s: Shell, key: Key, title: str) {
 }
 
 fn red_open(mut s: Shell) {
+    if s.list.stale { return }
     let .Some(i) = s.cursor_row() else { return }
     let key = s.rows[i].key.clone()
     if key.none() { return }
@@ -40,6 +41,7 @@ fn red_open(mut s: Shell) {
 }
 
 fn red_open_row(mut s: Shell, row: u64) {
+    if s.list.stale { return }
     if row >= s.rows.len() || s.rows[row].kind != RowKind.Thread { return }
     s.feed.focused = false
     s.feed.pointed = false
@@ -358,6 +360,8 @@ fn red_restore(mut s: Shell, item: UndoItem) {
         let _ = feed_goto(mut s, i)
         return
     }
+    // Rows go back only into the list they left; another place's list never takes them.
+    if item.epoch != 0 && item.epoch != s.list.epoch { return }
     for row in item.removed.rows {
         if row.kind == RowKind.Thread {
             s.list.total += 1
@@ -380,6 +384,7 @@ fn red_words(verb: Verb) -> str {
 /// reads in the list's place it is that conversation, wherever the cursor is; when it has
 /// left the list, nothing is done and the notice says so.
 fn red_target(mut s: Shell) -> Option<u64> {
+    if s.list.stale { return .None }
     if s.reader.open && !metrics(s).split {
         if s.row_of(s.reader.key) is .Some(i) {
             let _ = feed_goto(mut s, i)
@@ -408,7 +413,8 @@ fn red_mail(mut s: Shell, verb: Verb) {
     let refusal = edit_refusal(s, key.account, mail_deed(verb))
     if refusal != "" { s.say(refusal, .Quiet, "", .Nothing, 4000); return }
     let unread = s.rows[i].unread
-    let take = verb == Verb.Archive || verb == Verb.Trash
+    let deed = mail_deed(verb)
+    let take = deed_leaves(s, deed)
     // The conversation being read leaves with its row: reading goes on to the one that takes its place.
     let read_on = take && s.reader.open && s.reader.key.same(key)
     let ticket = s.next_ticket
@@ -425,7 +431,7 @@ fn red_mail(mut s: Shell, verb: Verb) {
         feed_groups_refold(mut s, move fold, FgHow.Stay)
     } else { red_patch(mut s, key, verb) }
     if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, key: key.clone(), verb, removed })
+    s.undo.push(UndoItem { ticket, key: key.clone(), verb, removed, epoch: s.list.epoch })
     request(mut s, .Mail { key, verb, ticket })
     s.say(words, .Quiet, "Undo", .Undo, 5000)
     if read_on {
@@ -490,12 +496,13 @@ fn red_undo(mut s: Shell) {
     // service has answered the Done.
     let sent = item.sent
     let answered = item.op != 0
-    let reopen = (item.removed.rows.len() > 0 || (item.took() && !item.away(s))) && s.reader.open
+    let left_list = item.epoch != 0 && item.epoch != s.list.epoch
+    let reopen = !left_list && (item.removed.rows.len() > 0 || (item.took() && !item.away(s))) && s.reader.open
     red_restore(mut s, item)
     if item.op != 0 {
         request(mut s, undo_kind(item))
         // Rows that left another list than the one on screen come back when it is read again.
-        if item.away(s) { list_refresh(mut s) }
+        if item.away(s) || left_list { list_refresh(mut s) }
     } else {
         item.wanted = true
         s.undo.push(move item)
@@ -1038,8 +1045,31 @@ fn red_notice(mut s: Shell) {
         .SetupSending => { let account = s.notice.account.clone(); setup_sending(mut s, account) }
         .RuleUndo => rule_notice_undo(mut s)
         .UndoLabel => label_editor_notice_undo(mut s)
+        .UnlockKeychain => red_unlock_keychain(mut s, "")
         .Nothing => ()
     }
+}
+
+fn red_unlock_keychain(mut s: Shell, account: str) {
+    let asked: u64 = 0
+    if account != "" {
+        request(mut s, .UnlockKeychain { account: account.clone() })
+        asked = 1
+    } else {
+        for a in s.dir.accounts {
+            if a.trouble == "Keychain" && a.id != "" {
+                request(mut s, .UnlockKeychain { account: a.id.clone() })
+                asked += 1
+            }
+        }
+    }
+    if asked == 0 {
+        s.prefs_open = true
+        s.folders_open = false
+        return
+    }
+    s.folders_open = false
+    s.say("Waiting for Keychain…", .Quiet, "", .Nothing, 30000)
 }
 
 fn red_resize(mut s: Shell) {
@@ -1104,7 +1134,8 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
         .ToggleStar => red_toggle(mut s, true)
         .ToggleRead => red_toggle(mut s, false)
         .Undo => red_undo(mut s)
-        .PickToggle | .PickRow { .. } | .PickDown | .PickUp | .PickAll | .PickClear => triage_reduce(mut s, act)
+        .PickClear => triage_reduce(mut s, act)
+        .PickToggle | .PickRow { .. } | .PickDown | .PickUp | .PickAll => if !s.list.stale { triage_reduce(mut s, act) }
         .LabelMenu | .MoveMenu | .LabelSet { .. } | .LabelMove { .. } | .LabelCreate { .. } | .LabelOff | .PinToggle => triage_reduce(mut s, act)
         .LaterMenu | .LaterSet { .. } | .LaterList | .LaterActions { .. } | .LaterOpen { .. } | .LaterWake { .. } => later_reduce(mut s, act)
         .MessageToggle { index } => {
@@ -1293,6 +1324,7 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
         }
         .NameAccount { account } => account_name(mut s, account)
         .RenameAccount { account, name } => request(mut s, .RenameAccount { account: account.clone(), name: name.clone() })
+        .UnlockKeychain { account } => red_unlock_keychain(mut s, account)
         .SignatureOpen { address } => signature_open(mut s, address)
         .SignatureDone { keep } => signature_done(mut s, keep)
         .PrefsOpen => {
@@ -1386,11 +1418,12 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
 pub fn clock_tick(mut s: Shell, now_ms: u64) -> bool {
     s.clock.now_ms = now_ms
     people_tick(mut s, now_ms)
-    let repaint = s.notice.on
+    let repaint = pane_notice_up(s)
     discard_expire(mut s)
     if find_tick(mut s, now_ms) { repaint = true }
     if s.notice.on && now_ms >= s.notice.born_ms && now_ms - s.notice.born_ms >= s.notice.life_ms {
         s.notice.on = false
+        repaint = true
     }
     // A quiet moment after the last edit saves the draft. While the service is away the words
     // wait: the save is asked again when it is back, or when the person sends.
@@ -1404,7 +1437,7 @@ pub fn clock_tick(mut s: Shell, now_ms: u64) -> bool {
     // The shortcut tips: a finished lesson's moment, then the closing line's (coach.blood).
     if coach_tick(mut s, now_ms) { repaint = true }
     // "Loading mail…" waits a moment before it shows: a place that answers at once never flashes it.
-    if s.list.loading && s.rows.len() == 0 { repaint = true }
+    if s.list.loading && (s.rows.len() == 0 || s.list.stale) { repaint = true }
     // The same for "Looking for files…" (shelf.blood).
     if shelf_waiting(s) { repaint = true }
     // And for the reader's look at a file whose bytes are on their way (reader_preview.blood).

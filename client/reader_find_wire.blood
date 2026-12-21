@@ -80,5 +80,6 @@ pub fn rf_answer(mut s: Shell, key: Key, data: std.json.Value) -> bool {
 /// The service didn't answer: why, for the bar to say where the words were typed. What is
 /// found here stands; the next step, or ⌘F, asks again.
 pub fn rf_failed(mut s: Shell, words: str) {
+    if s.reader.find.asked_want != s.reader.find.want || s.reader.find.asked != s.reader.find.needle { return }
     s.reader.find.fault = words.clone()
 }

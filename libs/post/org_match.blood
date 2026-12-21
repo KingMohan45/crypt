@@ -701,6 +701,7 @@ priv fn org_mt_html_space(b: u8) -> bool {
 priv fn org_mt_tag_after(slice: str, at: u64, name: str) -> Option<u64> {
     let n: u64 = name.len()
     if at + n > slice.len() { return .None }
+    if !slice.is_char_boundary(at + n) { return .None }
     if !std.text.eq_ignore_ascii_case(slice[at..at + n], name) { return .None }
     if at + n == slice.len() { return .None }
     let next: u8 = slice.byte(at + n)
@@ -782,7 +783,7 @@ priv fn org_mt_decoded(value: str) -> str {
 
 priv fn org_mt_px_len(value: str) -> Option<u64> {
     let t: str = value.trim()
-    let body: str = if t.len() >= 2 && std.text.eq_ignore_ascii_case(t[t.len() - 2..t.len()], "px") {
+    let body: str = if t.len() >= 2 && (t.byte(t.len() - 2) == 'p' || t.byte(t.len() - 2) == 'P') && (t.byte(t.len() - 1) == 'x' || t.byte(t.len() - 1) == 'X') {
         t[0..t.len() - 2].trim()
     } else {
         t
@@ -938,7 +939,7 @@ pub fn org_tracks(html: str) -> bool {
             let j: u64 = body_start
             while j < slice.len() {
                 let b: u8 = slice.byte(j)
-                if b == '<' { break }
+                if quote == 0 && b == '<' { break }
                 if quote == 0 && b == '>' { break }
                 if quote == 0 && (b == '"' || b == '\'') { quote = b }
                 else if quote != 0 && b == quote { quote = 0 }

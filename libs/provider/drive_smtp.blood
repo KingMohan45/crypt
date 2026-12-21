@@ -147,17 +147,20 @@ fn smtpd_quit(conn: u64, mut s: SmtpSession, wire: WireLimits) needs { MailWire,
 /// Never fails: every outcome is a `Delivery`. `Uncertain` means the message body had been
 /// handed to the transport and no final answer was read: never send it again blindly.
 pub fn smtp_send(server: MailServer, sign_in: SignIn, envelope: Envelope, message: [u8], wire: WireLimits) -> SmtpSent needs { MailWire, std.sys.Clock } {
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let w: WireLimits = wire
+    w.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, w.connect_ms)
+    if w.connect_ms == 0 { return SmtpSent { delivery: undelivered(wire_error(WireFault.Timeout), false) } }
     let conn: u64 = try {
-        wire_open(server, wire)?
+        wire_open(server, w)?
     } catch {
         f => return SmtpSent { delivery: undelivered(wire_error(f), false) },
     }
     defer { MailWire.close(conn) }
-    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
     let s: SmtpSession = SmtpSession.new(SmtpConfig { secure: true })
-    let delivery: Delivery = smtpd_run(conn, mut s, server, sign_in, envelope, message, wire, by)
+    let delivery: Delivery = smtpd_run(conn, mut s, server, sign_in, envelope, message, w, by)
     let recipients: Vec<SmtpRecipient> = s.recipients()
-    smtpd_quit(conn, mut s, wire)
+    smtpd_quit(conn, mut s, w)
     SmtpSent { delivery, recipients }
 }
 
@@ -165,11 +168,14 @@ pub fn smtp_send(server: MailServer, sign_in: SignIn, envelope: Envelope, messag
 /// `sign_in` can begin. Fails with why not: `.Authorization` (refused, or data that cannot be
 /// sent), `.Unsupported` (the server offers no mechanism for it), `.Tls`, `.Offline`, a refusal.
 pub fn smtp_check(server: MailServer, sign_in: SignIn, wire: WireLimits) needs { MailWire, std.sys.Clock } fails { ProviderError } {
-    let conn: u64 = try { wire_open(server, wire)? } catch { f => fail wire_error(f) }
-    defer { MailWire.close(conn) }
     let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let w: WireLimits = wire
+    w.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, w.connect_ms)
+    if w.connect_ms == 0 { fail wire_error(WireFault.Timeout) }
+    let conn: u64 = try { wire_open(server, w)? } catch { f => fail wire_error(f) }
+    defer { MailWire.close(conn) }
     let s: SmtpSession = SmtpSession.new(SmtpConfig { secure: true })
-    let refused: Option<ProviderError> = smtpd_sign_in(conn, mut s, server, sign_in, wire, by)
-    smtpd_quit(conn, mut s, wire)
+    let refused: Option<ProviderError> = smtpd_sign_in(conn, mut s, server, sign_in, w, by)
+    smtpd_quit(conn, mut s, w)
     if refused is .Some(e) { fail e }
 }

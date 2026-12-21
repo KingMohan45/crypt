@@ -67,7 +67,7 @@ fn record_change(mut db: sqlite.Db, op: post.Intent, answers: Vec<provider.Targe
 /// Preserve an uncertain outcome unless the provider knows the write was
 /// never sent. In particular, a lost acknowledgement is not a retry signal.
 fn apply_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     while claim_change(mut db, login.account)? is .Some(op) {
         let .Some(change) = mutation(op, true) else {
             let _ = finish_change(mut db, op, .NotSent, post.Moved {}, mut result)?
@@ -89,29 +89,45 @@ fn apply_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut
                 let _ = finish_change(mut db, op, .Conflict, post.Moved {}, mut result)?
                 break
             }
-            provider.ProviderError.NotSent | provider.ProviderError.Authorization | provider.ProviderError.Unsupported => {
+            provider.ProviderError.Authorization => fail provider.ProviderError.Authorization
+            provider.ProviderError.Unsupported => {
+                let _ = finish_change(mut db, op, .Denied, post.Moved {}, mut result)?
+                break
+            }
+            provider.ProviderError.Uncertain => {
+                let _ = finish_change(mut db, op, .Uncertain, post.Moved {}, mut result)?
+                break
+            }
+            _ => {
                 let _ = finish_change(mut db, op, .NotSent, post.Moved {}, mut result)?
                 break
             }
-            _ => []
         }
         if !record_change(mut db, op, answers, mut result)? { break }
     }
 }
 
 fn apply_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, mut result: Transfer)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     while claim_change(mut db, login.account)? is .Some(op) {
         let .Some(change) = mutation(op, false) else {
             let _ = finish_change(mut db, op, .NotSent, post.Moved {}, mut result)?
             break
         }
         let answers = try { link.apply(login.secret, [op.key.clone()], change)? } catch {
-            provider.ProviderError.NotSent | provider.ProviderError.Authorization | provider.ProviderError.Unsupported => {
+            provider.ProviderError.Authorization => fail provider.ProviderError.Authorization
+            provider.ProviderError.Unsupported => {
+                let _ = finish_change(mut db, op, .Denied, post.Moved {}, mut result)?
+                break
+            }
+            provider.ProviderError.Uncertain => {
+                let _ = finish_change(mut db, op, .Uncertain, post.Moved {}, mut result)?
+                break
+            }
+            _ => {
                 let _ = finish_change(mut db, op, .NotSent, post.Moved {}, mut result)?
                 break
             }
-            _ => []
         }
         if !record_change(mut db, op, answers, mut result)? { break }
     }

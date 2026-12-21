@@ -6,8 +6,8 @@
 #   CRYPT_APP_NAME        Default: Crypt
 #   CRYPT_BUNDLE_ID       Default: ly.anoma.inbox
 #   CRYPT_EXEC_NAME       Default: inbox
-#   CRYPT_VERSION         Default: 0.2.2
-#   CRYPT_BUILD           Default: 2200
+#   CRYPT_VERSION         Default: 0.2.3
+#   CRYPT_BUILD           Default: 2300
 #   CRYPT_SIGN_IDENTITY   Developer ID Application identity (empty => unsigned)
 #   CRYPT_NOTARIZE        Set to 1 to submit to Apple notarization (requires CRYPT_SIGN_IDENTITY)
 #   CRYPT_NOTARY_PROFILE  Keychain profile for notarytool (default: isocast-notary)
@@ -24,8 +24,8 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 APP_NAME=${CRYPT_APP_NAME:-Crypt}
 BUNDLE_ID=${CRYPT_BUNDLE_ID:-ly.anoma.inbox}
 EXEC_NAME=${CRYPT_EXEC_NAME:-inbox}
-VERSION=${CRYPT_VERSION:-0.2.2}
-BUILD=${CRYPT_BUILD:-2200}
+VERSION=${CRYPT_VERSION:-0.2.3}
+BUILD=${CRYPT_BUILD:-2300}
 SIGN_IDENTITY=${CRYPT_SIGN_IDENTITY:-}
 NOTARIZE=${CRYPT_NOTARIZE:-0}
 NOTARY_PROFILE=${CRYPT_NOTARY_PROFILE:-isocast-notary}
@@ -59,9 +59,21 @@ ctl="$app/Contents/Helpers/inboxctl"
 [ -L "$ctl" ] || die "Missing helper symlink: $ctl"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
+# Mach-O magic: thin or universal, 32/64-bit, either byte order. A Linux or Windows build stops here.
+case $(od -An -tx1 -N 4 "$bin" | tr -d ' \n') in
+    feedface|cefaedfe|feedfacf|cffaedfe|cafebabe|bebafeca|cafebabf|bfbafeca) ;;
+    *) die "$bin is not a macOS Mach-O executable." ;;
+esac
+
 # Verify the binary links strictly against macOS system libraries (/usr/lib and /System/Library).
-bad_deps=$(otool -L "$bin" | awk '
-    NR == 1 { next }
+otool_out=$(otool -L "$bin") || die "otool failed for $bin."
+header=$(printf '%s\n' "$otool_out" | sed -n '1p')
+[ "$header" = "$bin:" ] || die "otool output does not describe $bin: $header"
+deps=$(printf '%s\n' "$otool_out" | sed -n '2,$p')
+dep_count=$(printf '%s\n' "$deps" | awk 'NF > 0 { n++ } END { print n + 0 }')
+[ "$dep_count" -gt 0 ] || die "otool reported no dynamic library dependencies for $bin."
+bad_deps=$(printf '%s\n' "$deps" | awk '
+    NF == 0 { next }
     {
         dep = $1
         if (dep !~ /^\/usr\/lib\// && dep !~ /^\/System\/Library\//) {
@@ -76,7 +88,8 @@ fi
 echo "Dependency check passed: only /usr/lib and /System/Library linked."
 
 # Detect architecture for artifact naming.
-lipo_arch=$(lipo -archs "$bin" 2>/dev/null || uname -m)
+lipo_arch=$(lipo -archs "$bin" 2>/dev/null) || die "$bin is not a valid Mach-O executable (lipo failed)."
+[ -n "$lipo_arch" ] || die "$bin has no macOS architecture."
 case "$lipo_arch" in
     arm64) arch=arm64 ;;
     x86_64) arch=x64 ;;

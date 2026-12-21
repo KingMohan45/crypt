@@ -274,9 +274,11 @@ pub fn migrate_prefs_read(src_dir: str, flat_box_map: Map<str, str>) -> Migrated
     if ts_v is .List { items } {
         for i in 0..items.len() {
             if items.get(i) is .Str { value } {
-                let addr: str = lower(value.trim())
-                if addr.len() > 0 && !out.trusted_senders.contains(addr) {
-                    out.trusted_senders.push(addr)
+                let norm: Option<str> = detail_image_sender(value)
+                if norm is .Some(addr) {
+                    if addr.len() > 0 && !out.trusted_senders.contains(addr) {
+                        out.trusted_senders.push(addr)
+                    }
                 }
             }
         }

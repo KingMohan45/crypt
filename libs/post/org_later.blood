@@ -109,12 +109,17 @@ pub fn org_snooze(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out:
     let until_ms: i64 = want_int(args, "until_ms")?
     // Asking again while it is still away changes only the time. Keep the original move's
     // undo: moving out and back just to retime it would create two spurious mail actions.
-    let op: Option<i64> = find_int(mut db, "SELECT z.op FROM org_snoozes z
+    let retime: bool = has_row(mut db, "SELECT 1 FROM org_snoozes z
         JOIN slots s ON s.mailbox = z.label AND s.account = z.account AND s.thread = z.thread
         WHERE z.account = ?1 AND z.thread = ?2 AND z.state = 'away'
             AND NOT EXISTS (SELECT 1 FROM slots i WHERE i.mailbox = ?3 AND i.account = ?1 AND i.thread = ?2)",
         [.Text(key.account.clone()), .Text(key.id.clone()), .Text(mailbox_id(key.account, "inbox"))])?
-    let retime: bool = !(op is .None)
+    let op: Option<i64> = .None
+    if retime {
+        op = find_int(mut db, "SELECT z.op FROM org_snoozes z
+            WHERE z.account = ?1 AND z.thread = ?2 AND z.state = 'away'",
+            [.Text(key.account.clone()), .Text(key.id.clone())])?
+    }
     if retime {
         if until_ms <= 0 || until_ms.to_u64() <= now_ms { fail invalid() }
         exec(mut db, "UPDATE org_snoozes SET until_ms = ?3, at_ms = ?4

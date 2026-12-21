@@ -313,7 +313,7 @@ pub fn q_load_summary(mut db: sqlite.Db, mailbox: str, role: str, account: str, 
         msg_total = st.int(6)?
         newest_sender = st.text(7)?
         newest_addr = st.text(8)?
-        preview = st.text(9)?
+        preview = clean_preview(st.text(9)?, 400)
         newest_recipients = st.text(10)?
         newest_from_me = st.int(11)? != 0
         basis = st.text(12)?

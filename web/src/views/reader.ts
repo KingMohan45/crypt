@@ -210,7 +210,8 @@ export function renderReader(state: AppState, actions: Actions): HTMLElement {
   const acct = state.dir?.accounts.find((a) => a.info.id === page.key.account)
   const metaParts: string[] = []
   if (acct) {
-    metaParts.push(acct.info.name || acct.info.address)
+    const acctLabel = acct.info.name || acct.info.address || acct.info.id
+    if (acctLabel) metaParts.push(acctLabel)
     if (!acct.rights.can_send) metaParts.push("Local drafts")
   }
   const subject = page.title || "(No subject)"

@@ -119,6 +119,7 @@ priv enum CtlTask {
     SyncAll
     AccountList
     OpenConv { account: str, thread: str }
+    MailAct { account: str, thread: str, scope: str, action: str, label: str }
     Stats { expect: str }
 }
 
@@ -151,6 +152,25 @@ priv fn ctl_print_rows(json: str, mode: CtlOut) -> u8 needs { std.sys.Stdio } {
         }
     }
     0
+}
+
+priv fn ctl_mail_action_json(account: str, action: str, label: str) -> Option<str> {
+    let inbox = "${account}:inbox"
+    match action {
+        "archive" | "done" => .Some("\"Archive\""),
+        "trash" => .Some("\"Trash\""),
+        "read" => .Some("{\"Read\":true}"),
+        "unread" => .Some("{\"Read\":false}"),
+        "star" => .Some("{\"Star\":true}"),
+        "unstar" => .Some("{\"Star\":false}"),
+        "spam" => .Some("{\"Spam\":true}"),
+        "not-spam" | "not_spam" | "notspam" => .Some("{\"Spam\":false}"),
+        "label-add" | "label_add" | "add_label" => if label.len() > 0 { .Some("{\"Label\":{\"collection\":${std.json.encode(label)},\"apply\":true}}") } else { .None },
+        "label-remove" | "label_remove" | "remove_label" => if label.len() > 0 { .Some("{\"Label\":{\"collection\":${std.json.encode(label)},\"apply\":false}}") } else { .None },
+        "move" => if label.len() > 0 { .Some("{\"Move\":{\"collection\":${std.json.encode(label)}}}") } else { .None },
+        "restore" | "inbox" | "untrash" => .Some("{\"Move\":{\"collection\":${std.json.encode(inbox)}}}"),
+        _ => .None
+    }
 }
 
 priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<MailEvent>, move task: CtlTask) -> u8
@@ -219,6 +239,49 @@ priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<Mail
             let root = json_value(raw)
             if field(root, "ok") is .Null { return ctl_err(mcpc_fault(field(root, "err"))) }
             ctl_println(mcpc_scrub_json(field(root, "ok")))
+            0u8
+        }
+        .MailAct { account, thread, scope, action, label } => {
+            let key_json = wire_key_json(Key { account: account.clone(), id: thread.clone() })
+            if action == "pin" || action == "unpin" {
+                let on = action == "pin"
+                let pin_cmd = "{\"Pin\":{\"keys\":[${key_json}],\"on\":${on}}}"
+                let .Some(raw) = exchange(tx, events, .Command { json: pin_cmd }) else { return ctl_err("Crypt stopped before answering") }
+                let root = json_value(raw)
+                if field(root, "ok") is .Null { return ctl_err(mcpc_fault(field(root, "err"))) }
+                let ok = field(root, "ok")
+                let op: i64 = 0
+                if ok is .Object { .. } { op = wire_signed(ok, "Action") }
+                let out = post.Out.new()
+                out.obj()
+                out.field_text("action", action)
+                out.field_uint("count", if op > 0 { 1u64 } else { 0u64 })
+                if op > 0 { out.field_int("undo_id", op) } else { out.field_null("undo_id") }
+                out.end_obj()
+                ctl_println(out.finish())
+                return 0u8
+            }
+            let .Some(act_json) = ctl_mail_action_json(account.clone(), action.clone(), label.clone()) else {
+                return ctl_err("invalid action \"${action}\"")
+            }
+            let .Some(draw) = exchange(tx, events, .Command { json: "\"Directory\"" }) else { return ctl_err("Crypt stopped before answering") }
+            let droot = json_value(draw)
+            if field(droot, "ok") is .Null { return ctl_err(mcpc_fault(field(droot, "err"))) }
+            let rev = wire_num(field(field(droot, "ok"), "Directory"), "revision")
+            let cmd = "{\"SubmitMail\":{\"revision\":${rev},\"key\":${key_json},\"scope\":${std.json.encode(scope)},\"action\":${act_json}}}"
+            let .Some(raw) = exchange(tx, events, .Command { json: cmd }) else { return ctl_err("Crypt stopped before answering") }
+            let root = json_value(raw)
+            if field(root, "ok") is .Null { return ctl_err(mcpc_fault(field(root, "err"))) }
+            let ok = field(root, "ok")
+            let op: i64 = 0
+            if ok is .Object { .. } { op = wire_signed(ok, "Action") }
+            let out = post.Out.new()
+            out.obj()
+            out.field_text("action", action)
+            out.field_uint("count", if op > 0 { 1u64 } else { 0u64 })
+            if op > 0 { out.field_int("undo_id", op) } else { out.field_null("undo_id") }
+            out.end_obj()
+            ctl_println(out.finish())
             0u8
         }
         .Stats { expect } => {
@@ -344,7 +407,7 @@ priv fn ctl_help(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     0
 }
 
-priv fn ctl_service(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Sleep, std.sys.Stdio } {
+priv fn ctl_service(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Sleep, std.sys.Stdio } {
     if args.len() == 1 && args[0] == "status" {
         let .Some(reg) = svc_read_live(profile) else {
             ctl_println("not running")
@@ -1096,28 +1159,19 @@ priv fn ctl_mail(profile: str, args: Vec<str>) -> u8
         return ctl_exec(profile, false, false, true, .Cmd { json: "{\"UndoSend\":${op}}", mode: .CmdOk })
     }
     if sub == "act" && args.len() >= 5 {
+        let account = args[1]
         let thread = args[2]
+        let scope = args[3]
         let raw_act = args[4]
-        let action = match raw_act {
-            "not-spam" => "not_spam"
-            "label-add" => "label_add"
-            "label-remove" => "label_remove"
-            _ => raw_act.clone()
-        }
         let label = if args.len() >= 6 && !args[5].starts_with("--") { args[5].clone() } else { "" }
         let confirm = ctl_has_flag(args, "--confirm")
-        if action == "trash" && !confirm {
+        if raw_act == "trash" && !confirm {
             return ctl_err("add --confirm to move to trash. Nothing was changed.")
         }
-        let out = post.Out.new()
-        out.obj()
-        out.field_raw("conversations", "[${std.json.encode(thread)}]")
-        out.field_text("action", action)
-        if label.len() > 0 { out.field_text("label", label) }
-        if confirm { out.field_bool("confirm", true) }
-        out.end_obj()
-        let cfg = McpConfig { profile_dir: profile.clone(), client_id: "inboxctl", read_only: false }
-        return ctl_exec(profile, false, false, true, .Tool { cfg, name: "update_conversations", args: json_value(out.finish()), mode: .Json })
+        if account.len() == 0 || thread.len() == 0 || scope.len() == 0 {
+            return ctl_err("ACCOUNT, THREAD, and SCOPE are required")
+        }
+        return ctl_exec(profile, false, false, true, .MailAct { account: account.clone(), thread: thread.clone(), scope: scope.clone(), action: raw_act.clone(), label })
     }
     ctl_err("usage: inboxctl mail act ACCOUNT THREAD SCOPE ACTION [BOX] [--confirm] | draft-list [ACCOUNT] | draft-show ID | outgoing-list ACCOUNT | undo OP | undo-send OP")
 }

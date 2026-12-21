@@ -295,6 +295,9 @@ fn pal_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec
     native_commands(s, query, mut table, mut hits)
     keymap_commands(s, query, mut table, mut hits)
     pal_offer(mut table, mut hits, query, "Settings", "", "⌘ ,", "preferences", Act.PrefsOpen)
+    if prf_keychain_locked(s) > 0 && !s.draft.open {
+        pal_offer(mut table, mut hits, query, "Unlock Keychain", "", "", "keychain password locked account unlock", Act.UnlockKeychain { account: "" })
+    }
     if s.setup.offered && !s.draft.open {
         pal_offer(mut table, mut hits, query, "Add account", "", "", "mail address server sign in", Act.SetupOpen)
     }
@@ -382,8 +385,10 @@ fn account_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits:
                 pal_offer(mut table, mut hits, query, "Assign folders", label, "", "IMAP sent trash archive junk drafts",
                     .ImapChoose { account: a.id.clone(), role: "", sender: false })
             }
-            pal_offer(mut table, mut hits, query, "Edit sender name", label, "", a.address,
-                .ImapChoose { account: a.id.clone(), role: "", sender: true })
+            if a.imap {
+                pal_offer(mut table, mut hits, query, "Edit sender name", label, "", a.address,
+                    .ImapChoose { account: a.id.clone(), role: "", sender: true })
+            }
         }
         pal_offer(mut table, mut hits, query, "Rename account", label, "", a.address,
             .NameAccount { account: a.id.clone() })

@@ -107,6 +107,8 @@ pub struct MailList {
     loading: bool = false
     paging: bool = false
     asked_ms: u64 = 0
+    /// Holding the previous tab's rows while a cold uncached tab loads, avoiding a blank flash.
+    stale: bool = false
     /// At least one page of this epoch arrived.
     loaded: bool = false
     /// Why the last load failed, in words for the person; "" when it did not.
@@ -528,7 +530,7 @@ pub enum Mood { Quiet, Warn, Bad }
 /// (rulebook_acts.blood).
 /// `UndoLabel` returns the exact rename or deletion named by the notice.
 @derive(Copy, Eq)
-pub enum NoticeDo { Nothing, Undo, UndoDiscard, UndoSend, Retry, Reopen, Outbox, SetupSending, SetupAgain, DismissRepair, RuleUndo, UndoLabel }
+pub enum NoticeDo { Nothing, Undo, UndoDiscard, UndoSend, Retry, Reopen, Outbox, SetupSending, SetupAgain, DismissRepair, RuleUndo, UndoLabel, UnlockKeychain }
 
 /// The one notice: a short sentence, at most one button, gone after `life_ms`.
 pub struct Notice {
@@ -556,6 +558,16 @@ pub struct Removed {
     rows: Vec<Row> = []
 }
 
+/// A follow-up chosen on a send, waiting for its conversation to appear in the list.
+@derive(Clone)
+pub struct PendingFollow {
+    key: Key = Key {}
+    /// The submission's operation id, to find the conversation once it is delivered.
+    op: i64 = 0
+    until_ms: i64 = 0
+    at_ms: u64 = 0
+}
+
 /// One action Z can take back, newest last in `Shell.undo`.
 pub struct UndoItem {
     /// The client's own number for it; `op` is the service's operation id, 0 until answered.
@@ -567,6 +579,8 @@ pub struct UndoItem {
     key: Key = Key {}
     verb: Verb = Verb.Archive
     removed: Removed = Removed {}
+    /// `MailList.epoch` when the rows left. They go back only into that same list.
+    epoch: u64 = 0
     /// Undo was pressed before the service answered with `op`: undo as soon as it does.
     wanted: bool = false
     /// A bulk action's own record (triage.blood). When set, `key`, `verb` and `removed` above
@@ -594,6 +608,7 @@ pub enum ReqKind {
     ImapRole { account: str, role: str, mailbox: str }
     ImapName { account: str, name: str, address: str }
     RenameAccount { account: str, name: str }
+    UnlockKeychain { account: str }
     SaveContact { name: str, email: str, phone: str, org: str }
     ImportVcard { vcard: str, source: str }
     ExportVcard
@@ -850,6 +865,8 @@ pub struct Shell {
     quiet: QuietMail = QuietMail {}
     /// Follow-ups and the watched conversations: the menu's pages on them (follow.blood).
     follow: FollowDesk = FollowDesk {}
+    /// Follow-ups chosen on a send, waiting for their conversation's newest message to be the person's own.
+    pending_follows: Vec<PendingFollow> = []
     vw: f32 = 1280.0
     vh: f32 = 800.0
     prefs: Prefs = Prefs {}
@@ -1251,6 +1268,7 @@ pub enum Act {
     ImapRole { account: str, role: str, mailbox: str }
     ImapName { account: str, name: str, address: str }
     RenameAccount { account: str, name: str }
+    UnlockKeychain { account: str }
     PrefsOpen
     PrefsClose
     SetDark { on: bool }
@@ -1383,7 +1401,7 @@ pub fn Shell.row_of(s: Shell, key: Key) -> Option<u64> {
 
 /// Whether something that takes the keys from the mailbox is up: letters are then never commands.
 pub fn Shell.covered(s: Shell) -> bool {
-    s.keys_open || s.signature.address != "" || s.setup.open || s.palette.open || s.prefs_open || s.draft.open || s.link.open || shelf_showing(s)
+    s.keys_open || s.signature.address != "" || s.setup.open || s.palette.open || s.prefs_open || s.draft.open || s.link.open || s.contact_card.open || shelf_showing(s)
         || reader_preview_up(s) || (s.reader.open && s.reader.headers_open)
 }
 

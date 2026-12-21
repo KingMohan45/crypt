@@ -500,7 +500,7 @@ fn wn_lone_token(w: str) -> Option<(u64, bool)> {
     if wn_parse_digits(w, 9999) is .Some(n) {
         return .Some((n, false))
     }
-    if w.len() >= 3 {
+    if w.len() >= 3 && w.is_char_boundary(w.len() - 2) {
         let suf = w[w.len() - 2..w.len()].clone()
         if suf == "st" || suf == "nd" || suf == "rd" || suf == "th" {
             let stem = w[0..w.len() - 2].clone()
@@ -613,7 +613,7 @@ fn wn_parse_strict(lower: str, c: Clock, z: Vec<ZoneStep>) -> Option<i64> {
                 matched = true
             } else if even && whole >= 1 && whole <= 10 && (unit_word == "y" || unit_word == "yr" || unit_word == "year" || unit_word == "years") {
                 let y = now_cv.year + whole
-                let d = std.num.min<u64>(now_cv.day, 28)
+                let d = std.num.min<u64>(now_cv.day, wn_days_in_month(y, now_cv.month))
                 day = .Some(wn_days_from_civil(y, now_cv.month, d))
                 matched = true
             }

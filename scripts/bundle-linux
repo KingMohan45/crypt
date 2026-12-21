@@ -22,6 +22,25 @@ esac
 [ -f "$bin" ] || { echo 'Run scripts/build on Linux first, or pass a Linux build of blood-crypt.' >&2; exit 1; }
 [ -f assets/Crypt.png ] || { echo 'Missing assets/Crypt.png.' >&2; exit 1; }
 
+# Reject path separators, traversal, empty values and control characters in bundle metadata.
+validate_component() {
+    label=$1
+    value=$2
+    case "$value" in
+        ''|.|..|*/*|*\\*|*..*) echo "Invalid $label: $value" >&2; exit 1 ;;
+    esac
+    stripped=$(printf '%s' "$value" | LC_ALL=C tr -d '[:cntrl:]')
+    if [ "$stripped" != "$value" ]; then
+        echo "Invalid $label: contains control characters." >&2
+        exit 1
+    fi
+}
+validate_component CRYPT_APP_NAME "$APP_NAME"
+validate_component CRYPT_EXEC_NAME "$EXEC_NAME"
+case "$BUNDLE_ID" in
+    ''|.*|*.|*..*|*[!A-Za-z0-9.-]*) echo "Invalid CRYPT_BUNDLE_ID: $BUNDLE_ID" >&2; exit 1 ;;
+esac
+
 # ELF identification, type and machine: a 64-bit little-endian System V or GNU/Linux
 # executable for x86-64 or AArch64. A macOS or Windows build stops here.
 case $(od -An -tx1 -N 20 "$bin" | tr -d ' \n') in
@@ -51,12 +70,20 @@ if [ -f web/dist/index.html ]; then
     cp -R web/dist/. "$stage/AppDir/usr/share/crypt/web/"
 fi
 
+desktop_exec=$(printf '%s' "$EXEC_NAME" | sed -e 's/%/%%/g')
+case "$EXEC_NAME" in
+    *[!A-Za-z0-9._+-]*)
+        desktop_exec=$(printf '%s' "$desktop_exec" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/`/\\`/g' -e 's/\$/\\$/g')
+        desktop_exec="\"${desktop_exec}\""
+        ;;
+esac
+
 desktop="$stage/AppDir/${BUNDLE_ID}.desktop"
 cat > "$desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=${APP_NAME}
-Exec=${EXEC_NAME} %u
+Exec=${desktop_exec} %u
 Icon=${BUNDLE_ID}
 Categories=Network;Email;
 MimeType=x-scheme-handler/mailto;x-scheme-handler/inbox;

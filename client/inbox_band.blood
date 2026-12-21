@@ -24,26 +24,60 @@ fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.slab.Vi
     let named = title && s.list.title != ""
     // A list brought to a date says so where its place is named (date_jump.blood).
     let place = date_jump_place(s, if named { s.list.title.clone() } else { summary.clone() }, named, room)
-    let issue = if s.net.down { "Offline" } else { "" }
+    let (issue_kind, issue) = ui_band_issue(s)
     if issue == "" {
-        for a in s.dir.accounts {
-            if a.trouble != "" { issue = sync_status(a); break }
-        }
+        let said = if title { "${place}, ${summary}. Folders" } else { "${place}. Folders" }
+        let wide = std.num.min<f32>(room, pane_guess_w(place, PT_CONTROL) + 25.0)
+        let open = v.stack("folders", .Fixed(wide), .Fixed(34.0))
+        let id = pane_hit(mut v, "go", said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, Act.ToggleFolders)
+        let inner = v.aligned("text", .Fill, .Fill, 0.0, .Center)
+        v.decorative()
+        v.pad(insets(7.0, 0.0, 4.0, 0.0))
+        let fitted = middle_fit(place, pane_guess_w(place, PT_CONTROL), ui.nonneg_f32(wide - 11.0))
+        line(mut v, "name", fitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR),
+            if id == s.hover || title { k.text } else { k.muted })
+        v.end(move inner)
+        v.end(move open)
+        return
     }
-    let phrase = if issue == "" { place.clone() } else { "${place} · ${issue}" }
-    let words = if issue != "" && pane_guess_w(phrase, PT_CONTROL) + 20.0 > room { issue.clone() } else { phrase.clone() }
-    let said = if title { "${phrase}, ${summary}. Folders" } else { "${phrase}. Folders" }
-    let wide = std.num.min<f32>(room, pane_guess_w(words, PT_CONTROL) + 25.0)
-    let open = v.stack("folders", .Fixed(wide), .Fixed(34.0))
-    let id = pane_hit(mut v, "go", said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, Act.ToggleFolders)
-    let inner = v.aligned("text", .Fill, .Fill, 0.0, .Center)
+    let sep_w: f32 = 10.0
+    let issue_need = pane_guess_w(issue, PT_CONTROL) + 8.0
+    let place_need = pane_guess_w(place, PT_CONTROL) + 10.0
+    let show_place = room >= sep_w + issue_need + 56.0
+    let row = v.aligned("lead_row", .Fixed(room), .Fixed(34.0), 0.0, .Center)
+    if show_place {
+        let place_w = std.num.min<f32>(place_need, ui.nonneg_f32(room - sep_w - issue_need))
+        let said = if title { "${place}, ${summary}. Folders" } else { "${place}. Folders" }
+        let open = v.stack("folders", .Fixed(place_w), .Fixed(34.0))
+        let id = pane_hit(mut v, "go", said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, Act.ToggleFolders)
+        let inner = v.aligned("text", .Fill, .Fill, 0.0, .Center)
+        v.decorative()
+        v.pad(insets(7.0, 0.0, 2.0, 0.0))
+        let fitted = middle_fit(place, pane_guess_w(place, PT_CONTROL), ui.nonneg_f32(place_w - 9.0))
+        line(mut v, "name", fitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR),
+            if id == s.hover || title { k.text } else { k.muted })
+        v.end(move inner)
+        v.end(move open)
+        let sep = v.aligned("sep", .Fixed(sep_w), .Fill, 0.0, .Center)
+        v.decorative()
+        line(mut v, "dot", "·", .Fill, PANE_WORDS_LH, font_mid(PT_CONTROL, ui.FACE_REGULAR), k.faint)
+        v.end(move sep)
+    }
+    let issue_room = if show_place { std.num.min<f32>(issue_need, ui.nonneg_f32(room - sep_w - std.num.min<f32>(place_need, ui.nonneg_f32(room - sep_w - issue_need)))) } else { std.num.min<f32>(room, pane_guess_w(issue, PT_CONTROL) + 11.0) }
+    let issue_act = ui_issue_act(issue_kind)
+    let issue_said = if issue_kind == "Keychain" { "Keychain locked. Unlock Keychain" } else if issue_kind == "Offline" { "Offline. Refresh" } else { "${issue}. Open Settings" }
+    let pad_l: f32 = if show_place { 2.0 } else { 7.0 }
+    let ibox = v.stack("issue", .Fixed(issue_room), .Fixed(34.0))
+    let iid = pane_hit(mut v, "go", issue_said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, issue_act)
+    let iinner = v.aligned("text", .Fill, .Fill, 0.0, .Center)
     v.decorative()
-    v.pad(insets(7.0, 0.0, 4.0, 0.0))
-    let fitted = middle_fit(words, pane_guess_w(words, PT_CONTROL), ui.nonneg_f32(wide - 11.0))
-    line(mut v, "name", fitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR),
-        if id == s.hover || title { k.text } else { k.muted })
-    v.end(move inner)
-    v.end(move open)
+    v.pad(insets(pad_l, 0.0, 4.0, 0.0))
+    let ifitted = middle_fit(issue, pane_guess_w(issue, PT_CONTROL), ui.nonneg_f32(issue_room - pad_l - 4.0))
+    let itone = if iid == s.hover { k.text } else if issue_kind == "Keychain" || issue_kind == "SignIn" { k.warn } else { k.muted }
+    line(mut v, "name", ifitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), itone)
+    v.end(move iinner)
+    v.end(move ibox)
+    v.end(move row)
 }
 
 fn band_tab_width(name: str) -> f32 {

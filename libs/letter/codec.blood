@@ -145,7 +145,8 @@ pub fn q_decode(src: [u8], at: u64, end: u64, mut out: std.bytes.Bytes) -> bool 
         if b == '_' {
             out.push_byte(' ')
             i += 1
-        } else if b == '=' && i + 2 < end {
+        } else if b == '=' {
+            if i + 2 >= end { return false }
             let h = hex_val(src[i + 1])
             let l = hex_val(src[i + 2])
             if h >= 16 || l >= 16 { return false }

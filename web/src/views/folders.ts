@@ -81,7 +81,7 @@ export function populateFolderNav(container: HTMLElement, state: AppState, actio
       for (const acct of dir.accounts) {
         const inbox = dir.boxes.find((b) => b.account === acct.info.id && b.role === "inbox")
         if (!inbox) continue
-        const label = acct.info.name || acct.info.address
+        const label = acct.info.name || acct.info.address || acct.info.id
         container.appendChild(boxRow(inbox, label, inbox.count.unread, state.scope === inbox.id, "inbox", actions))
       }
     }

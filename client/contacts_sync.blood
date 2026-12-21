@@ -221,9 +221,16 @@ priv fn xml_extract_all(xml: str, want: str) -> Vec<str> {
 
 priv fn dav_resolve_href(base_url: str, href: str) -> str {
     let h = href.trim()
-    if h.starts_with("https://") { return h.clone() }
     let u = try { http.parse_url(base_url)? } catch { http.BadUrl { .. } => return "" }
-    let origin = if u.port == 443 { "https://${u.host}" } else { "https://${u.host}:${u.port}" }
+    if !(u.scheme is .Https) { return "" }
+    let port: u16 = if u.port == 0 { 443 } else { u.port }
+    let origin = if port == 443 { "https://${u.host}" } else { "https://${u.host}:${port}" }
+    if h.starts_with("https://") || h.starts_with("http://") {
+        let v = try { http.parse_url(h)? } catch { http.BadUrl { .. } => return "" }
+        let vport: u16 = if v.port == 0 { 443 } else { v.port }
+        if !(v.scheme is .Https) || !v.host.eq_ignore_ascii_case(u.host) || vport != port { return "" }
+        return h.clone()
+    }
     if h.starts_with("/") { return "${origin}${h}" }
     "${origin}/${h}"
 }
@@ -257,14 +264,19 @@ priv fn dav_discover_books(base_url: str, user: str, pass: str) -> Vec<str>
         let p_href = dav_first_href(std.text.from_utf8_lossy(bytes), "current-user-principal")
         if p_href.len() > 0 {
             let p_url = dav_resolve_href(base_url, p_href)
-            let prop_home = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:prop><c:addressbook-home-set/></d:prop></d:propfind>"
-            let h_res: Result<(u16, str, Vec<u8>), provider.ProviderError> = try {
-                let hb: [u8] = prop_home
-                .Ok(provider.https_dav_request(p_url, "PROPFIND", user, pass, "0", "application/xml; charset=utf-8", hb, 524_288)?)
-            } catch { e => .Err(e) }
-            if h_res is .Ok((hcode, _, hbytes)) && hcode >= 200 && hcode < 300 {
-                let h_href = dav_first_href(std.text.from_utf8_lossy(hbytes), "addressbook-home-set")
-                if h_href.len() > 0 { home_url = dav_resolve_href(p_url, h_href) }
+            if p_url != "" {
+                let prop_home = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:prop><c:addressbook-home-set/></d:prop></d:propfind>"
+                let h_res: Result<(u16, str, Vec<u8>), provider.ProviderError> = try {
+                    let hb: [u8] = prop_home
+                    .Ok(provider.https_dav_request(p_url, "PROPFIND", user, pass, "0", "application/xml; charset=utf-8", hb, 524_288)?)
+                } catch { e => .Err(e) }
+                if h_res is .Ok((hcode, _, hbytes)) && hcode >= 200 && hcode < 300 {
+                    let h_href = dav_first_href(std.text.from_utf8_lossy(hbytes), "addressbook-home-set")
+                    if h_href.len() > 0 {
+                        let h_url = dav_resolve_href(p_url, h_href)
+                        if h_url != "" { home_url = h_url }
+                    }
+                }
             }
         }
     }

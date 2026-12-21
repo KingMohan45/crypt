@@ -78,6 +78,7 @@ pub struct NativeState {
     login_open_next: bool = false
     /// CNAuthorizationStatus: 0 not_determined, 1 restricted, 2 denied, 3 authorized, 4 limited.
     contacts_status: u64 = 0
+    contacts_refresh_next: bool = false
     contacts_ask_next: bool = false
     keep_running_synced: bool = false
     keep_running_last: bool = false
@@ -121,7 +122,10 @@ pub fn native_init(mut s: Shell, l: Launch, settings_path: str) needs { NativeDe
 pub fn native_prefs_opened(mut s: Shell) {
     if !s.native.live { return }
     s.native.agents_reload_next = true
-    if std.os.macos() { s.native.login_refresh_next = true }
+    if std.os.macos() {
+        s.native.login_refresh_next = true
+        s.native.contacts_refresh_next = true
+    }
 }
 
 /// Serializes non-default native preferences into `prefs_encode` (matching `appearance_json`).
@@ -222,11 +226,15 @@ pub fn ql_request_shelf(mut s: Shell) {
         s.say("Finish the current file transfer first.", .Quiet, "", .Nothing, 3000)
         return
     }
+    if s.native.profile_dir == "" {
+        s.say("Quick Look isn’t available here.", .Quiet, "", .Nothing, 4000)
+        return
+    }
     let safe = letter.safe_name(f.name)
     if safe == "" { safe = "attachment" }
     s.native.ql_seq += 1
     s.native.ql_key = identity
-    let base = if s.native.profile_dir != "" { "${s.native.profile_dir}/.ql" } else { "/tmp/ly.anoma.inbox-ql" }
+    let base = "${s.native.profile_dir}/.ql"
     let dest = "${base}/${s.native.ql_seq}-${safe}"
     s.native.ql_pending_path = dest.clone()
     s.file = .Transfer {
@@ -294,8 +302,9 @@ pub fn native_reduce(mut s: Shell, act: NativeAct) {
             s.prefs.contact_pictures = on
             s.native.prefs_dirty = true
             faces_clear(mut s.native.faces)
-            if on && std.os.macos() && s.native.contacts_status == 0 {
-                s.native.contacts_ask_next = true
+            if on && std.os.macos() {
+                s.native.contacts_refresh_next = true
+                if s.native.contacts_status == 0 { s.native.contacts_ask_next = true }
             }
         }
         .Gravatar { on } => {
@@ -381,9 +390,20 @@ pub fn native_turn(mut s: Shell, mut sh: ui.WindowShell, ntx: std.sync.Sink<Nati
         s.native.login_open_next = false
         let _ = NativeDesktop.login_open_settings()
     }
+    if s.native.contacts_refresh_next {
+        s.native.contacts_refresh_next = false
+        if std.os.macos() {
+            let before = s.native.contacts_status
+            s.native.contacts_status = NativeDesktop.contacts_status()
+            if s.native.contacts_status != before {
+                faces_clear(mut s.native.faces)
+                changed = true
+            }
+        }
+    }
     if s.native.contacts_ask_next {
         s.native.contacts_ask_next = false
-        if std.os.macos() {
+        if std.os.macos() && s.native.contacts_status == 0 {
             let started = NativeDesktop.contacts_ask(sh.host_handle(), CONTACTS_EVENT.to_u64())
             if started == 0 {
                 s.native.contacts_status = NativeDesktop.contacts_status()

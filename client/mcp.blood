@@ -171,7 +171,12 @@ priv fn mcp_line(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: 
         let meta = field(params, "_meta")
         if !mcp_unique(meta, 16) { return mcp_error(id, -32602, "Invalid params") }
         if mcp_has(meta, "io.modelcontextprotocol/protocolVersion") {
-            return mcp_error(id, -32022, "Unsupported protocol version")
+            let version = ""
+            let v = field(meta, "io.modelcontextprotocol/protocolVersion")
+            if v is .Str { value } { version = value.clone() }
+            if version != MCP_LATEST && version != MCP_JUNE && version != MCP_MARCH {
+                return mcp_error(id, -32022, "Unsupported protocol version")
+            }
         }
     }
     if method == "initialize" {

@@ -215,6 +215,10 @@ pub fn rh_page(mut s: Shell, key: Key, page: std.json.Value, before: str) -> boo
         if fresh > 0 {
             if s.reader.msg_cursor >= 0 { s.reader.msg_cursor += fresh.to_i64() }
             if s.reader.first_new >= 0 { s.reader.first_new += fresh.to_i64() }
+            if s.reader.headers_open { s.reader.headers_index += fresh }
+            if s.reader.sel.on { s.reader.sel.msg += fresh }
+            for i in 0..s.reader.find.hits.len() { s.reader.find.hits[i].message += fresh }
+            for i in 0..s.reader.find.marked.len() { s.reader.find.marked[i].message += fresh }
         }
         s.reader.total = std.num.max<u64>(s.reader.total, wire_num(page, "total"))
         // A cursor that did not move ends the earlier messages: it would only be asked again.

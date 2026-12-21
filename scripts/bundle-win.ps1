@@ -9,6 +9,19 @@ Set-StrictMode -Version Latest
 $AppName = if ($env:CRYPT_APP_NAME) { $env:CRYPT_APP_NAME } else { 'Crypt' }
 $ExecName = if ($env:CRYPT_EXEC_NAME) { $env:CRYPT_EXEC_NAME } else { 'inbox' }
 
+function Assert-SafeName([string]$Value, [string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Value)) { throw "Invalid ${Name}: name is empty." }
+    if ($Value -ne $Value.Trim() -or $Value.EndsWith('.')) { throw "Invalid ${Name}: '$Value'." }
+    if ($Value.Contains('..')) { throw "Invalid ${Name}: '$Value'." }
+    $invalid = [char[]]@('/', '\', ':', '*', '?', '"', '<', '>', '|')
+    if ($Value.IndexOfAny($invalid) -ge 0) { throw "Invalid ${Name}: '$Value'." }
+    foreach ($ch in $Value.ToCharArray()) {
+        if ([char]::IsControl($ch)) { throw "Invalid ${Name}: '$Value' contains control characters." }
+    }
+}
+Assert-SafeName $AppName 'CRYPT_APP_NAME'
+Assert-SafeName $ExecName 'CRYPT_EXEC_NAME'
+
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 $out = Join-Path $root 'out'
 if (-not $Binary) {

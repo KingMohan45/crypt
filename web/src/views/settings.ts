@@ -3,6 +3,7 @@ import { el, keycaps } from "../dom"
 import { isAccountGoogle } from "../format"
 import { icon } from "../icons"
 import { UI_SKINS } from "../skins"
+import { troubleLabel } from "../skins/shared"
 import {
   ACCENTS,
   DENSITIES,
@@ -87,11 +88,11 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
           el(
             "div",
             { class: "account-info" },
-            el("div", { class: "account-name" }, acct.info.name || acct.info.address),
+            el("div", { class: "account-name" }, acct.info.name || acct.info.address || ""),
             el(
               "div",
               { class: "account-addr" },
-              acct.info.address + (acct.trouble ? ` · ${acct.trouble}` : ""),
+              (acct.info.address || "") + (acct.trouble ? ` · ${troubleLabel(acct.trouble)}` : ""),
             ),
           ),
           el(
@@ -209,7 +210,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
     el(
       "div",
       { class: "settings-footer" },
-      el("span", { class: "settings-version" }, `Crypt ${state.info?.version ?? "0.2.2"}`),
+      el("span", { class: "settings-version" }, `Crypt ${state.info?.version ?? "0.2.3"}`),
       el(
         "button",
         {

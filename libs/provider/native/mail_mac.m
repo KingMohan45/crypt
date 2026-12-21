@@ -764,7 +764,7 @@ uint32_t blood_crypt_mail_write(uint64_t conn, const uint8_t *bytes, uint64_t le
 
         pthread_mutex_lock(&s->lock);
         uint32_t result = s->fault;
-        if (!result && s->phase != MailReady) result = BLOOD_CRYPT_MAIL_CLOSED;
+        if (!result && (s->eof || s->phase != MailReady)) result = BLOOD_CRYPT_MAIL_CLOSED;
         if (!result) {
             dispatch_data_t data = dispatch_data_create(bytes, len, s->queue, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
             if (!data) {

@@ -174,26 +174,41 @@ export function sanitizeHtml(html: string): SanitizeResult {
 
 const URL_RE = /\b(https?:\/\/[^\s<>"')\]]+|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g
 
+const MAX_QUOTE_DEPTH = 16
+
 export function renderPlainText(text: string): DocumentFragment {
   const frag = document.createDocumentFragment()
   const lines = text.replace(/\r\n/g, "\n").split("\n")
-  let i = 0
-  while (i < lines.length) {
-    if (lines[i].startsWith(">")) {
+  interface Frame {
+    lines: string[]
+    index: number
+    parent: Node
+    depth: number
+  }
+  const stack: Frame[] = [{ lines, index: 0, parent: frag, depth: 0 }]
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]
+    const cur = frame.lines
+    const atQuote = (line: string) => frame.depth < MAX_QUOTE_DEPTH && line.startsWith(">")
+    if (frame.index >= cur.length) {
+      stack.pop()
+      continue
+    }
+    if (atQuote(cur[frame.index])) {
       const qLines: string[] = []
-      while (i < lines.length && lines[i].startsWith(">")) {
-        qLines.push(lines[i].replace(/^>\s?/, ""))
-        i += 1
+      while (frame.index < cur.length && atQuote(cur[frame.index])) {
+        qLines.push(cur[frame.index].replace(/^>\s?/, ""))
+        frame.index += 1
       }
       const bq = document.createElement("blockquote")
-      bq.appendChild(renderPlainText(qLines.join("\n")))
-      frag.appendChild(bq)
+      frame.parent.appendChild(bq)
+      stack.push({ lines: qLines, index: 0, parent: bq, depth: frame.depth + 1 })
       continue
     }
     const pLines: string[] = []
-    while (i < lines.length && !lines[i].startsWith(">") && lines[i].trim() !== "") {
-      pLines.push(lines[i])
-      i += 1
+    while (frame.index < cur.length && !atQuote(cur[frame.index]) && cur[frame.index].trim() !== "") {
+      pLines.push(cur[frame.index])
+      frame.index += 1
     }
     if (pLines.length > 0) {
       const p = document.createElement("p")
@@ -201,9 +216,9 @@ export function renderPlainText(text: string): DocumentFragment {
         if (idx > 0) p.appendChild(document.createElement("br"))
         appendLinkified(p, line)
       })
-      frag.appendChild(p)
+      frame.parent.appendChild(p)
     }
-    while (i < lines.length && lines[i].trim() === "") i += 1
+    while (frame.index < cur.length && cur[frame.index].trim() === "") frame.index += 1
   }
   return frag
 }

@@ -77,6 +77,7 @@ fn photo_answer(mut s: Shell, ask: PhotoAsk, tag: str, data: std.json.Value) -> 
         // authorize a new fetch, even if its old document is still visible.
         for m in mut s.reader.messages {
             m.images_allowed = false
+            m.image_bytes = 0
             if m.images == PhotoChoice.Show && ((ask is .Auto { on } && !on) || ask is .Remove { .. }) { m.images = .Ask }
             m.doc_rev += 1
         }
@@ -149,7 +150,7 @@ fn photo_step(mut s: Shell, step: PhotoStep) {
             s.photos.generation += 1
             // A new explicit opening may use the cache again. Ordinary
             // retry and redraw never reset the per-opening byte limit.
-            if show && s.reader.messages[i].images == PhotoChoice.Hide { s.reader.messages[i].image_bytes = 0 }
+            if show { s.reader.messages[i].image_bytes = 0 }
             s.reader.messages[i].images = if show { .Show } else { .Hide }
             s.reader.messages[i].doc_rev += 1
         }

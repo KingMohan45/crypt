@@ -776,7 +776,7 @@ priv fn drw_one(doc: Document, lo: u64, hi: u64, f: DrwFlow, c: DrwCtx) -> DrwOn
         let r = doc.runs[k]
         if drw_run_ok(doc, r) {
             let l = drw_look(doc, r, f, c)
-            if !drw_keeps(l) { return DrwOne { ok: false, a, b, look } }
+            if !drw_keeps(l) || l.rise != 0 { return DrwOne { ok: false, a, b, look } }
             if !found {
                 found = true
                 a = if k == k0 && at0 > r.start.to_u64() { at0 } else { r.start.to_u64() }

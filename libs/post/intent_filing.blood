@@ -144,11 +144,12 @@ fn wf_note_labels(mut db: sqlite.Db, op: i64, moved_to: str, it: wf_Item, now_ms
 /// An IMAP message's move: the copies `wf_move` picks for the list the op was asked in go
 /// to the destination folder, each remembering the folder it left as its way back.
 fn wf_note_move(mut db: sqlite.Db, op: i64, verb: str, dest: str, scope_id: str, it: wf_Item, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let to: wf_Dest = wf_dest(mut db, it.account, RemoteKind.Imap, verb, dest, dest == mailbox_id(it.account, "inbox"))?
+    let dest_box: str = if dest == "@inboxes" { mailbox_id(it.account, "inbox") } else { dest.clone() }
+    let to: wf_Dest = wf_dest(mut db, it.account, RemoteKind.Imap, verb, dest_box, dest_box == mailbox_id(it.account, "inbox"))?
     if to.refused.len() > 0 { return }
     let .Some(sc) = wf_scope(mut db, scope_id)? else { return }
     let scope_box: str = if sc.unified() { mailbox_id(it.account, sc.role) } else { sc.id.clone() }
-    let mv: wf_Move = wf_move(mut db, it.account, it.rid, scope_box, wf_derived(sc.role), to.place, dest)?
+    let mv: wf_Move = wf_move(mut db, it.account, it.rid, scope_box, wf_derived(sc.role), to.place, dest_box)?
     let alone: Option<i64> = .None
     for source in mv.sources {
         wi_insert_intent(mut db, op, it.rid, it.account, source.cid, false, alone, "move", to.place, source.place, now_ms)?

@@ -57,6 +57,7 @@ pub fn activity_trash_messages(mut db: sqlite.Db, args: std.json.Value, now_ms: 
         n += 1
         let boxes: str = boxes_of(mut db, m.rid)?
         if ch_has_box(boxes, trash_id) { continue }
+        if rights.imap && wf_move_pending(mut db, m.rid)? { fail bad_request("providerChangePending") }
         let next_boxes = if rights.imap { trash_id.clone() } else { ch_edit_boxes(boxes, inbox_id, junk_id, "", trash_id) }
         let t: ch_Target = ch_Target {
             rid: m.rid,

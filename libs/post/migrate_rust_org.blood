@@ -434,7 +434,7 @@ fn mig_copy_providers(
             let ssec: str = if sstart != 0 { "starttls" } else { "tls" }
             let oauth_pub: str = mig_public_oauth_json(oauth_raw)
             let prov_tag: str = if oauth_pub.len() > 2 || host.contains("office365.com") || host.contains("outlook.com") {
-                if oauth_pub.len() > 2 { "microsoft" } else { "imap" }
+                "microsoft"
             } else { "imap" }
             exec(mut dst, "UPDATE accounts SET kind = 'imap' WHERE id = ?1", [.Text(a.clone())])?
             ins_rem.bind_text(1, a)?
@@ -934,9 +934,21 @@ fn mig_copy_post_tables(
                 [.Text(a.clone()), .Text(c.clone())])?
             if rid_opt is .Some(rid) {
                 let boxes: str = boxes_of(mut dst, rid)?
+                let inbox: str = mailbox_id(a.clone(), "inbox")
+                let after: str = sender_boxes_less(boxes, inbox)
+                let kept: Vec<str> = []
+                for part in after.split("\n") {
+                    if part.len() > 0 { kept.push(part.clone()) }
+                }
+                kept.push(inbox.clone())
+                kept.sort()
+                let before: str = std.text.join(kept, "\n")
+                let op_at: u64 = if at < 0 { 0u64 } else { at.to_u64() }
+                let op: i64 = sender_log_op(mut dst, "archive", "", inbox, op_at, 1)?
+                sender_log_item(mut dst, op, rid, before, after)?
                 exec(mut dst, "INSERT OR REPLACE INTO screened (rid, account, thread, sender, boxes_before, boxes_after, op, at_ms)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6)",
-                    [.Int(rid), .Text(a), .Text(c), .Text(s), .Text(boxes), .Int(at)])?
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    [.Int(rid), .Text(a), .Text(c), .Text(s), .Text(before), .Text(after), .Int(op), .Int(at)])?
             } else {
                 exec(mut dst, "INSERT OR REPLACE INTO migrated_screened (account, thread, sender, at_ms) VALUES (?1, ?2, ?3, ?4)",
                     [.Text(a), .Text(c), .Text(s), .Int(at)])?

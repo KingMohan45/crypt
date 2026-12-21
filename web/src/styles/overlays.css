@@ -7,12 +7,14 @@
   display: flex;
   justify-content: center;
   align-items: flex-start;
-  padding: min(16vh, 140px) 16px 24px;
+  padding: calc(min(16vh, 140px) + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right))
+    calc(24px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
 }
 
 .scrim.is-center {
   align-items: center;
-  padding: 20px 16px;
+  padding: calc(20px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right))
+    calc(20px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
 }
 
 .scrim.is-clear {
@@ -115,7 +117,9 @@
   top: calc(var(--band-h) + env(safe-area-inset-top));
   left: calc(var(--gutter) + 8px + env(safe-area-inset-left));
   width: min(268px, calc(100vw - 24px));
-  max-height: calc(100dvh - var(--band-h) - 24px);
+  max-height: calc(
+    100dvh - var(--band-h) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px
+  );
   background: var(--sheet);
   border: 1px solid var(--sheet-edge);
   border-radius: 14px;
@@ -171,7 +175,7 @@
 /* Settings sheet */
 .settings-sheet {
   width: min(520px, 100%);
-  max-height: calc(100dvh - 40px);
+  max-height: calc(100dvh - 40px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   background: var(--sheet);
   border: 1px solid var(--sheet-edge);
   border-radius: var(--r-sheet);
@@ -492,7 +496,8 @@
   }
 
   .scrim {
-    padding: 12px 10px 16px;
+    padding: calc(12px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right))
+      calc(16px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));
   }
 
   .palette-input {

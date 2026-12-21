@@ -85,10 +85,12 @@ fn guard_alike(look: post.SentLook, found: provider.SentHead) -> bool {
 /// never selected.
 fn guard_imap(mut link: provider.ImapLink, plan: post.SentPlan, own: Vec<str>) -> SendGuard
     needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    let checked = false
     for copy in plan.copies {
         // A key that names no Drafts mailbox of this account identifies no
         // message to ask about. It cannot show the draft is still there.
         if copy.remote == "" || copy.uid == 0 || copy.validity == 0 { continue }
+        checked = true
         let place = provider.ImapPlace { mailbox: copy.remote.clone(), key: copy.place.clone(), validity: copy.validity }
         let state = try { link.sent_copy(place, copy.uid)? } catch {
             // Another UIDVALIDITY, or no such mailbox now: the name means nothing.
@@ -100,7 +102,10 @@ fn guard_imap(mut link: provider.ImapLink, plan: post.SentPlan, own: Vec<str>) -
         if state is .Draft { return .Clear }
     }
     let ids = guard_ids(plan)?
-    if ids.len() == 0 && plan.looks.len() == 0 { return .Clear }
+    if ids.len() == 0 && plan.looks.len() == 0 {
+        if !checked { return .Clear }
+        fail provider.ProviderError.Unsupported
+    }
     // Every linked copy is gone and Sent cannot be asked. Nothing here can
     // show it was not sent, so it does not go.
     if plan.sent_remote == "" || plan.sent_place == "" { fail provider.ProviderError.Unsupported }

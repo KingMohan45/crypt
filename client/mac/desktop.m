@@ -447,7 +447,7 @@ uint8_t blood_crypt_open_html(const uint8_t *path, uint64_t len) {
 
 @implementation CryptSecretField
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
-    if ((event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask) == NSEventModifierFlagCommand &&
+    if ((event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl)) == NSEventModifierFlagCommand &&
         [event.charactersIgnoringModifiers isEqualToString:@"v"] && self.currentEditor) {
         [self.currentEditor paste:nil];
         return YES;

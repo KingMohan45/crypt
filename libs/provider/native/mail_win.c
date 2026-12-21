@@ -362,7 +362,10 @@ static uint32_t dial(Stream *stream, const ADDRINFOW *addresses, uint64_t deadli
         if (!usable(a)) continue;
         uint64_t now = now_ms();
         if (now >= deadline) return BLOOD_CRYPT_MAIL_TIMEOUT;
-        uint64_t until = now + (deadline - now) / remaining;
+        uint64_t slice = (deadline - now) / remaining;
+        if (!slice) slice = 1;
+        if (slice > deadline - now) slice = deadline - now;
+        uint64_t until = now + slice;
         --remaining;
         SOCKET sock = WSASocketW(a->ai_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0,
                                  WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
@@ -578,7 +581,7 @@ static uint32_t advance(Stream *stream, uint64_t deadline, BOOL wait) {
                 }
                 if (stream->buffered >= before) return BLOOD_CRYPT_MAIL_TLS;
                 // A peer feeding records that carry no plaintext cannot hold a caller forever.
-                if (!stream->available && !wait_ms(deadline)) return BLOOD_CRYPT_MAIL_TIMEOUT;
+                if (!stream->available && !stream->buffered && !wait_ms(deadline)) return BLOOD_CRYPT_MAIL_TIMEOUT;
                 continue;
             }
             if (result != SEC_E_INCOMPLETE_MESSAGE) return tls_fault(result);

@@ -64,11 +64,10 @@ priv fn cd_hash_str(seed: u64, s: str) -> u64 {
     let h = seed
     h = std.hash.mix64(h ^ s.len())
     let n = s.len()
-    let step: u64 = if n > 4096 { n / 1024 } else { 1 }
     let i: u64 = 0
     while i < n {
         h = std.hash.mix64(h ^ (s.byte(i).to_u64() + i * 31u64))
-        i += step
+        i += 1
     }
     h
 }

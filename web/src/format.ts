@@ -127,6 +127,8 @@ export function formatFault(fault: unknown): string {
         return "Server is busy — try again."
       case "ReadOnly":
         return "This mailbox is read-only."
+      case "RateLimited":
+        return "Too many requests — try again shortly."
       default:
         return fault
     }
@@ -140,6 +142,15 @@ export function formatFault(fault: unknown): string {
     if (entries.length === 1) {
       const [k, v] = entries[0]
       if (typeof v === "string" && v) return v
+      if (typeof v === "number") {
+        if (k === "RateLimited") {
+          return v > 0
+            ? `Too many requests — try again in ${v}s.`
+            : "Too many requests — try again shortly."
+        }
+        return "Something went wrong."
+      }
+      if (v && typeof v === "object") return formatFault(v)
       return formatFault(k)
     }
   }

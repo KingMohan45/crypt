@@ -138,6 +138,14 @@ fn plain_named(name: str) -> u32 {
         "cent" => 0xA2
         "deg" => 0xB0
         "times" => 0xD7
+        "zwnj" => 0x200C
+        "zwj" => 0x200D
+        "shy" => 0xAD
+        "ensp" => ' '
+        "emsp" => ' '
+        "thinsp" => ' '
+        "numsp" => ' '
+        "puncsp" => ' '
         _ => 0
     }
 }
