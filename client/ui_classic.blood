@@ -120,6 +120,23 @@ fn ui_classic_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     let unread_w = if show_unread { std.num.min<f32>(unread_full, unread_room) } else { 0.0 }
     let lead_w = title_w + (if show_unread { 8.0 + unread_w } else { 0.0 })
     let center_room = ui.nonneg_f32(usable - folders_w - lead_w - right_w - 24.0)
+    // Anchor the segmented tabs to the window's horizontal center so changing tab unread
+    // counts or opening a message never shifts the tabs left or right.
+    let tab_slot_w: f32 = if n > 0 && tabs_w <= center_room {
+        tabs_w
+    } else if n > 0 && center_room >= 88.0 {
+        center_room
+    } else {
+        0.0
+    }
+    let left_edge = left_pad + folders_w + lead_w
+    let right_edge = m.width - right_pad - right_w
+    let ideal_x = (m.width - tab_slot_w) * 0.5
+    let min_x = left_edge + 12.0
+    let max_x = right_edge - 12.0 - tab_slot_w
+    let tabs_x = if max_x < min_x { min_x } else { std.num.max<f32>(min_x, std.num.min<f32>(max_x, ideal_x)) }
+    let left_gap_w = ui.nonneg_f32(tabs_x - left_edge)
+    let right_gap_w = ui.nonneg_f32(right_edge - (tabs_x + tab_slot_w))
 
     let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
     v.pad(insets(left_pad, 0.0, right_pad, 0.0))
@@ -138,17 +155,17 @@ fn ui_classic_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
         ui_draw_unread_status(mut v, s, k, tabs, usable < 920.0, unread_w)
     }
 
-    v.spacer("left_gap", .Fill, .Fixed(1.0))
-
-    if n > 0 {
+    if tab_slot_w > 0.0 {
+        v.spacer("left_gap", .Fixed(left_gap_w), .Fixed(1.0))
         if tabs_w <= center_room {
             cl_tabs(s, k, tabs, tabs_w, mut v)
-        } else if center_room >= 88.0 {
+        } else {
             band_picker(s, k, tabs, center_room, mut v)
         }
+        v.spacer("right_gap", .Fixed(right_gap_w), .Fixed(1.0))
+    } else {
+        v.spacer("mid_gap", .Fill, .Fixed(1.0))
     }
-
-    v.spacer("right_gap", .Fill, .Fixed(1.0))
 
     if show_acts { pane_acts(mut v, s, k, m) }
 
