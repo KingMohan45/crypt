@@ -18,9 +18,10 @@ pub const AUTOSYNC_INTERVAL_MS: u64 = 60_000
 /// Faster delta-poll cadence for Gmail accounts (`profile` / `history.list` uses 1–3 quota units
 /// out of 6,000/min per user).
 pub const AUTOSYNC_GMAIL_INTERVAL_MS: u64 = 15_000
-/// Paced backfill cadence while Gmail initial sync (`streams.resetting=1`) fetches 50 raw
-/// messages per page (~3,000 quota units out of 6,000/min per user -> ~4,500 units/min).
-pub const AUTOSYNC_GMAIL_BACKFILL_INTERVAL_MS: u64 = 40_000
+/// Paced backfill cadence while Gmail initial sync (`streams.resetting=1`) fetches 15 raw
+/// messages per page (~905 quota units; 3-4 pages per sliding 60s window = ~2,715-3,620 units,
+/// comfortably under Google's 6,000/min per-user cap even across restarts).
+pub const AUTOSYNC_GMAIL_BACKFILL_INTERVAL_MS: u64 = 18_000
 /// Safety reconciliation poll cadence for IMAP accounts currently watched by an active IDLE session.
 pub const AUTOSYNC_IDLE_FALLBACK_MS: u64 = 300_000
 /// How often background Gmail polls refresh `sendAs` aliases and the full label list.

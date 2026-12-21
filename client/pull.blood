@@ -213,9 +213,10 @@ fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, p
     }
     let restarted = false
     loop {
-        // 50 raw messages per page keeps each Gmail backfill page at ~3,000 quota units
-        // (half of Google's 6,000 units/min per-user quota at 60 units per format=raw get).
-        let page = try { link.pull(login.secret, cursor, 50)? } catch {
+        // 15 raw messages per page (~905 quota units: keeps a sliding 60s window well under
+        // Google's 6,000 units/min per-user cap at 60 units per format=raw get, and keeps
+        // each background turn short so tab switches and opens stay responsive).
+        let page = try { link.pull(login.secret, cursor, 15)? } catch {
             provider.ProviderError.InvalidCheckpoint => {
                 if login.head_only || restarted || cursor == "" { fail provider.ProviderError.InvalidCheckpoint }
                 restarted = true

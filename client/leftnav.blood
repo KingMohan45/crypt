@@ -567,7 +567,7 @@ fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
     let syncing_shown: u64 = 0
     for i in 0..s.dir.accounts.len() {
         let a = s.dir.accounts[i]
-        if a.demo || !a.syncing || a.trouble != "" { continue }
+        if a.demo || !a.syncing || (a.trouble != "" && a.trouble != "RateLimited") { continue }
         if syncing_shown >= NAV_TROUBLES { continue }
         syncing_shown += 1
         nav_syncing(mut v, k, i, a)
@@ -575,7 +575,9 @@ fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
     let told: u64 = 0
     let more: u64 = 0
     for i in 0..s.dir.accounts.len() {
-        if s.dir.accounts[i].demo || s.dir.accounts[i].trouble == "" { continue }
+        let a = s.dir.accounts[i]
+        if a.demo || a.trouble == "" { continue }
+        if a.syncing && a.trouble == "RateLimited" { continue }
         if told >= NAV_TROUBLES {
             more += 1
             continue
@@ -601,12 +603,13 @@ fn nav_foot(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
 /// Background backfill progress row with a quiet monochrome bar (`inventory.messages` /
 /// `inventory.of_about` from Gmail `messagesTotal` when known).
 fn nav_syncing(mut v: ui.slab.View<Act>, k: Look, i: u64, a: Account) {
+    let paused = if a.trouble == "RateLimited" { " · waiting" } else { "" }
     let words = if a.total_msgs > a.synced_msgs {
-        "Syncing ${fmt_count(a.synced_msgs)} / ${fmt_count(a.total_msgs)}"
+        "Syncing ${fmt_count(a.synced_msgs)} / ${fmt_count(a.total_msgs)}${paused}"
     } else if a.synced_msgs > 0 {
-        "Syncing ${fmt_count(a.synced_msgs)}…"
+        "Syncing ${fmt_count(a.synced_msgs)}…${paused}"
     } else {
-        "Syncing…"
+        "Syncing…${paused}"
     }
     let cell = v.col_ix(i + 100, .Fill, .Hug, 4.0)
     v.pad(insets(10.0, 4.0, 10.0, 4.0))
