@@ -220,17 +220,20 @@ fn rd_hit(mut v: ui.slab.View<Act>, key: str, name: str, hover: ui.Color, lit: u
     id
 }
 
+/// Loading placeholder shown while a conversation waits on the worker (for example during
+/// background Gmail backfill): a quiet label plus visible skeleton bars.
 fn rd_waiting(k: Look, measure: f32, mut v: ui.slab.View<Act>) {
-    let box = v.col("waiting", .Fill, .Hug, 0.0)
-    v.pad(insets(RD_BLEED, 0.0, RD_BLEED, 0.0))
+    let box = v.col("waiting", .Fill, .Hug, 12.0)
+    v.pad(insets(RD_BLEED, 4.0, RD_BLEED, 0.0))
+    line(mut v, "status", "Loading message…", .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.faint)
     rd_bars(k, measure, mut v)
     v.end(move box)
 }
 
 /// Three quiet bars, a body line apart, where text is on its way.
 fn rd_bars(k: Look, width: f32, mut v: ui.slab.View<Act>) {
-    let bars = v.col("bars", .Fill, .Hug, LH_BODY - 8.0)
-    v.pad(insets(0.0, 7.0, 0.0, 7.0))
+    let bars = v.col("bars", .Fill, .Hug, LH_BODY - 10.0)
+    v.pad(insets(0.0, 4.0, 0.0, 7.0))
     rd_bar(k, "first", width * 0.92, mut v)
     rd_bar(k, "second", width, mut v)
     rd_bar(k, "third", width * 0.64, mut v)
@@ -238,8 +241,8 @@ fn rd_bars(k: Look, width: f32, mut v: ui.slab.View<Act>) {
 }
 
 fn rd_bar(k: Look, key: str, width: f32, mut v: ui.slab.View<Act>) {
-    v.spacer(key, .Fixed(width), .Fixed(8.0))
-    v.style(ui.slab.Style { fill_color: .Some(k.hair), radius: 4.0 })
+    v.spacer(key, .Fixed(width), .Fixed(10.0))
+    v.style(ui.slab.Style { fill_color: .Some(k.lift), radius: 5.0 })
 }
 
 /// One message. Folded ones stand close as a list; 18 pt parts an open one from its neighbours.

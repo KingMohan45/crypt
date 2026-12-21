@@ -74,12 +74,13 @@ fn lnm_glyph(p: Place, folders: bool) -> str {
     }
 }
 
-/// A mailbox's row. An inbox counts unread mail; Drafts counts every draft and is never lifted.
+/// A mailbox's row. Drafts counts every draft; other mailboxes show unread mail when non-zero.
+/// Only an inbox lifts its count and announces it with the row's name.
 fn lnm_box(i: u64, p: Place, folders: bool, current: bool) -> NavRow {
     let name = if p.name.len() > 0 { p.name.clone() } else { p.id.clone() }
     let inbox = p.role == "inbox"
     let drafts = p.role == "drafts"
-    let count: u64 = if inbox { p.unread } else if drafts { p.total } else { 0 }
+    let count: u64 = if drafts { p.total } else { p.unread }
     NavRow {
         place: i, id: p.id.clone(), label: name, glyph: lnm_glyph(p, folders),
         count, strong: inbox, current: current && !drafts
