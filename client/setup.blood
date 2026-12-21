@@ -486,6 +486,12 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
         let reading = word(reply, "reading")
         let sending = word(reply, "sending")
         if reading != "" && !s.setup.signed.contains(reading) { s.setup.signed.push(reading.clone()) }
+        if reading != "" && s.prefs.auto_sync && !s.automatic {
+            s.automatic = true
+            if s.next_incoming == 0 {
+                s.next_incoming = s.clock.now_ms + AUTOSYNC_INITIAL_MS
+            }
+        }
         if sending != "" && !s.out.online_send.contains(sending) { s.out.online_send.push(sending.clone()) }
         let google = wire_flag(reply, "google")
         let microsoft = wire_flag(reply, "microsoft")
@@ -532,6 +538,7 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
         "Redeem" => "Couldn’t finish Google sign-in. Try again."
         "Cancelled" => "Sign-in cancelled."
         "Tls" => "Couldn’t verify this server’s certificate."
+        "RateLimited" => "Google asked Crypt to slow down. Wait a minute and try again."
         "Offline" => "Couldn’t connect. Check the server and your network."
         "Limited" => "Connect to an unrestricted network or allow downloads in Settings."
         "Full" => "This window already has 32 signed-in accounts."

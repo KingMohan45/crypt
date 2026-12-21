@@ -8,6 +8,7 @@ import { populateFolderNav } from "../views/folders"
 export function troubleLabel(t: AccountTrouble): string {
   if (t.reason === "keychainWouldAsk" || t.kind === "Keychain") return "Keychain locked"
   if (t.kind === "SignIn") return "Sign in again"
+  if (t.kind === "RateLimited") return "Rate limited"
   if (t.kind === "Offline") return "Offline"
   return t.kind || "Account trouble"
 }

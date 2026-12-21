@@ -118,13 +118,21 @@ fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Google
         smtp_host: "", smtp_port: 465, smtp_username: "", smtp_secret: "", smtp_oauth: false,
         send: true, write: true
     }
-    // exchange_mail verifies the Gmail profile before registering this login.
-    // The existing session remains usable on a refusal or failed pull.
+    // Verify the Gmail profile and fetch only the first page during sign-in so large
+    // mailboxes do not hit rate limits or discard the OAuth grant before autosync can
+    // continue pulling remaining pages in the background.
+    let sync_login = login.clone()
+    sync_login.page_limit = 1
     try {
-        let _ = transfer_mail(mut db, login, true)?
+        let _ = transfer_mail(mut db, sync_login, true)?
     } catch {
         provider.ProviderError.Authorization => return google_error("Identity")
         provider.ProviderError.Tls => return google_error("Tls")
+        provider.ProviderError.Throttled | provider.ProviderError.RetryAfter { .. } => return google_error("RateLimited")
+        provider.ProviderError.Provider { failure } => {
+            if failure.kind == .RateLimited { return google_error("RateLimited") }
+            return google_error("Offline")
+        }
         sqlite.SqliteError { .. } => return google_error("Storage")
         _ => return google_error("Offline")
     }

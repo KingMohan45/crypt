@@ -133,6 +133,15 @@ fn transfer_mail(mut db: sqlite.Db, login: SignIn, pull: bool) -> Transfer
         provider.ProviderError.Tls => { reason = "Certificate"; fail provider.ProviderError.Tls }
         provider.ProviderError.Offline => { reason = "Offline"; fail provider.ProviderError.Offline }
         provider.ProviderError.Refused => { reason = "ServerRefusing"; fail provider.ProviderError.Refused }
+        provider.ProviderError.Throttled => { reason = "RateLimited"; fail provider.ProviderError.Throttled }
+        provider.ProviderError.RetryAfter { seconds } => {
+            reason = "RateLimited"
+            fail provider.ProviderError.RetryAfter { seconds }
+        }
+        provider.ProviderError.Provider { failure } => {
+            if failure.kind == provider.FailureKind.RateLimited { reason = "RateLimited" }
+            fail provider.ProviderError.Provider { failure: failure.clone() }
+        }
         sqlite.SqliteError { kind, extended, offset, message } => {
             reason = "Storage"
             fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }

@@ -16,8 +16,11 @@ namespace crypt
 
 pub const AUTOSYNC_INTERVAL_MS: u64 = 60_000
 /// Faster delta-poll cadence for Gmail accounts (`profile` / `history.list` uses 1–3 quota units
-/// out of 15,000/min).
+/// out of 6,000/min per user).
 pub const AUTOSYNC_GMAIL_INTERVAL_MS: u64 = 15_000
+/// Paced backfill cadence while Gmail initial sync (`streams.resetting=1`) fetches 50 raw
+/// messages per page (~3,000 quota units out of 6,000/min per user -> ~4,500 units/min).
+pub const AUTOSYNC_GMAIL_BACKFILL_INTERVAL_MS: u64 = 40_000
 /// Safety reconciliation poll cadence for IMAP accounts currently watched by an active IDLE session.
 pub const AUTOSYNC_IDLE_FALLBACK_MS: u64 = 300_000
 /// How often background Gmail polls refresh `sendAs` aliases and the full label list.
@@ -573,12 +576,15 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             }
             let place = login_place(logins[i])
             let has_cp = post.has_row(mut db, "SELECT 1 FROM streams WHERE account=?1 AND place=?2 AND checkpoint<>'' AND resetting=0",
-                [.Text(account.clone()), .Text(place)])?
+                [.Text(account.clone()), .Text(place.clone())])?
+            let backfilling = logins[i].kind == "gmail" && !has_cp && post.has_row(mut db,
+                "SELECT 1 FROM streams WHERE account=?1 AND place=?2 AND cursor<>'' AND resetting=1",
+                [.Text(account.clone()), .Text(place.clone())])?
             let last_meta = sched.paces[pre_idx].last_meta_ms
             let login = logins[i].clone()
             login.page_limit = 1
             login.head_only = has_cp
-            login.skip_meta = login.kind == "gmail" && has_cp && last_meta != 0 &&
+            login.skip_meta = login.kind == "gmail" && (has_cp || backfilling) && last_meta != 0 &&
                 now_ms < last_meta + AUTOSYNC_META_INTERVAL_MS
             let rev = post.revision(mut db)?
             let ok = try {
@@ -595,7 +601,14 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
                 sched.paces[idx].last_sync_ms = now_ms
                 if !login.skip_meta { sched.paces[idx].last_meta_ms = now_ms }
                 if !sched.paces[idx].nudged {
-                    let step = autosync_interval_for(sched, login.kind, sched.paces[idx].idle_active)
+                    let still_backfilling = login.kind == "gmail" && post.has_row(mut db,
+                        "SELECT 1 FROM streams WHERE account=?1 AND place=?2 AND resetting=1",
+                        [.Text(account.clone()), .Text(place)])?
+                    let step = if still_backfilling {
+                        AUTOSYNC_GMAIL_BACKFILL_INTERVAL_MS
+                    } else {
+                        autosync_interval_for(sched, login.kind, sched.paces[idx].idle_active)
+                    }
                     sched.paces[idx].next_sync_ms = now_ms + step
                 }
             } else {
